@@ -1,0 +1,1883 @@
+//! Rust/WASM frontend for Automata.
+//!
+//! The frontend owns a pure Rust DOM renderer over the snapshot/action
+//! contract. It shares theme tokens with the native clients through
+//! `automata-ui` and connects to the Rust web backend over SSE and JSON.
+
+// Recovered TUI/web/gui/lsp clients predate strict clippy adoption; their
+// behaviour is covered by the TUI and web gate tests.
+#![allow(
+    clippy::assigning_clones,
+    clippy::bool_assert_comparison,
+    clippy::bool_to_int_with_if,
+    clippy::branches_sharing_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    dead_code,
+    clippy::assert_is_empty,
+    clippy::manual_assert_eq,
+    clippy::needless_borrow,
+    clippy::single_char_pattern,
+    clippy::derivable_impls,
+    clippy::doc_link_with_quotes,
+    clippy::doc_markdown,
+    clippy::double_must_use,
+    clippy::empty_line_after_doc_comments,
+    clippy::expect_used,
+    clippy::field_reassign_with_default,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::future_not_send,
+    clippy::if_not_else,
+    clippy::if_same_then_else,
+    clippy::items_after_statements,
+    clippy::manual_checked_ops,
+    clippy::manual_clamp,
+    clippy::manual_div_ceil,
+    clippy::manual_is_multiple_of,
+    clippy::manual_is_variant_and,
+    clippy::map_unwrap_or,
+    clippy::match_like_matches_macro,
+    clippy::match_same_arms,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::needless_continue,
+    clippy::needless_pass_by_ref_mut,
+    clippy::needless_pass_by_value,
+    clippy::nonminimal_bool,
+    clippy::option_if_let_else,
+    clippy::or_fun_call,
+    clippy::redundant_clone,
+    clippy::semicolon_if_nothing_returned,
+    clippy::significant_drop_in_scrutinee,
+    clippy::significant_drop_tightening,
+    clippy::single_match_else,
+    clippy::struct_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args,
+    clippy::unnested_or_patterns,
+    clippy::unnecessary_join,
+    clippy::unreadable_literal,
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unwrap_used,
+    clippy::useless_format,
+    clippy::useless_let_if_seq
+)]
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use automata_ui::ThemeCatalog;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{
+    Document, Element, Event, EventSource, HtmlElement, HtmlInputElement, HtmlSelectElement,
+    HtmlTextAreaElement, KeyboardEvent, MessageEvent, Window,
+};
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Snapshot {
+    #[serde(default)]
+    epoch: u64,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    style: String,
+    #[serde(default)]
+    theme: String,
+    #[serde(default)]
+    session: SessionInfo,
+    #[serde(default)]
+    sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    transcript: Vec<Block>,
+    #[serde(default)]
+    context: ContextInfo,
+    #[serde(default)]
+    repl: ReplInfo,
+    #[serde(default)]
+    run: RunInfo,
+    #[serde(default)]
+    effort: EffortInfo,
+    #[serde(default)]
+    plugins: Vec<PluginInfo>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    plugin_pane: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct SessionInfo {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    branch: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct SessionSummary {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    cells: usize,
+    #[serde(default)]
+    active: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Block {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    say_kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    caption: String,
+    #[serde(default)]
+    seconds: f64,
+    #[serde(default)]
+    n: usize,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    result: String,
+    #[serde(default)]
+    traceback: String,
+    #[serde(default)]
+    rerun_of: Option<usize>,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    resource: String,
+    #[serde(default)]
+    ask: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    prose: String,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    requesting: String,
+    #[serde(default)]
+    need: String,
+    #[serde(default)]
+    pattern: String,
+    #[serde(default)]
+    consequence: String,
+    #[serde(default)]
+    source_layers: Vec<String>,
+    #[serde(default)]
+    winning_rule: String,
+    #[serde(default)]
+    considered_rules: Vec<String>,
+    #[serde(default)]
+    default: String,
+    #[serde(default)]
+    decision: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    expires_in_ms: Option<u64>,
+    #[serde(default)]
+    suggestions: Vec<String>,
+    #[serde(default)]
+    questions: Vec<String>,
+    #[serde(default)]
+    annotations: Vec<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    artifacts: Vec<Artifact>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Artifact {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct ContextInfo {
+    #[serde(default)]
+    used: Option<u64>,
+    #[serde(default)]
+    window: u64,
+    #[serde(default)]
+    percent: Option<u8>,
+    #[serde(default)]
+    measured: bool,
+    #[serde(default)]
+    sections: Vec<ContextSection>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct ContextSection {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    tokens: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct ReplInfo {
+    #[serde(default)]
+    count: usize,
+    #[serde(default)]
+    annotations: Vec<Annotation>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Annotation {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RunInfo {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    turns: u64,
+    #[serde(default)]
+    events: Vec<RunEvent>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RunEvent {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    detail: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct EffortInfo {
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    offered: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct PluginInfo {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    description: String,
+}
+
+struct AppState {
+    snapshot: Option<Snapshot>,
+    expanded_thoughts: HashSet<String>,
+    expanded_tracebacks: HashSet<usize>,
+    inspector_tab: String,
+    sidebar_open: bool,
+    inspector_open: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_index: usize,
+    help_open: bool,
+    artifact: Option<(String, String, String, String)>,
+    density_compact: bool,
+    draft: String,
+    error: Option<String>,
+    mobile_init: bool,
+    connected: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            expanded_thoughts: HashSet::new(),
+            expanded_tracebacks: HashSet::new(),
+            inspector_tab: String::from("context"),
+            sidebar_open: true,
+            inspector_open: true,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            help_open: false,
+            artifact: None,
+            density_compact: false,
+            draft: String::new(),
+            error: None,
+            mobile_init: false,
+            connected: false,
+        }
+    }
+}
+
+thread_local! {
+    static APP: RefCell<AppState> = RefCell::new(AppState::default());
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
+    APP.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+fn accept_snapshot(snapshot: Snapshot) -> bool {
+    with_app(|app| {
+        if let Some(current) = &app.snapshot {
+            if snapshot.epoch < current.epoch
+                || (snapshot.epoch == current.epoch && snapshot.revision < current.revision)
+            {
+                return false;
+            }
+        }
+        app.snapshot = Some(snapshot);
+        app.connected = true;
+        true
+    })
+}
+
+#[wasm_bindgen(start)]
+pub fn start() -> Result<(), JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    let document = window
+        .document()
+        .ok_or_else(|| JsValue::from_str("no document"))?;
+    install_listeners(&window, &document)?;
+    render_loading(&document);
+    let window_clone = window.clone();
+    spawn_local(async move {
+        if let Ok(value) = fetch_json(&window_clone, "/api/state", None).await {
+            if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
+                with_app(|app| {
+                    if !app.mobile_init {
+                        let width = window_clone
+                            .inner_width()
+                            .ok()
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1280.0);
+                        if width <= 1000.0 {
+                            app.sidebar_open = false;
+                        }
+                        if width <= 1220.0 {
+                            app.inspector_open = false;
+                        }
+                        app.mobile_init = true;
+                    }
+                });
+                if accept_snapshot(snapshot) {
+                    draw(&window_clone, &document);
+                }
+            }
+        }
+        connect_stream(window_clone);
+    });
+    Ok(())
+}
+
+fn connect_stream(window: Window) {
+    let Ok(source) = EventSource::new("/api/events") else {
+        return;
+    };
+    let window_for_message = window.clone();
+    let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+        if let Some(data) = event.data().as_string() {
+            if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&data) {
+                if accept_snapshot(snapshot) {
+                    if let Some(document) = window_for_message.document() {
+                        draw(&window_for_message, &document);
+                    }
+                }
+            }
+        }
+    });
+    source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    on_message.forget();
+    let window_for_error = window.clone();
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        with_app(|app| app.connected = false);
+        if let Some(document) = window_for_error.document() {
+            draw(&window_for_error, &document);
+        }
+    });
+    source.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    on_error.forget();
+    std::mem::forget(source);
+}
+
+async fn fetch_json(window: &Window, path: &str, body: Option<Value>) -> Result<Value, JsValue> {
+    let (method, init) = match (&body, path) {
+        (Some(payload), _) => {
+            let opts = web_sys::RequestInit::new();
+            opts.set_method("POST");
+            opts.set_body(&JsValue::from_str(&payload.to_string()));
+            let headers = web_sys::Headers::new()?;
+            headers.set("Content-Type", "application/json")?;
+            headers.set("X-Automata-UI", "1")?;
+            opts.set_headers(&headers);
+            ("POST", opts)
+        }
+        (None, _) => ("GET", web_sys::RequestInit::new()),
+    };
+    let request = web_sys::Request::new_with_str_and_init(path, &init)?;
+    request.headers().set("Accept", "application/json")?;
+    let _ = method;
+    let promise = window.fetch_with_request(&request);
+    let response = wasm_bindgen_futures::JsFuture::from(promise).await?;
+    let response: web_sys::Response = response.dyn_into()?;
+    let text = wasm_bindgen_futures::JsFuture::from(response.text()?).await?;
+    let text = text.as_string().unwrap_or_default();
+    serde_json::from_str(&text).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+fn post_action(action: Value) {
+    let window = web_sys::window().expect("window");
+    let document = window.document().expect("document");
+    let action_type = action
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    spawn_local(async move {
+        match fetch_json(&window, "/api/action", Some(action)).await {
+            Ok(value) => {
+                if value.get("epoch").is_none() {
+                    if let Some(error) = value.get("error").and_then(Value::as_str) {
+                        with_app(|app| app.error = Some(error.to_owned()));
+                    }
+                } else if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
+                    if accept_snapshot(snapshot) {
+                        with_app(|app| {
+                            app.error = None;
+                            if action_type == "submit" {
+                                app.draft.clear();
+                            }
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("the backend refused the action"));
+                with_app(|app| app.error = Some(message));
+            }
+        }
+        draw(&window, &document);
+    });
+}
+
+fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue> {
+    let click_window = window.clone();
+    let on_click = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        let Some(target) = event
+            .target()
+            .and_then(|target| target.dyn_into::<Element>().ok())
+        else {
+            return;
+        };
+        let mut current = Some(target);
+        let mut action: Option<String> = None;
+        while let Some(element) = current {
+            if let Some(value) = element.get_attribute("data-act") {
+                action = Some(value);
+                break;
+            }
+            current = element.parent_element();
+        }
+        let Some(action) = action else { return };
+        handle_click(&click_window, &action);
+    });
+    document.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref())?;
+    on_click.forget();
+
+    let input_window = window.clone();
+    let on_input = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        let Some(target) = event
+            .target()
+            .and_then(|target| target.dyn_into::<Element>().ok())
+        else {
+            return;
+        };
+        let testid = target.get_attribute("data-testid").unwrap_or_default();
+        match testid.as_str() {
+            "composer-input" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlTextAreaElement>() {
+                    let value = input.value();
+                    with_app(|app| app.draft = value);
+                }
+            }
+            "palette-input" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    let value = input.value();
+                    with_app(|app| {
+                        app.palette_query = value;
+                        app.palette_index = 0;
+                    });
+                    if let Some(document) = input_window.document() {
+                        draw(&input_window, &document);
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+    document.add_event_listener_with_callback("input", on_input.as_ref().unchecked_ref())?;
+    on_input.forget();
+
+    let change_window = window.clone();
+    let on_change = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        let Some(target) = event
+            .target()
+            .and_then(|target| target.dyn_into::<Element>().ok())
+        else {
+            return;
+        };
+        let testid = target.get_attribute("data-testid").unwrap_or_default();
+        match testid.as_str() {
+            "style-select" => {
+                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                    post_action(json!({"type": "set_style", "style": select.value()}));
+                }
+            }
+            "effort-select" => {
+                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                    post_action(json!({"type": "set_effort", "level": select.value()}));
+                }
+            }
+            "agent-select" => {
+                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                    with_app(|app| {
+                        if let Some(snapshot) = app.snapshot.as_mut() {
+                            let _ = snapshot;
+                        }
+                    });
+                    let _ = change_window;
+                    let _ = select;
+                }
+            }
+            _ => {}
+        }
+    });
+    document.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())?;
+    on_change.forget();
+
+    let key_window = window.clone();
+    let on_keydown = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
+        handle_keydown(&key_window, &event);
+    });
+    document.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref())?;
+    on_keydown.forget();
+
+    let resize_window = window.clone();
+    let on_resize = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        if let Some(document) = resize_window.document() {
+            draw(&resize_window, &document);
+        }
+    });
+    window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref())?;
+    on_resize.forget();
+    Ok(())
+}
+
+fn handle_click(window: &Window, action: &str) {
+    if let Some(style) = action.strip_prefix("style:") {
+        post_action(json!({"type": "set_style", "style": style}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("session:") {
+        post_action(json!({"type": "select_session", "session": id}));
+        return;
+    }
+    if let Some(rest) = action.strip_prefix("permission:") {
+        if let Some((decision, id)) = rest.split_once(':') {
+            post_action(
+                json!({"type": "permission_answer", "permission": id, "decision": decision}),
+            );
+        }
+        return;
+    }
+    if let Some(rest) = action.strip_prefix("askindex:") {
+        if let Some((id, index)) = rest.rsplit_once(':')
+            && let Ok(index) = index.parse::<u64>()
+        {
+            post_action(json!({"type": "ask_answer", "question": id, "index": index}));
+        }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("askdecline:") {
+        post_action(json!({"type": "ask_answer", "question": id, "decline": true}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("asktext:") {
+        let text = window
+            .document()
+            .and_then(|document| document.get_element_by_id(&format!("question-input-{id}")))
+            .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+            .map(|input| input.value())
+            .unwrap_or_default();
+        if !text.trim().is_empty() {
+            post_action(json!({"type": "ask_answer", "question": id, "text": text.trim()}));
+        }
+        return;
+    }
+    if let Some(index) = action.strip_prefix("rerun:") {
+        if let Ok(index) = index.parse::<usize>() {
+            post_action(json!({"type": "rerun", "cell": index}));
+        }
+        return;
+    }
+    if let Some(rest) = action.strip_prefix("thought:") {
+        with_app(|app| {
+            if !app.expanded_thoughts.remove(rest) {
+                app.expanded_thoughts.insert(rest.to_owned());
+            }
+        });
+        redraw(window);
+        return;
+    }
+    if let Some(index) = action.strip_prefix("traceback:") {
+        if let Ok(index) = index.parse::<usize>() {
+            with_app(|app| {
+                if !app.expanded_tracebacks.remove(&index) {
+                    app.expanded_tracebacks.insert(index);
+                }
+            });
+            redraw(window);
+        }
+        return;
+    }
+    if let Some(rest) = action.strip_prefix("artifact:") {
+        if let Some((block_id, index)) = rest.rsplit_once(':') {
+            if let Ok(index) = index.parse::<usize>() {
+                with_app(|app| {
+                    let artifact = app.snapshot.as_ref().and_then(|snapshot| {
+                        let block = snapshot
+                            .transcript
+                            .iter()
+                            .find(|block| block.id == block_id)?;
+                        let item = block.artifacts.get(index)?;
+                        Some((
+                            item.title.clone(),
+                            item.filename.clone(),
+                            item.summary.clone(),
+                            item.content.clone(),
+                        ))
+                    });
+                    app.artifact = artifact;
+                });
+                redraw(window);
+            }
+        }
+        return;
+    }
+    if let Some(tab) = action.strip_prefix("tab:") {
+        with_app(|app| app.inspector_tab = tab.to_owned());
+        redraw(window);
+        return;
+    }
+    if let Some(command) = action.strip_prefix("palette-cmd:") {
+        with_app(|app| {
+            app.palette_open = false;
+            app.palette_query.clear();
+        });
+        match command {
+            "new-session" => post_action(json!({"type": "new_session"})),
+            "toggle-inspector" => {
+                with_app(|app| app.inspector_open = !app.inspector_open);
+                redraw(window);
+            }
+            "style:loom" | "style:folio" | "style:signal" => {
+                if let Some(style) = command.strip_prefix("style:") {
+                    post_action(json!({"type": "set_style", "style": style}));
+                }
+            }
+            "density" => {
+                with_app(|app| app.density_compact = !app.density_compact);
+                redraw(window);
+            }
+            "help" => {
+                with_app(|app| app.help_open = true);
+                redraw(window);
+            }
+            "stop" => post_action(json!({"type": "cancel"})),
+            _ => {}
+        }
+        return;
+    }
+    match action {
+        "new-session" => post_action(json!({"type": "new_session"})),
+        "submit" => {
+            let draft = with_app(|app| app.draft.trim().to_owned());
+            if !draft.is_empty() {
+                post_action(json!({"type": "submit", "text": draft}));
+            }
+        }
+        "cancel" => post_action(json!({"type": "cancel"})),
+        "refresh" => post_action(json!({"type": "refresh"})),
+        "toggle-sidebar" => {
+            with_app(|app| app.sidebar_open = !app.sidebar_open);
+            redraw(window);
+        }
+        "close-sidebar" => {
+            with_app(|app| app.sidebar_open = false);
+            redraw(window);
+        }
+        "toggle-inspector" => {
+            with_app(|app| app.inspector_open = !app.inspector_open);
+            redraw(window);
+        }
+        "close-inspector" => {
+            with_app(|app| app.inspector_open = false);
+            redraw(window);
+        }
+        "open-palette" => {
+            with_app(|app| {
+                app.palette_open = true;
+                app.palette_query.clear();
+                app.palette_index = 0;
+            });
+            redraw(window);
+        }
+        "close-palette" => {
+            with_app(|app| app.palette_open = false);
+            redraw(window);
+        }
+        "open-help" => {
+            with_app(|app| app.help_open = true);
+            redraw(window);
+        }
+        "close-help" => {
+            with_app(|app| app.help_open = false);
+            redraw(window);
+        }
+        "close-artifact" => {
+            with_app(|app| app.artifact = None);
+            redraw(window);
+        }
+        "dismiss-error" => {
+            with_app(|app| app.error = None);
+            redraw(window);
+        }
+        _ => {}
+    }
+}
+
+fn handle_keydown(window: &Window, event: &KeyboardEvent) {
+    let key = event.key();
+    let ctrl = event.ctrl_key() || event.meta_key();
+    if ctrl && key.eq_ignore_ascii_case("k") {
+        event.prevent_default();
+        with_app(|app| {
+            app.palette_open = !app.palette_open;
+            app.palette_query.clear();
+            app.palette_index = 0;
+        });
+        redraw(window);
+        return;
+    }
+    if key == "Escape" {
+        with_app(|app| {
+            if app.palette_open {
+                app.palette_open = false;
+            } else if app.help_open {
+                app.help_open = false;
+            } else if app.artifact.is_some() {
+                app.artifact = None;
+            } else if app.inspector_open {
+                app.inspector_open = false;
+            } else if app.sidebar_open {
+                app.sidebar_open = false;
+            }
+        });
+        redraw(window);
+        return;
+    }
+    let target_tag = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+        .map(|element| element.tag_name())
+        .unwrap_or_default();
+    let typing = target_tag == "INPUT" || target_tag == "TEXTAREA" || target_tag == "SELECT";
+    if key == "F1" || (!typing && key == "?") {
+        event.prevent_default();
+        with_app(|app| app.help_open = true);
+        redraw(window);
+        return;
+    }
+    let textarea = event
+        .target()
+        .and_then(|target| target.dyn_into::<HtmlTextAreaElement>().ok());
+    if let Some(textarea) = textarea {
+        if textarea.get_attribute("data-testid").as_deref() == Some("composer-input")
+            && key == "Enter"
+            && !event.shift_key()
+        {
+            event.prevent_default();
+            let draft = with_app(|app| app.draft.trim().to_owned());
+            if !draft.is_empty() {
+                post_action(json!({"type": "submit", "text": draft}));
+            }
+            return;
+        }
+    }
+    let palette_input = event
+        .target()
+        .and_then(|target| target.dyn_into::<HtmlInputElement>().ok())
+        .filter(|input| input.get_attribute("data-testid").as_deref() == Some("palette-input"));
+    if palette_input.is_some() && (key == "ArrowDown" || key == "ArrowUp" || key == "Enter") {
+        event.prevent_default();
+        let commands = filtered_commands();
+        let mut chosen: Option<String> = None;
+        with_app(|app| match key.as_str() {
+            "ArrowDown" => {
+                if !commands.is_empty() {
+                    app.palette_index = (app.palette_index + 1) % commands.len();
+                }
+            }
+            "ArrowUp" => {
+                if !commands.is_empty() {
+                    app.palette_index = (app.palette_index + commands.len() - 1) % commands.len();
+                }
+            }
+            "Enter" => {
+                if let Some((command, _, _)) =
+                    commands.get(app.palette_index.min(commands.len().saturating_sub(1)))
+                {
+                    chosen = Some((*command).to_owned());
+                    app.palette_open = false;
+                    app.palette_query.clear();
+                }
+            }
+            _ => {}
+        });
+        if let Some(command) = chosen {
+            handle_click(window, &format!("palette-cmd:{command}"));
+            return;
+        }
+        redraw(window);
+    }
+}
+
+fn filtered_commands() -> Vec<(&'static str, &'static str, &'static str)> {
+    let query = with_app(|app| app.palette_query.to_lowercase());
+    let commands = vec![
+        ("new-session", "New session", "Create a fresh session"),
+        (
+            "toggle-inspector",
+            "Toggle inspector",
+            "Show or hide the inspector",
+        ),
+        ("style:loom", "Style: Loom", "Ink-blue working notebook"),
+        ("style:folio", "Style: Folio", "Editorial calm"),
+        ("style:signal", "Style: Signal", "High-contrast instrument"),
+        (
+            "density",
+            "Toggle density",
+            "Compact or comfortable transcript",
+        ),
+        ("stop", "Stop current run", "Cancel the active turn"),
+        ("help", "Keyboard shortcuts", "Open help"),
+    ];
+    commands
+        .into_iter()
+        .filter(|(_, label, description)| {
+            query.is_empty()
+                || label.to_lowercase().contains(&query)
+                || description.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+fn redraw(window: &Window) {
+    if let Some(document) = window.document() {
+        draw(window, &document);
+    }
+}
+
+fn render_loading(document: &Document) {
+    if let Some(root) = document.get_element_by_id("app") {
+        root.set_inner_html("<div class=\"loading-card\" role=\"status\">Loading Automata…</div>");
+    }
+}
+
+fn draw(window: &Window, document: &Document) {
+    let Some(root) = document.get_element_by_id("app") else {
+        return;
+    };
+    let (
+        snapshot,
+        sidebar_open,
+        inspector_open,
+        inspector_tab,
+        palette_open,
+        palette_query,
+        palette_index,
+        help_open,
+        artifact,
+        density,
+        draft,
+        error,
+        connected,
+    ) = with_app(|app| {
+        (
+            app.snapshot.clone(),
+            app.sidebar_open,
+            app.inspector_open,
+            app.inspector_tab.clone(),
+            app.palette_open,
+            app.palette_query.clone(),
+            app.palette_index,
+            app.help_open,
+            app.artifact.clone(),
+            app.density_compact,
+            app.draft.clone(),
+            app.error.clone(),
+            app.connected,
+        )
+    });
+    let Some(snapshot) = snapshot else {
+        render_loading(document);
+        return;
+    };
+    let style = if snapshot.style.is_empty() {
+        "loom"
+    } else {
+        &snapshot.style
+    };
+    let theme_name = if snapshot.theme.is_empty() {
+        "ayu-dark"
+    } else {
+        &snapshot.theme
+    };
+    let html = document.document_element().expect("html");
+    html.set_attribute("data-style", style).ok();
+    html.set_attribute(
+        "data-density",
+        if density { "compact" } else { "comfortable" },
+    )
+    .ok();
+    if let Some(body) = document.body() {
+        body.set_attribute("data-sidebar", if sidebar_open { "open" } else { "closed" })
+            .ok();
+        body.set_attribute(
+            "data-inspector",
+            if inspector_open { "open" } else { "closed" },
+        )
+        .ok();
+    }
+    if let Ok(theme) = ThemeCatalog::bundled().get(theme_name) {
+        html.set_attribute("data-theme", &theme.name).ok();
+    } else {
+        html.set_attribute("data-theme", "ayu-dark").ok();
+    }
+    let mut body_html = String::new();
+    body_html.push_str("<div class=\"app-shell\">");
+    body_html.push_str(&render_topbar(&snapshot, connected));
+    body_html.push_str("<div class=\"workspace\">");
+    body_html.push_str(&render_sidebar(&snapshot));
+    body_html.push_str("<div class=\"side-backdrop\" data-act=\"close-sidebar\"></div>");
+    body_html.push_str("<main class=\"main\" role=\"main\">");
+    body_html.push_str("<div class=\"transcript-wrap\"><div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\">");
+    for block in &snapshot.transcript {
+        body_html.push_str(&render_block(block));
+    }
+    body_html.push_str("</div></div></div>");
+    body_html.push_str(&render_composer(&snapshot, &draft));
+    body_html.push_str("</main>");
+    body_html.push_str(&render_inspector(&snapshot, &inspector_tab));
+    body_html.push_str("<div class=\"inspector-backdrop\" data-act=\"close-inspector\"></div>");
+    body_html.push_str("</div>");
+    if let Some(error) = error.as_ref().or(snapshot.error.as_ref()) {
+        body_html.push_str(&format!("<div class=\"error-banner\" role=\"alert\" data-testid=\"error-banner\"><span>{}</span><button class=\"icon-button\" data-act=\"dismiss-error\" data-testid=\"error-dismiss\" aria-label=\"Dismiss error\">×</button></div>", escape_html(error)));
+    }
+    if snapshot.status == "permission" {
+        body_html.push_str("<div class=\"status-toast\">Waiting for permission</div>");
+    }
+    if palette_open {
+        body_html.push_str(&render_palette(&palette_query, palette_index));
+    }
+    if help_open {
+        body_html.push_str(&render_help());
+    }
+    if let Some((title, filename, summary, content)) = artifact {
+        body_html.push_str(&render_artifact(&title, &filename, &summary, &content));
+    }
+    body_html.push_str("</div>");
+    root.set_inner_html(&body_html);
+    if let Some(style_el) = document
+        .query_selector("[data-testid='theme-style']")
+        .ok()
+        .flatten()
+    {
+        if let Some(el) = style_el.dyn_ref::<HtmlElement>() {
+            let _ = el.set_attribute("data-style", style);
+        }
+    }
+    if let Some(scroll) = document.get_element_by_id("transcript-scroll") {
+        scroll.set_scroll_top(scroll.scroll_height());
+    }
+    if palette_open {
+        if let Some(input) = document
+            .query_selector("[data-testid='palette-input']")
+            .ok()
+            .flatten()
+        {
+            if let Some(input) = input.dyn_ref::<HtmlInputElement>() {
+                let _ = input.focus();
+            }
+        }
+    }
+    if let Some(input) = document
+        .query_selector("[data-testid='composer-input']")
+        .ok()
+        .flatten()
+    {
+        if let Some(input) = input.dyn_ref::<HtmlTextAreaElement>() {
+            if input.value() != draft {
+                input.set_value(&draft);
+            }
+        }
+    }
+    let _ = window;
+    let _ = style;
+}
+
+fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
+    let style = if snapshot.style.is_empty() {
+        "loom"
+    } else {
+        &snapshot.style
+    };
+    let status: &str = if snapshot.status.is_empty() {
+        snapshot.session.status.as_str()
+    } else {
+        snapshot.status.as_str()
+    };
+    let status_label = match status {
+        "streaming" => "Streaming",
+        "permission" => "Permission",
+        "idle" => "Idle",
+        "stopped" => "Stopped",
+        "error" => "Error",
+        _ => "Complete",
+    };
+    let status_class = match status {
+        "streaming" => "streaming",
+        "permission" => "warning",
+        "error" | "stopped" => "danger",
+        "idle" => "idle",
+        _ => "complete",
+    };
+    let options = ["loom", "folio", "signal"]
+        .iter()
+        .map(|name| {
+            let label = match *name {
+                "loom" => "Loom",
+                "folio" => "Folio",
+                _ => "Signal",
+            };
+            let selected = if *name == style { " selected" } else { "" };
+            format!("<option value=\"{name}\"{selected}>{label}</option>")
+        })
+        .collect::<String>();
+    format!(
+        r#"<header class="topbar" role="banner">
+<button class="icon-button menu-button" data-act="toggle-sidebar" data-testid="topbar-menu" aria-label="Toggle sessions">☰</button>
+<div class="topbar-brand" data-testid="topbar-brand">automata <span class="brand-mark">/</span> harness</div>
+<div class="title-block"><span class="session-name" data-testid="session-title">{title}</span><span class="branch-name" data-testid="session-branch">⑂ {branch}</span></div>
+<div class="topbar-right">
+<span class="connection-dot {conn}" title="{conn_label}"></span>
+<span class="status-pill {status_class}" data-testid="status-pill"><span>{status_label}</span></span>
+{stop_button}
+<label class="sr-only" for="style-select">Visual style</label>
+<select id="style-select" class="style-picker" data-testid="style-select" aria-label="Visual style">{options}</select>
+<button class="command-button" data-act="open-palette" data-testid="topbar-palette" aria-label="Open commands"><span>Commands</span><kbd>⌘K</kbd></button>
+<button class="icon-button help-button" data-act="open-help" data-testid="topbar-help" aria-label="Keyboard shortcuts">?</button>
+<button class="icon-button" data-act="toggle-inspector" data-testid="topbar-inspector" aria-label="Toggle inspector" aria-pressed="{inspector_pressed}">◫</button>
+</div>
+</header>"#,
+        title = escape_html(&snapshot.session.title),
+        branch = escape_html(if snapshot.session.branch.is_empty() {
+            "main"
+        } else {
+            &snapshot.session.branch
+        }),
+        conn = if connected { "online" } else { "offline" },
+        conn_label = if connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        },
+        inspector_pressed = with_app(|app| app.inspector_open),
+        stop_button = if status == "streaming" || status == "permission" {
+            "<button class=\"stop-button\" data-act=\"cancel\" data-testid=\"topbar-stop\">Stop</button>"
+        } else {
+            ""
+        },
+    )
+}
+
+fn render_sidebar(snapshot: &Snapshot) -> String {
+    let mut html = String::from(
+        r#"<aside class="sidebar" role="complementary" aria-label="Sessions" data-testid="session-sidebar">"#,
+    );
+    html.push_str("<div class=\"brand-row\"><span class=\"brand-word\">automata</span><span class=\"brand-sub\">harness</span></div>");
+    html.push_str(&format!("<div class=\"workspace-meta\"><div class=\"workspace-name\">automata-workspace</div><div class=\"workspace-branch\">⑂ {}</div></div>", escape_html(if snapshot.session.branch.is_empty() { "main" } else { &snapshot.session.branch })));
+    html.push_str("<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">+ New session</button>");
+    html.push_str("<nav class=\"session-list\" aria-label=\"Session list\"><p class=\"section-label\">Sessions</p>");
+    for session in &snapshot.sessions {
+        let active = if session.active { " active" } else { "" };
+        let status_icon = match session.status.as_str() {
+            "permission" => "◌",
+            "error" => "△",
+            "streaming" => "◐",
+            _ => "✓",
+        };
+        let meta = if session.status == "permission" {
+            String::from("Approval needed")
+        } else if session.status == "error" {
+            String::from("Failed")
+        } else if session.cells > 0 {
+            format!("{} cells", session.cells)
+        } else {
+            String::from("No messages")
+        };
+        html.push_str(&format!(
+            "<button class=\"session-item{active}\" data-act=\"session:{}\" data-testid=\"session-{}\"><span class=\"session-dot\" aria-hidden=\"true\">{status_icon}</span><span class=\"session-item-text\"><span class=\"session-item-title\">{}</span><span class=\"session-item-meta\">{meta}</span></span></button>",
+            escape_html(&session.id), escape_html(&session.id), escape_html(&session.title)
+        ));
+    }
+    html.push_str("</nav><div class=\"sidebar-footer\"><span class=\"connection-dot online\"></span> Rust web backend</div></aside>");
+    html
+}
+
+fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
+    let disabled = if snapshot.status == "streaming" || snapshot.status == "permission" {
+        " disabled"
+    } else {
+        ""
+    };
+    let hint = if snapshot.status == "permission" {
+        "Waiting for a permission decision…"
+    } else {
+        "Send Enter · Shift+Enter newline"
+    };
+    let effort = if snapshot.effort.offered.is_empty() {
+        String::new()
+    } else {
+        let options = snapshot
+            .effort
+            .offered
+            .iter()
+            .map(|level| {
+                let selected = if level == &snapshot.effort.level {
+                    " selected"
+                } else {
+                    ""
+                };
+                format!(
+                    "<option value=\"{}\"{}>{}</option>",
+                    escape_html(level),
+                    selected,
+                    escape_html(level)
+                )
+            })
+            .collect::<String>();
+        format!(
+            "<label class=\"effort-label\">Effort <select data-testid=\"effort-select\" aria-label=\"Reasoning effort\">{options}</select></label>"
+        )
+    };
+    format!(
+        r#"<div class="composer-area"><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent…" rows="1"{disabled}>{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="Send"{disabled}><span>Send</span> ➤</button></div><div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{hint}</span></div></div>"#,
+        escape_html(draft)
+    )
+}
+
+fn render_block(block: &Block) -> String {
+    match block.kind.as_str() {
+        "user" => format!(
+            r#"<div class="block block-user" data-testid="block-user"><div class="block-label">You</div><p>{}</p></div>"#,
+            escape_html(&block.text)
+        ),
+        "thought" => {
+            let expanded = with_app(|app| app.expanded_thoughts.contains(&block.id));
+            let body = if expanded {
+                format!(
+                    "<div class=\"thought-body\">{}</div><div class=\"thought-warning\">Working note — not a verified explanation.</div>",
+                    escape_html(&block.text)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<button class="thought{cls}" data-act="thought:{id}" data-testid="thought-{id}" aria-expanded="{expanded}"><span class="thought-label">Thought</span><span class="thought-preview">{preview}</span><span class="thought-time">{secs:.1} s</span></button>{body}"#,
+                cls = if expanded { " expanded" } else { "" },
+                id = escape_html(&block.id),
+                expanded = expanded,
+                preview = escape_html(block.text.lines().next().unwrap_or("")),
+                secs = block.seconds,
+            )
+        }
+        "say" => render_say(block),
+        "closing" => render_closing(block),
+        "cell" => render_cell(block),
+        "permission" => render_permission(block),
+        "note" => format!(
+            r#"<div class="block block-note" data-testid="block-note">{}</div>"#,
+            escape_html(&block.text)
+        ),
+        _ => format!(
+            r#"<div class="block block-generic">{}</div>"#,
+            escape_html(&block.text)
+        ),
+    }
+}
+
+fn render_closing(block: &Block) -> String {
+    let prose = if block.prose.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="md closing-prose">{}</div>"#,
+            markdown_to_html(&block.prose)
+        )
+    };
+    let mut html = format!(
+        r#"<section class="block block-closing" data-testid="block-closing">{prose}<div class="say-title">Closing</div><div class="md">{}</div>"#,
+        markdown_to_html(&block.summary)
+    );
+    for (label, items) in [
+        ("Suggestions", &block.suggestions),
+        ("Questions", &block.questions),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        html.push_str(&format!(
+            r#"<div class="closing-list"><div class="say-title">{label}</div><ul>"#
+        ));
+        for item in items {
+            html.push_str(&format!("<li>{}</li>", escape_html(item)));
+        }
+        html.push_str("</ul></div>");
+    }
+    html.push_str("</section>");
+    html
+}
+
+fn render_say(block: &Block) -> String {
+    match block.say_kind.as_str() {
+        "math" => {
+            let title = if block.title.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"say-title\">{}</div>",
+                    escape_html(&block.title)
+                )
+            };
+            let caption = if block.caption.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"math-caption\">{}</div>",
+                    escape_html(&block.caption)
+                )
+            };
+            format!(
+                r#"<div class="block block-say say-math" data-testid="say-math">{title}<div class="math-block" data-testid="math-block"><div class="math">{}</div>{caption}</div></div>"#,
+                escape_html(&block.text)
+            )
+        }
+        "diagram" => {
+            let labels = block
+                .labels
+                .iter()
+                .map(|label| format!("<div class=\"diagram-node\">{}</div>", escape_html(label)))
+                .collect::<Vec<_>>()
+                .join("<div class=\"diagram-arrow\" aria-hidden=\"true\">→</div>");
+            let caption = if block.caption.is_empty() {
+                String::new()
+            } else {
+                format!("<figcaption>{}</figcaption>", escape_html(&block.caption))
+            };
+            format!(
+                r#"<figure class="block block-say say-diagram diagram" data-testid="say-diagram" aria-label="{}"><div class="diagram-flow" data-testid="diagram-flow">{labels}</div>{caption}</figure>"#,
+                escape_html(&block.title)
+            )
+        }
+        _ => {
+            let title = if block.title.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"say-title\">{}</div>",
+                    escape_html(&block.title)
+                )
+            };
+            format!(
+                r#"<section class="block block-say say-markdown" data-testid="say-markdown">{title}<div class="md">{}</div>{}</section>"#,
+                markdown_to_html(&block.text),
+                render_artifacts(block)
+            )
+        }
+    }
+}
+
+fn render_artifacts(block: &Block) -> String {
+    if block.artifacts.is_empty() {
+        return String::new();
+    }
+    let mut html = String::from("<div class=\"artifact-chips\">");
+    for (index, artifact) in block.artifacts.iter().enumerate() {
+        html.push_str(&format!(
+            "<button class=\"artifact-chip\" data-act=\"artifact:{}:{index}\" data-testid=\"artifact-{index}\"><span class=\"artifact-icon\">▢</span><span class=\"artifact-chip-text\"><span class=\"artifact-chip-title\">{}</span><span class=\"artifact-chip-summary\">{}</span></span><span class=\"artifact-arrow\">›</span></button>",
+            escape_html(&block.id), escape_html(&artifact.title), escape_html(&artifact.summary)
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn render_cell(block: &Block) -> String {
+    let state_label = match block.state.as_str() {
+        "error" => "Failed",
+        "cancelled" => "Cancelled",
+        "running" => "Running",
+        _ => "Done",
+    };
+    let state_class = match block.state.as_str() {
+        "error" => "error",
+        "cancelled" => "cancelled",
+        "running" => "running",
+        _ => "ok",
+    };
+    let rerun = if block.state == "ok" {
+        format!(
+            "<button class=\"mini-button\" data-act=\"rerun:{}\" data-testid=\"cell-rerun-{}\">Rerun</button>",
+            block.n, block.n
+        )
+    } else {
+        String::new()
+    };
+    let n = block.n;
+    let expanded = with_app(|app| app.expanded_tracebacks.contains(&block.n));
+    let traceback = if block.traceback.is_empty() {
+        String::new()
+    } else {
+        let toggle = format!(
+            "<button class=\"mini-button traceback-toggle\" data-act=\"traceback:{n}\" data-testid=\"traceback-toggle-{n}\">{} Traceback</button>",
+            if expanded { "▾" } else { "▸" }
+        );
+        if expanded {
+            format!(
+                "{toggle}<pre class=\"traceback\" data-testid=\"traceback-{n}\">{}</pre>",
+                escape_html(&block.traceback)
+            )
+        } else {
+            toggle
+        }
+    };
+    let rerun_label = match block.rerun_of {
+        Some(index) => format!("<span class=\"rerun-label\">rerun of cell {index}</span>"),
+        None => String::new(),
+    };
+    let stdout = if block.stdout.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<pre class=\"cell-output\" data-testid=\"cell-output-{}\">{}</pre>",
+            block.n,
+            escape_html(&block.stdout)
+        )
+    };
+    let result = if block.result.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"cell-result\">{}</div>",
+            escape_html(&block.result)
+        )
+    };
+    let annotations = if block.annotations.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"cell-annotations\">{}</div>",
+            block
+                .annotations
+                .iter()
+                .map(|annotation| format!(
+                    "<span class=\"annotation-chip\">{}</span>",
+                    escape_html(annotation)
+                ))
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+    format!(
+        r#"<article class="block cell cell-{state_class}" data-testid="cell-{n}" aria-label="REPL cell {n}, {state_label}">
+<div class="cell-head"><span class="cell-state">{state_label}</span><span class="cell-number">cell {n}</span>{rerun_label}<span class="cell-spacer"></span>{rerun}</div>
+<pre class="cell-code" data-testid="cell-code-{n}">{code}</pre>
+{stdout}{result}{annotations}{traceback}
+</article>"#,
+        n = block.n,
+        code = escape_html(&block.code),
+        state_class = state_class,
+        state_label = state_label,
+    )
+}
+
+fn render_permission(block: &Block) -> String {
+    if block.action == "operator.ask" {
+        return render_question(block);
+    }
+    let pending = block.state == "pending";
+    let state_label = match block.state.as_str() {
+        "approved" => "Permission approved",
+        "denied" => "Permission denied",
+        _ => "Permission pending",
+    };
+    let status = match block.state.as_str() {
+        "approved" => format!(
+            "<div class=\"permission-status approved\" role=\"status\">Approved — the action was allowed to proceed.</div>"
+        ),
+        "denied" => format!(
+            "<div class=\"permission-status denied\" role=\"status\">Denied — the action did not run.</div>"
+        ),
+        _ => String::new(),
+    };
+    let actions = if pending {
+        format!(
+            r#"<div class="permission-actions"><button class="button deny-button" data-act="permission:deny:{id}" data-testid="permission-deny-{id}">Deny</button><button class="button approve-button" data-act="permission:once:{id}" data-testid="permission-approve-{id}">Approve once</button><button class="button approve-button" data-act="permission:session:{id}" data-testid="permission-session-{id}">Allow session</button><button class="button approve-button" data-act="permission:workspace:{id}" data-testid="permission-workspace-{id}">Allow workspace</button><button class="button approve-button" data-act="permission:global:{id}" data-testid="permission-global-{id}">Allow global</button></div>"#,
+            id = escape_html(&block.id)
+        )
+    } else {
+        String::new()
+    };
+    let provenance = [
+        ("REQUESTING", &block.requesting),
+        ("NEED", &block.need),
+        ("PATTERN", &block.pattern),
+        ("CONSEQUENCE", &block.consequence),
+        ("SOURCE", &block.source_layers.join(", ")),
+        ("WINNING RULE", &block.winning_rule),
+        ("DEFAULT", &block.default),
+    ]
+    .iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(label, value)| {
+        format!(
+            "<div><span class=\"meta-label\">{label}</span><code>{}</code></div>",
+            escape_html(value)
+        )
+    })
+    .collect::<String>();
+    format!(
+        r#"<section class="block block-permission permission-{state}" data-testid="permission-{id}" role="region" aria-label="Permission request">
+<div class="permission-head"><span class="permission-dot"></span><span>{state_label}</span></div>
+<h3 class="permission-title">{ask}</h3>
+<div class="permission-meta"><div><span class="meta-label">ACTION</span><code>{action}</code></div><div><span class="meta-label">RESOURCE</span><code>{resource}</code></div>{provenance}</div>
+{status}{actions}
+</section>"#,
+        id = escape_html(&block.id),
+        state = escape_html(&block.state),
+        state_label = state_label,
+        ask = escape_html(if block.ask.is_empty() {
+            "Allow this action?"
+        } else {
+            &block.ask
+        }),
+        action = escape_html(&block.action),
+        resource = escape_html(&block.resource),
+        provenance = provenance,
+    )
+}
+
+fn render_question(block: &Block) -> String {
+    let pending = block.state == "pending";
+    let id = escape_html(&block.id);
+    let state_label = match block.state.as_str() {
+        "answered" => "Question answered",
+        "declined" => "Question declined",
+        "expired" => "Question expired",
+        "cancelled" => "Question cancelled",
+        _ => "Question pending",
+    };
+    let options = if block.options.is_empty() {
+        String::new()
+    } else {
+        let mut out = String::from(r#"<div class="question-options">"#);
+        for (index, option) in block.options.iter().enumerate() {
+            let disabled = if pending { "" } else { " disabled" };
+            out.push_str(&format!(
+                r#"<button class="button question-option" data-act="askindex:{id}:{index}" data-testid="question-option-{id}-{index}"{disabled}>{}. {}</button>"#,
+                index + 1,
+                escape_html(option)
+            ));
+        }
+        out.push_str("</div>");
+        out
+    };
+    let free_text = if pending && block.options.is_empty() {
+        format!(
+            r#"<div class="question-answer"><input id="question-input-{id}" data-testid="question-input-{id}" placeholder="Type your answer"><button class="button approve-button" data-act="asktext:{id}" data-testid="question-send-{id}">Send</button></div>"#
+        )
+    } else {
+        String::new()
+    };
+    let actions = if pending {
+        format!(
+            r#"<div class="permission-actions"><button class="button deny-button" data-act="askdecline:{id}" data-testid="question-decline-{id}">Decline</button></div>"#
+        )
+    } else {
+        String::new()
+    };
+    let answer = if block.answer.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="question-answer-recorded">Answer: {}</div>"#,
+            escape_html(block.answer.trim())
+        )
+    };
+    format!(
+        r#"<section class="block block-question question-{state}" data-testid="question-{id}" role="region" aria-label="Operator question">
+<div class="permission-head"><span class="permission-dot"></span><span>{state_label}</span></div>
+<h3 class="permission-title">{ask}</h3>
+{options}{free_text}{answer}{actions}
+</section>"#,
+        state = escape_html(&block.state),
+        ask = escape_html(if block.ask.is_empty() {
+            "The agent asked a question."
+        } else {
+            &block.ask
+        }),
+    )
+}
+
+fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
+    let tabs = [
+        ("context", "Context"),
+        ("repl", "REPL"),
+        ("run", "Run"),
+        ("plugins", "Plugins"),
+    ];
+    let tab_html = tabs.iter().map(|(id, label)| {
+        let selected = if *id == tab { "active" } else { "" };
+        format!("<button class=\"inspector-tab {selected}\" role=\"tab\" aria-selected=\"{selected_bool}\" data-act=\"tab:{id}\" data-testid=\"inspector-tab-{id}\">{label}</button>", selected_bool = *id == tab)
+    }).collect::<String>();
+    let panel = match tab {
+        "repl" => render_repl_panel(snapshot),
+        "run" => render_run_panel(snapshot),
+        "plugins" => render_plugins_panel(snapshot),
+        _ => render_context_panel(snapshot),
+    };
+    format!(
+        r#"<aside class="inspector" role="complementary" aria-label="Session inspector" data-testid="inspector">
+<div class="inspector-head"><div class="inspector-tabs" role="tablist" aria-label="Inspector sections">{tab_html}</div><button class="icon-button close-inspector" data-act="close-inspector" data-testid="inspector-close" aria-label="Close inspector">×</button></div>
+<div class="inspector-panel" role="tabpanel">{panel}</div>
+</aside>"#
+    )
+}
+
+fn render_context_panel(snapshot: &Snapshot) -> String {
+    let sections = snapshot.context.sections.iter().map(|section| {
+        format!("<div class=\"context-row\"><span>{}</span><span class=\"context-tokens\">{}</span></div><progress class=\"context-bar\" max=\"{}\" value=\"{}\"></progress>", escape_html(&section.label), section.tokens, snapshot.context.window.max(1), section.tokens)
+    }).collect::<String>();
+    let annotations = snapshot.repl.annotations.iter().map(|annotation| {
+        format!("<div class=\"annotation\"><div class=\"annotation-head\"><code>{}</code><span class=\"annotation-state {}\">{}</span></div><p>{}</p></div>", escape_html(&annotation.name), escape_html(&annotation.state), escape_html(&annotation.state), escape_html(&annotation.summary))
+    }).collect::<String>();
+    let measured = snapshot.context.measured || snapshot.context.used.is_some();
+    let percent_label = if measured {
+        format!("{}%", snapshot.context.percent.unwrap_or(0))
+    } else {
+        String::from("?")
+    };
+    let meter_value = snapshot.context.percent.unwrap_or(0);
+    let count = if measured {
+        format!(
+            "{} of {} tokens",
+            snapshot.context.used.unwrap_or(0),
+            snapshot.context.window
+        )
+    } else {
+        String::from("not measured yet")
+    };
+    format!(
+        r#"<div class="context-panel"><div class="context-top"><span class="context-title">Context window</span><span class="context-percent">{percent_label}</span></div><progress class="context-meter" max="100" value="{meter_value}"></progress><div class="context-count">{count}</div><div class="panel-section-label">Sections</div>{sections}<div class="panel-section-label">Annotations kept through compaction</div>{annotations}</div>"#
+    )
+}
+
+fn render_repl_panel(snapshot: &Snapshot) -> String {
+    let cells = snapshot.transcript.iter().filter(|block| block.kind == "cell").map(|block| {
+        format!("<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>cell {}</strong><div class=\"event-detail\">{} · {}</div></div></div>", block.n, escape_html(if block.code.is_empty() { "empty" } else { block.code.lines().next().unwrap_or("") }), escape_html(&block.state))
+    }).collect::<String>();
+    format!(
+        "<div class=\"repl-panel\"><div class=\"panel-section-label\">Executions</div>{cells}</div>"
+    )
+}
+
+fn render_run_panel(snapshot: &Snapshot) -> String {
+    let events = snapshot.run.events.iter().map(|event| {
+        format!("<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>", escape_html(&event.label), escape_html(&event.detail))
+    }).collect::<String>();
+    format!(
+        "<div class=\"run-panel\"><div class=\"panel-section-label\">Run · {}</div>{}<div class=\"panel-section-label\">Turns</div><div class=\"run-turns\">{}</div></div>",
+        escape_html(&snapshot.run.model),
+        events,
+        snapshot.run.turns
+    )
+}
+
+fn render_plugins_panel(snapshot: &Snapshot) -> String {
+    let plugins = snapshot.plugins.iter().map(|plugin| {
+        format!("<div class=\"plugin-row\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>", escape_html(&plugin.state), escape_html(&plugin.name), escape_html(&plugin.description))
+    }).collect::<String>();
+    let pane = snapshot
+        .plugin_pane
+        .as_ref()
+        .map(|pane| {
+            let mut html = String::from("<div class=\"plugin-pane\" data-testid=\"plugin-pane\">");
+            if let Some(nodes) = pane
+                .get("scene")
+                .and_then(|scene| scene.get("nodes"))
+                .and_then(Value::as_array)
+            {
+                for node in nodes {
+                    let name = node.get("name").and_then(Value::as_str).unwrap_or("");
+                    let text = node.get("text").and_then(Value::as_str).unwrap_or("");
+                    html.push_str(&format!(
+                        "<div class=\"plugin-node\"><strong>{}</strong><p>{}</p></div>",
+                        escape_html(name),
+                        escape_html(text)
+                    ));
+                }
+            }
+            html.push_str("</div>");
+            html
+        })
+        .unwrap_or_default();
+    format!(
+        "<div class=\"plugins-panel\"><div class=\"panel-section-label\">Go UI plugins</div>{pane}{plugins}</div>"
+    )
+}
+
+fn render_palette(query: &str, index: usize) -> String {
+    let commands = filtered_commands();
+    let items = commands.iter().enumerate().map(|(item_index, (id, label, description))| {
+        let selected = if item_index == index { " selected" } else { "" };
+        format!("<button class=\"palette-item{selected}\" data-act=\"palette-cmd:{id}\" data-testid=\"palette-item-{id}\"><span class=\"palette-item-title\">{label}</span><span class=\"palette-item-desc\">{description}</span></button>")
+    }).collect::<String>();
+    format!(
+        "<div class=\"modal-layer\" role=\"presentation\"><div class=\"modal-backdrop\" data-act=\"close-palette\"></div><div class=\"command-palette\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Command palette\" data-testid=\"command-palette\"><div class=\"palette-search\"><span aria-hidden=\"true\">⌕</span><input data-testid=\"palette-input\" aria-label=\"Search commands\" placeholder=\"Search commands…\" value=\"{}\" autofocus /></div><div class=\"palette-list\">{items}</div><div class=\"palette-footer\">↑↓ navigate · Enter run · Esc close</div></div></div>",
+        escape_html(query)
+    )
+}
+
+fn render_help() -> String {
+    r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="close-help"></div><div class="modal-card help-dialog" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" data-testid="help-dialog"><div class="modal-head"><h2>Keyboard shortcuts</h2><button class="icon-button" data-act="close-help" data-testid="help-close" aria-label="Close help">×</button></div><div class="help-grid"><div><kbd>Ctrl/⌘ K</kbd><span>Command palette</span></div><div><kbd>Enter</kbd><span>Send prompt</span></div><div><kbd>Shift Enter</kbd><span>New line</span></div><div><kbd>Esc</kbd><span>Close overlay / cancel</span></div><div><kbd>F1 / ?</kbd><span>Open help</span></div><div><kbd>t</kbd><span>Cycle style in palette</span></div></div><p class="help-note">All controls remain reachable by keyboard. Permission dialogs block the run until approved or denied.</p></div></div>"#.to_owned()
+}
+
+fn render_artifact(title: &str, filename: &str, summary: &str, content: &str) -> String {
+    format!(
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="close-artifact"></div><div class="artifact-drawer" role="dialog" aria-modal="true" aria-label="{title}" data-testid="artifact-dialog"><div class="modal-head"><div><div class="artifact-head-title">{title}</div><div class="artifact-head-file">{filename}</div></div><button class="icon-button" data-act="close-artifact" data-testid="artifact-close" aria-label="Close artifact">×</button></div><div class="artifact-summary">{summary}</div><pre class="artifact-content" data-testid="artifact-content">{content}</pre></div></div>"#,
+        title = escape_html(title),
+        filename = escape_html(filename),
+        summary = escape_html(summary),
+        content = escape_html(content)
+    )
+}
+
+fn markdown_to_html(text: &str) -> String {
+    let mut html = String::new();
+    let mut in_list = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if in_list {
+                html.push_str("</ul>");
+                in_list = false;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("## ") {
+            if in_list {
+                html.push_str("</ul>");
+                in_list = false;
+            }
+            html.push_str(&format!("<h2>{}</h2>", inline_markdown(rest)));
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            if in_list {
+                html.push_str("</ul>");
+                in_list = false;
+            }
+            html.push_str(&format!("<h1>{}</h1>", inline_markdown(rest)));
+        } else if let Some(rest) = line.strip_prefix("- ") {
+            if !in_list {
+                html.push_str("<ul>");
+                in_list = true;
+            }
+            html.push_str(&format!("<li>{}</li>", inline_markdown(rest)));
+        } else {
+            if in_list {
+                html.push_str("</ul>");
+                in_list = false;
+            }
+            html.push_str(&format!("<p>{}</p>", inline_markdown(line)));
+        }
+    }
+    if in_list {
+        html.push_str("</ul>");
+    }
+    html
+}
+
+fn inline_markdown(text: &str) -> String {
+    let escaped = escape_html(text);
+    let mut out = String::new();
+    let mut chars = escaped.chars().peekable();
+    let mut in_code = false;
+    let mut in_bold = false;
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            in_code = !in_code;
+            out.push_str(if in_code { "<code>" } else { "</code>" });
+        } else if c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            in_bold = !in_bold;
+            out.push_str(if in_bold { "<strong>" } else { "</strong>" });
+        } else {
+            out.push(c);
+        }
+    }
+    if in_code {
+        out.push_str("</code>");
+    }
+    if in_bold {
+        out.push_str("</strong>");
+    }
+    out
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn parse_block_value(value: &Value) -> Block {
+    serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, render_block};
+
+    #[test]
+    fn an_operator_question_renders_options_and_free_text_controls() {
+        let block = Block {
+            kind: String::from("permission"),
+            id: String::from("ask_1"),
+            action: String::from("operator.ask"),
+            ask: String::from("Which board is live?"),
+            options: vec![
+                String::from(".automata/todo"),
+                String::from(".automata/plan"),
+            ],
+            state: String::from("pending"),
+            ..Block::default()
+        };
+        let html = render_block(&block);
+        assert!(html.contains("Which board is live?"), "{html}");
+        assert!(html.contains("question-option-ask_1-0"), "{html}");
+        assert!(html.contains(".automata/todo"), "{html}");
+        assert!(html.contains("question-decline-ask_1"), "{html}");
+
+        let open = Block {
+            kind: String::from("permission"),
+            id: String::from("ask_2"),
+            action: String::from("operator.ask"),
+            ask: String::from("What should I call it?"),
+            state: String::from("pending"),
+            ..Block::default()
+        };
+        let html = render_block(&open);
+        assert!(html.contains("question-input-ask_2"), "{html}");
+        assert!(html.contains("question-send-ask_2"), "{html}");
+    }
+
+    #[test]
+    fn a_closing_block_renders_its_summary_and_non_empty_lists() {
+        let block = Block {
+            kind: String::from("closing"),
+            id: String::from("closing-1"),
+            summary: String::from("Fixed the parser."),
+            prose: String::from("Yes, finished."),
+            suggestions: vec![String::from("tidy the census")],
+            questions: Vec::new(),
+            ..Block::default()
+        };
+        let html = render_block(&block);
+        assert!(html.contains("block-closing"), "{html}");
+        assert!(html.contains("Yes, finished."), "{html}");
+        assert!(html.contains("Fixed the parser."), "{html}");
+        assert!(html.contains("tidy the census"), "{html}");
+        assert!(html.contains("Suggestions"), "{html}");
+        assert!(!html.contains("Questions"), "{html}");
+        assert!(!html.contains("{\"summary\""), "{html}");
+    }
+}

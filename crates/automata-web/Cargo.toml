@@ -1,0 +1,39 @@
+[package]
+name = "automata-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Loopback Rust web backend for Automata."
+
+[[bin]]
+name = "automata-web"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8.9", features = ["json", "http1", "tokio"] }
+futures-util = "0.3.31"
+tokio = { version = "1.54.0", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "sync",
+  "time",
+  "signal",
+] }
+automata-ui = { path = "../../../automata-base/crates/automata-ui" }
+automata-plugins = { path = "../../../automata-base/crates/automata-plugins" }
+automata-config = { path = "../../../automata-base/crates/automata-config" }
+automata-core = { path = "../../../automata-base/crates/automata-core" }
+automata-proto = { path = "../../../automata-base/crates/automata-proto" }
+automata-provider = { path = "../../../automata-base/crates/automata-provider" }
+automata-secrets = { path = "../../../automata-base/crates/automata-secrets" }
+
+[dev-dependencies]
+automata-testkit = { path = "../../../automata-base/crates/automata-testkit" }
+
+[lints]
+workspace = true

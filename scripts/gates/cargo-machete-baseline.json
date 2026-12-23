@@ -1,0 +1,8 @@
+{
+  "crates": [
+    {
+      "package_name": "automata-ui-web",
+      "unused": ["js-sys"]
+    }
+  ]
+}

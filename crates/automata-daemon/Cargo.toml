@@ -1,0 +1,57 @@
+[package]
+name = "automata-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+description = "The workspace daemon: one writer, one event log."
+
+[[bin]]
+name = "automatad"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+nix.workspace = true
+automata-core = { path = "../../../automata-base/crates/automata-core" }
+automata-config = { path = "../../../automata-base/crates/automata-config" }
+automata-proto = { path = "../../../automata-base/crates/automata-proto" }
+automata-store = { path = "../../../automata-base/crates/automata-store" }
+automata-events = { path = "../../../automata-base/crates/automata-events" }
+automata-errors = { path = "../../../automata-base/crates/automata-errors" }
+automata-agent = { path = "../../../automata-base/crates/automata-agent" }
+automata-context = { path = "../../../automata-base/crates/automata-context" }
+automata-budget = { path = "../../../automata-base/crates/automata-budget" }
+automata-provider = { path = "../../../automata-base/crates/automata-provider" }
+automata-kernel = { path = "../../../automata-base/crates/automata-kernel" }
+automata-tools = { path = "../../../automata-base/crates/automata-tools" }
+automata-repl-tools = { path = "../../../automata-base/crates/automata-repl-tools" }
+automata-repl-mcp = { path = "../../../automata-base/crates/automata-repl-mcp" }
+automata-mcp = { path = "../../../automata-base/crates/automata-mcp" }
+automata-net = { path = "../../../automata-base/crates/automata-net" }
+automata-bridge = { path = "../../../automata-base/crates/automata-bridge" }
+automata-knowledge = { path = "../../../automata-base/crates/automata-knowledge" }
+automata-roles = { path = "../../../automata-base/crates/automata-roles" }
+automata-vault = { path = "../../../automata-base/crates/automata-vault" }
+automata-vault-tools = { path = "../../../automata-base/crates/automata-vault-tools" }
+automata-graph = { path = "../../../automata-base/crates/automata-graph" }
+automata-permissions = { path = "../../../automata-base/crates/automata-permissions" }
+automata-skills = { path = "../../../automata-base/crates/automata-skills" }
+automata-sandbox = { path = "../../../automata-base/crates/automata-sandbox" }
+automata-plan = { path = "../../../automata-base/crates/automata-plan" }
+automata-orchestrator = { path = "../../../automata-base/crates/automata-orchestrator" }
+automata-questions = { path = "../../../automata-base/crates/automata-questions" }
+automata-lsp = { path = "../../../automata-base/crates/automata-lsp" }
+automata-app = { path = "../../../automata-base/crates/automata-app" }
+automata-secrets = { path = "../../../automata-base/crates/automata-secrets" }
+automata-web = { path = "../automata-web" }
+automata-workflow-host = { path = "../../../automata-base/crates/automata-workflow-host" }
+automata-cli = { path = "../automata-cli" }
+
+[dev-dependencies]
+automata-testkit = { path = "../../../automata-base/crates/automata-testkit" }
+automata-events = { path = "../../../automata-base/crates/automata-events" }
+
+[lints]
+workspace = true

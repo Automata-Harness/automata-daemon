@@ -1,0 +1,3466 @@
+//! Rust loopback web backend for Automata.
+//!
+//! One process serves the embedded Rust/WASM frontend and a deterministic
+//! session snapshot/action contract over loopback HTTP + SSE. It is the web
+//! backend the TUI and GUI mirror; no Python or JavaScript application code
+//! lives here.
+
+// Recovered TUI/web/gui/lsp clients predate strict clippy adoption; their
+// behaviour is covered by the TUI and web gate tests.
+#![allow(
+    clippy::assigning_clones,
+    clippy::bool_assert_comparison,
+    clippy::bool_to_int_with_if,
+    clippy::branches_sharing_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    dead_code,
+    clippy::assert_is_empty,
+    clippy::manual_assert_eq,
+    clippy::needless_borrow,
+    clippy::single_char_pattern,
+    clippy::derivable_impls,
+    clippy::doc_link_with_quotes,
+    clippy::literal_string_with_formatting_args,
+    clippy::doc_markdown,
+    clippy::double_must_use,
+    clippy::empty_line_after_doc_comments,
+    clippy::expect_used,
+    clippy::field_reassign_with_default,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::future_not_send,
+    clippy::if_not_else,
+    clippy::if_same_then_else,
+    clippy::items_after_statements,
+    clippy::manual_checked_ops,
+    clippy::manual_clamp,
+    clippy::manual_div_ceil,
+    clippy::manual_is_multiple_of,
+    clippy::manual_is_variant_and,
+    clippy::map_unwrap_or,
+    clippy::match_like_matches_macro,
+    clippy::match_same_arms,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::needless_continue,
+    clippy::needless_pass_by_ref_mut,
+    clippy::needless_pass_by_value,
+    clippy::nonminimal_bool,
+    clippy::option_if_let_else,
+    clippy::or_fun_call,
+    clippy::redundant_clone,
+    clippy::semicolon_if_nothing_returned,
+    clippy::significant_drop_in_scrutinee,
+    clippy::significant_drop_tightening,
+    clippy::single_match_else,
+    clippy::struct_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args,
+    clippy::unnested_or_patterns,
+    clippy::unnecessary_join,
+    clippy::unreadable_literal,
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unwrap_used,
+    clippy::useless_format,
+    clippy::useless_let_if_seq
+)]
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use automata_provider::discovery::ModelDeclaration;
+use axum::extract::{Query, State as AxumState};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+fn declaration_json(provider: &str, declaration: &ModelDeclaration) -> Value {
+    let mut capabilities = Vec::new();
+    if declaration.tools == Some(true) {
+        capabilities.push("tools");
+    }
+    if declaration.streaming == Some(true) {
+        capabilities.push("streaming");
+    }
+    if declaration.reasoning == Some(true) {
+        capabilities.push("reasoning");
+    }
+    if declaration.vision == Some(true) {
+        capabilities.push("vision");
+    }
+    json!({
+        "id": declaration.id,
+        "label": declaration.id,
+        "provider": provider,
+        "context": declaration.context,
+        "max_output": declaration.max_output,
+        "efforts": declaration.efforts,
+        "default_effort": declaration.default_effort,
+        "vision": declaration.vision,
+        "tools": declaration.tools,
+        "streaming": declaration.streaming,
+        "reasoning": declaration.reasoning,
+        "capabilities": capabilities,
+    })
+}
+
+fn discover_models(
+    base_url: &str,
+    api_key: &str,
+    provider: &str,
+) -> Result<Vec<ModelDeclaration>, String> {
+    if let Some(rest) = base_url.strip_prefix("fixture://") {
+        let prefix = if rest.is_empty() { "model" } else { rest };
+        return Ok(vec![
+            ModelDeclaration::id_only(format!("{prefix}-reasoner")),
+            ModelDeclaration::id_only(format!("{prefix}-chat")),
+        ]);
+    }
+    let artifacts = automata_provider::discovery::machine_state_root()
+        .map(|root| root.join("models-http"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp/automata-web-models-http"));
+    let secret = automata_secrets::Secret::new(api_key.to_owned());
+    let transport = automata_provider::NetTransport::new(
+        base_url,
+        automata_provider::NetworkMode::On,
+        artifacts,
+    )
+    .map_err(|error| error.to_string())?
+    .with_deadline(Duration::from_secs(15))
+    .with_credential(automata_provider::Auth::bearer(), move |client| {
+        let registered = client.with_credential(&secret);
+        let reader = Box::new(move || secret.expose().to_owned());
+        (registered, reader)
+    });
+    let declarations = automata_provider::discovery::fetch_models(&transport, base_url, &[])
+        .map_err(|error| error.to_string())?;
+    if declarations.is_empty() {
+        return Err(String::from("the endpoint returned no models"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    if let Some(store) = automata_provider::discovery::ModelStore::default_store() {
+        for declaration in &declarations {
+            let mut profile = automata_provider::discovery::ModelProfile::new(
+                provider,
+                base_url,
+                declaration.id.clone(),
+                automata_provider::Protocol::ChatCompletions,
+                declaration.revision.clone(),
+                now,
+            );
+            profile.apply_declaration(declaration, now);
+            store.save(&profile).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(declarations)
+}
+mod checkpoint;
+mod daemon;
+use daemon::DaemonRuntime;
+
+const INDEX_HTML: &str = include_str!("../static/index.html");
+const STYLES_CSS: &str = include_str!("../static/styles.css");
+const APP_JS: &str = include_str!("../static/app.js");
+const BOOT_JS: &str = include_str!("../static/boot.js");
+const APP_WASM: &[u8] = include_bytes!("../static/app_bg.wasm");
+const UI_MARKER: &str = "X-Automata-UI";
+const MAX_PROMPT_CHARS: usize = 20_000;
+/// Default loopback port for the daemon-hosted web surface.
+pub const DEFAULT_PORT: u16 = 8787;
+
+/// One web backend state shared by all handlers and stream tasks.
+#[derive(Clone)]
+struct LoadedPlugin {
+    name: String,
+    targets: Vec<automata_plugins::PluginTarget>,
+    host: Arc<Mutex<automata_plugins::PluginHost>>,
+    control: Arc<Mutex<Option<Value>>>,
+    pane: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct WebState {
+    inner: Arc<Mutex<State>>,
+    updates: broadcast::Sender<Value>,
+    step_ms: u64,
+    daemon: Option<Arc<DaemonRuntime>>,
+    plugins: Vec<LoadedPlugin>,
+    todo_control: Arc<Mutex<Option<(String, Value)>>>,
+    goal_control: Arc<Mutex<Option<(String, Value)>>>,
+    url: Arc<Mutex<Option<String>>>,
+}
+
+impl std::fmt::Debug for WebState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebState")
+            .field("step_ms", &self.step_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebState {
+    /// Build a backend with the showcase scenario and a streaming step.
+    #[must_use]
+    pub fn new(step_ms: u64) -> Self {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::new_with_workspace(&workspace, step_ms)
+    }
+
+    fn new_with_workspace(workspace: &std::path::Path, step_ms: u64) -> Self {
+        let (updates, _) = broadcast::channel(128);
+        Self {
+            inner: Arc::new(Mutex::new(State::showcase())),
+            updates,
+            step_ms,
+            daemon: None,
+            plugins: load_plugins(workspace),
+            todo_control: Arc::new(Mutex::new(None)),
+            goal_control: Arc::new(Mutex::new(None)),
+            url: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Build a backend connected to a real `automatad` daemon for `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the daemon cannot be started or attached.
+    pub fn new_daemon(workspace: PathBuf, binary: Option<PathBuf>) -> Result<Self, String> {
+        Self::new_daemon_with_trust(workspace, binary, None)
+    }
+
+    /// Build a backend attached to a daemon that reads the named trust record.
+    pub fn new_daemon_with_trust(
+        workspace: PathBuf,
+        binary: Option<PathBuf>,
+        trust_record: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let (updates, _) = broadcast::channel(128);
+        let runtime = DaemonRuntime::start(workspace, binary, trust_record, updates.clone())?;
+        let workspace = runtime.workspace().to_path_buf();
+        Ok(Self {
+            inner: Arc::new(Mutex::new(State::empty())),
+            updates,
+            step_ms: 0,
+            daemon: Some(runtime),
+            plugins: load_plugins(&workspace),
+            todo_control: Arc::new(Mutex::new(None)),
+            goal_control: Arc::new(Mutex::new(None)),
+            url: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Build a backend attached to an already-running `automatad` socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the daemon socket cannot be reached or bootstrapped.
+    pub fn new_attached(workspace: PathBuf, socket: PathBuf) -> Result<Self, String> {
+        let (updates, _) = broadcast::channel(128);
+        let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
+        let workspace = runtime.workspace().to_path_buf();
+        Ok(Self {
+            inner: Arc::new(Mutex::new(State::empty())),
+            updates,
+            step_ms: 0,
+            daemon: Some(runtime),
+            plugins: load_plugins(&workspace),
+            todo_control: Arc::new(Mutex::new(None)),
+            goal_control: Arc::new(Mutex::new(None)),
+            url: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// The bound loopback URL, once the server is listening.
+    #[must_use]
+    pub fn url(&self) -> Option<String> {
+        self.url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_url(&self, url: &str) {
+        *self
+            .url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.to_owned());
+    }
+
+    /// Whether this state is connected to a real daemon.
+    #[must_use]
+    pub fn is_daemon(&self) -> bool {
+        self.daemon.is_some()
+    }
+
+    /// Daemon details for health reporting.
+    #[must_use]
+    pub fn daemon_info(&self) -> Option<Value> {
+        self.daemon.as_ref().map(|daemon| {
+            json!({
+                "workspace": daemon.workspace().display().to_string(),
+                "socket": daemon.socket().display().to_string(),
+                "owns_child": daemon.owns_child(),
+                "pid": daemon.pid(),
+            })
+        })
+    }
+
+    /// Current snapshot as JSON for the default web surface.
+    #[must_use]
+    pub fn snapshot(&self) -> Value {
+        self.snapshot_for_surface(automata_core::Surface::Web)
+    }
+
+    /// Snapshot for one surface: plugin contributions are scoped to plugins
+    /// whose effective targets include that surface.
+    #[must_use]
+    pub fn snapshot_for_surface(&self, surface: automata_core::Surface) -> Value {
+        let mut snapshot = if let Some(daemon) = &self.daemon {
+            daemon.snapshot()
+        } else {
+            lock(&self.inner).snapshot()
+        };
+        self.attach_plugin_controls(&mut snapshot, surface);
+        snapshot
+    }
+
+    /// Lean snapshot for the TUI: heavy tab payloads are fetched lazily.
+    ///
+    /// The legacy `/api/state` contract stays unchanged for the web UI and
+    /// tests; the TUI's `/api/tui/state` route uses this projection so an idle
+    /// poll or a transcript update does not repeat the full context history.
+    #[must_use]
+    pub fn snapshot_tui(&self) -> Value {
+        let mut snapshot = if let Some(daemon) = &self.daemon {
+            daemon.snapshot_tui()
+        } else {
+            lock(&self.inner).snapshot()
+        };
+        self.attach_plugin_controls(&mut snapshot, automata_core::Surface::Tui);
+        snapshot
+    }
+
+    fn active_plugins(&self, surface: automata_core::Surface) -> Vec<&LoadedPlugin> {
+        let mut active: Vec<&LoadedPlugin> = self
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.targets.contains(&surface))
+            .collect();
+        active.sort_by_key(|plugin| plugin.name != "ui-panels");
+        active
+    }
+
+    fn plugin_active_on(&self, name: &str, surface: automata_core::Surface) -> bool {
+        self.plugins
+            .iter()
+            .any(|plugin| plugin.name == name && plugin.targets.contains(&surface))
+    }
+
+    fn merged_control_for(&self, surface: automata_core::Surface) -> Option<Value> {
+        let active = self.active_plugins(surface);
+        let documents: Vec<Value> = active
+            .iter()
+            .filter_map(|plugin| lock(&plugin.control).clone())
+            .collect();
+        merge_control_documents(&documents)
+    }
+
+    fn session_naming_template(&self, surface: automata_core::Surface) -> String {
+        self.merged_control_for(surface)
+            .and_then(|control| control.get("session_naming").cloned())
+            .and_then(|naming| {
+                naming
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| String::from("{workspace} D{day} @ {time} - {topic}"))
+    }
+
+    fn attach_plugin_controls(&self, snapshot: &mut Value, surface: automata_core::Surface) {
+        let active = self.active_plugins(surface);
+        if let Some(pane) = active.iter().find_map(|plugin| plugin.pane.as_ref()) {
+            snapshot["plugin_pane"] = pane.clone();
+        }
+        let mut documents: Vec<Value> = active
+            .iter()
+            .filter_map(|plugin| lock(&plugin.control).clone())
+            .collect();
+        for extra in [
+            self.todo_control(snapshot, surface),
+            self.goal_control(snapshot, surface),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            documents.push(extra);
+        }
+        if let Some(mut control) = merge_control_documents(&documents) {
+            let mut bindings = Vec::new();
+            for plugin in &active {
+                bindings.extend(lock(&plugin.host).registration().keybindings.clone());
+            }
+            if !bindings.is_empty() {
+                control["keybindings"] = json!(bindings);
+            }
+            snapshot["plugin_control"] = control;
+        }
+    }
+
+    /// Cheap epoch and revision pair for polling clients without a snapshot.
+    #[must_use]
+    pub fn epoch_revision(&self) -> (u64, u64) {
+        if let Some(daemon) = &self.daemon {
+            return daemon.revision();
+        }
+        let state = lock(&self.inner);
+        (state.epoch, state.revision)
+    }
+
+    /// The active session's captured context rounds, with message bodies.
+    #[must_use]
+    pub fn context_rounds(&self) -> Vec<Value> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.context_rounds();
+        }
+        let state = lock(&self.inner);
+        state
+            .context
+            .get("rounds")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// One captured context round by turn and round number, with its messages.
+    #[must_use]
+    pub fn context_round(&self, turn: u64, round: u64) -> Option<Value> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.context_round(turn, round);
+        }
+        let state = lock(&self.inner);
+        state
+            .context
+            .get("rounds")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|item| {
+                item.get("turn").and_then(Value::as_u64) == Some(turn)
+                    && item.get("round").and_then(Value::as_u64) == Some(round)
+            })
+            .cloned()
+    }
+
+    /// The loaded Go UI plugin host, when `plugins/ui-panels` is built.
+    #[must_use]
+    pub fn plugin_host(&self) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
+        self.plugin_host_named("ui-panels")
+            .or_else(|| self.plugins.first().map(|plugin| Arc::clone(&plugin.host)))
+    }
+
+    fn plugin_host_named(&self, name: &str) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
+        self.plugins.iter().find_map(|plugin| {
+            if plugin.name == name {
+                Some(Arc::clone(&plugin.host))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn plugin_host_named_on(
+        &self,
+        name: &str,
+        surface: automata_core::Surface,
+    ) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
+        self.plugins.iter().find_map(|plugin| {
+            if plugin.name == name && plugin.targets.contains(&surface) {
+                Some(Arc::clone(&plugin.host))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn plugin_host_on(
+        &self,
+        surface: automata_core::Surface,
+    ) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.name == "ui-panels" && plugin.targets.contains(&surface))
+            .or_else(|| {
+                self.plugins
+                    .iter()
+                    .find(|plugin| plugin.targets.contains(&surface))
+            })
+            .map(|plugin| Arc::clone(&plugin.host))
+    }
+
+    /// Live todo sidebar control for the snapshot's active workspace/session.
+    /// Cached by the todo file's length and mtime so a poll without a todo
+    /// change does not call the plugin process again.
+    /// Live goal sidebar control, cached by the goal JSON so a poll without a
+    /// goal change does not call the Go plugin process again.
+    fn goal_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
+        let goal_host = self.plugin_host_named_on("goal", surface)?;
+        let goal = snapshot.get("goal").cloned().unwrap_or(Value::Null);
+        let session = snapshot
+            .get("session")
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let workspace = snapshot
+            .get("workspace")
+            .and_then(|value| value.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let key = format!("{session}|{workspace}|{goal}");
+        let mut cache = lock(&self.goal_control);
+        if let Some((cached_key, cached_doc)) = cache.as_ref()
+            && cached_key == &key
+        {
+            return Some(cached_doc.clone());
+        }
+        let mut host = lock(&goal_host);
+        let doc = host
+            .ui_control(json!({
+                "type": "describe",
+                "context": {
+                    "goal": goal,
+                    "session": session,
+                    "workspace": workspace,
+                },
+            }))
+            .ok()?;
+        *cache = Some((key, doc.clone()));
+        Some(doc)
+    }
+
+    fn todo_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
+        let todo_host = self.plugin_host_named_on("todo", surface)?;
+        let workspace = snapshot
+            .get("workspace")
+            .and_then(|value| value.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session = snapshot
+            .get("session")
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if workspace.is_empty() || session.is_empty() {
+            return None;
+        }
+        let path = std::path::Path::new(workspace)
+            .join(".automata")
+            .join("sessions")
+            .join(session)
+            .join("todo.json");
+        let key = match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                let mtime = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_nanos());
+                format!("{workspace}|{session}|{}|{mtime}", metadata.len())
+            }
+            Err(_) => format!("{workspace}|{session}|missing"),
+        };
+        let mut cache = lock(&self.todo_control);
+        if let Some((cached_key, cached_doc)) = cache.as_ref()
+            && cached_key == &key
+        {
+            return Some(cached_doc.clone());
+        }
+        let request = json!({
+            "type": "describe",
+            "context": {"workspace": workspace, "session": session},
+        });
+        let mut host = lock(&todo_host);
+        let document = host.ui_control(request).ok()?;
+        drop(host);
+        *cache = Some((key, document.clone()));
+        Some(document)
+    }
+
+    fn commit(&self) -> Value {
+        let snapshot = {
+            let mut state = lock(&self.inner);
+            state.revision = state.revision.saturating_add(1);
+            state.snapshot()
+        };
+        let _ = self.updates.send(snapshot.clone());
+        snapshot
+    }
+
+    /// Reset to one deterministic scenario.
+    pub fn reset(&self, scenario: &str) -> Result<Value, ActionError> {
+        if self.daemon.is_some() {
+            return Err(ActionError::new(
+                "unsupported_in_daemon_mode",
+                "scenario reset is a fixture action and is not available against a live daemon",
+            ));
+        }
+        let mut state = lock(&self.inner);
+        let next_epoch = state.epoch.saturating_add(1);
+        let mut next = State::scenario(scenario)?;
+        next.epoch = next_epoch;
+        next.revision = 1;
+        *state = next;
+        let snapshot = state.snapshot();
+        drop(state);
+        let _ = self.updates.send(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Apply one synchronous action. Returns an error for invalid requests.
+    pub fn apply_sync(&self, action: &Value) -> Result<Value, ActionError> {
+        self.apply_sync_for(action, automata_core::Surface::Web)
+    }
+
+    /// Apply one synchronous action on behalf of one surface.
+    pub fn apply_sync_for(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
+        let naming_template = self.session_naming_template(surface);
+        if kind == "plugin_control" {
+            if !self
+                .plugins
+                .iter()
+                .any(|plugin| plugin.targets.contains(&surface))
+            {
+                return Err(ActionError::new(
+                    "unsupported_plugin_control",
+                    "no UI plugin with controls is loaded for this surface",
+                ));
+            }
+            let mut request = action
+                .get("action")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "describe"}));
+            let target_name = request
+                .get("plugin")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(object) = request.as_object_mut() {
+                object.remove("plugin");
+            }
+            let host = target_name
+                .as_deref()
+                .and_then(|name| self.plugin_host_named_on(name, surface))
+                .or_else(|| self.plugin_host_on(surface))
+                .ok_or_else(|| {
+                    ActionError::new(
+                        "unsupported_plugin_control",
+                        "no UI plugin with controls is loaded for this surface",
+                    )
+                })?;
+            let control = {
+                let mut host_guard = lock(&host);
+                host_guard
+                    .ui_control(request)
+                    .map_err(|error| ActionError::new("plugin_control_failed", error.to_string()))?
+            };
+            if let Some(plugin) = self
+                .plugins
+                .iter()
+                .find(|plugin| Arc::ptr_eq(&plugin.host, &host))
+                && plugin.name == "ui-panels"
+            {
+                *lock(&plugin.control) = Some(control);
+            }
+            return Ok(self.snapshot_for_surface(surface));
+        }
+        if kind == "plugin_action" {
+            let id = action.get("id").and_then(Value::as_str).unwrap_or("");
+            let context = action
+                .get("context")
+                .cloned()
+                .unwrap_or_else(|| json!({"context": "global"}));
+            let target = self
+                .plugins
+                .iter()
+                .filter(|plugin| plugin.targets.contains(&surface))
+                .map(|plugin| Arc::clone(&plugin.host))
+                .find(|host| {
+                    lock(host)
+                        .registration()
+                        .keybindings
+                        .iter()
+                        .any(|binding| binding.id == id)
+                })
+                .ok_or_else(|| {
+                    ActionError::new(
+                        "unsupported_plugin_action",
+                        "no UI plugin with keybindings is loaded for this surface",
+                    )
+                })?;
+            let effects = {
+                let mut host_guard = lock(&target);
+                host_guard
+                    .invoke_keybinding(id, context)
+                    .map_err(|error| ActionError::new("plugin_action_failed", error.to_string()))?
+            };
+            let mut goal_error = None;
+            for effect in &effects {
+                match effect {
+                    automata_plugins::HostEffect::ApplyStyle { style } => {
+                        if let Some(base) = self.plugin_host_named_on("ui-panels", surface) {
+                            let mut base_guard = lock(&base);
+                            let _ = base_guard.ui_control(json!({"type": "apply", "style": style}));
+                            if let Ok(control) = base_guard.ui_control(json!({"type": "describe"}))
+                            {
+                                drop(base_guard);
+                                if let Some(plugin) = self
+                                    .plugins
+                                    .iter()
+                                    .find(|plugin| Arc::ptr_eq(&plugin.host, &base))
+                                {
+                                    *lock(&plugin.control) = Some(control);
+                                }
+                            }
+                        }
+                        if self.daemon.is_none() {
+                            lock(&self.inner).style = style.clone();
+                        }
+                    }
+                    automata_plugins::HostEffect::ApplyTheme { theme } => {
+                        if let Some(base) = self.plugin_host_named_on("ui-panels", surface) {
+                            let mut base_guard = lock(&base);
+                            let _ = base_guard.ui_control(json!({"type": "apply", "theme": theme}));
+                            if let Ok(control) = base_guard.ui_control(json!({"type": "describe"}))
+                            {
+                                drop(base_guard);
+                                if let Some(plugin) = self
+                                    .plugins
+                                    .iter()
+                                    .find(|plugin| Arc::ptr_eq(&plugin.host, &base))
+                                {
+                                    *lock(&plugin.control) = Some(control);
+                                }
+                            }
+                        }
+                        if self.daemon.is_none() {
+                            lock(&self.inner).theme = theme.clone();
+                        }
+                    }
+                    automata_plugins::HostEffect::Notify { text } => {
+                        if self.daemon.is_none() {
+                            lock(&self.inner).plugins.push(json!({"name": "ui-panels", "state": "notice", "description": text}));
+                        }
+                    }
+                    automata_plugins::HostEffect::GoalAction {
+                        action,
+                        objective,
+                        evidence,
+                        tokens,
+                        turns,
+                    } => {
+                        let mut request = json!({"type": "goal_action", "action": action});
+                        if let Some(objective) = objective {
+                            request["objective"] = json!(objective);
+                        }
+                        if let Some(evidence) = evidence {
+                            request["evidence"] = json!(evidence);
+                        }
+                        if let Some(tokens) = tokens {
+                            request["tokens"] = json!(tokens);
+                        }
+                        if let Some(turns) = turns {
+                            request["turns"] = json!(turns);
+                        }
+                        if let Some(daemon) = &self.daemon {
+                            if let Err(error) = daemon.apply(&request) {
+                                goal_error = Some(error);
+                            }
+                        } else {
+                            apply_scenario_goal(
+                                &mut lock(&self.inner).goal,
+                                action.as_str(),
+                                objective.as_deref(),
+                                evidence.as_deref(),
+                                *tokens,
+                                *turns,
+                            );
+                        }
+                    }
+                    automata_plugins::HostEffect::OpenPane { .. }
+                    | automata_plugins::HostEffect::PaletteCommand { .. } => {}
+                }
+            }
+            if let Some(error) = goal_error {
+                return Err(error);
+            }
+            let mut snapshot = if self.daemon.is_some() {
+                self.snapshot_for_surface(surface)
+            } else {
+                let mut snapshot = self.commit();
+                self.attach_plugin_controls(&mut snapshot, surface);
+                snapshot
+            };
+            snapshot["plugin_effects"] = json!(effects);
+            return Ok(snapshot);
+        }
+        if let Some(daemon) = &self.daemon {
+            let mut snapshot = daemon.apply_sync(action)?;
+            self.attach_plugin_controls(&mut snapshot, surface);
+            return Ok(snapshot);
+        }
+        match kind {
+            "reset" => {
+                let scenario = action
+                    .get("scenario")
+                    .and_then(Value::as_str)
+                    .unwrap_or("showcase");
+                self.reset(scenario)
+            }
+            "set_style" => {
+                let style = action.get("style").and_then(Value::as_str).unwrap_or("");
+                const STYLES: [&str; 17] = [
+                    "loom",
+                    "folio",
+                    "signal",
+                    "ayu-slate",
+                    "paper-editorial",
+                    "phosphor-lab",
+                    "orchid-blueprint",
+                    "nord-fjord",
+                    "gruvbox-cabin",
+                    "solarized-daylight",
+                    "tokyo-signal",
+                    "mono-press",
+                    "ember-atelier",
+                    "cobalt-ledger",
+                    "rose-dusk",
+                    "verdant-field",
+                    "base16-tomorrow",
+                ];
+                if !STYLES.contains(&style) {
+                    return Err(ActionError::new("invalid_style", "unknown style"));
+                }
+                {
+                    let mut state = lock(&self.inner);
+                    state.style = style.to_owned();
+                    state.theme = match style {
+                        "folio" => "paper",
+                        "signal" => "signal",
+                        "loom" => "ayu-dark",
+                        other => other,
+                    }
+                    .to_owned();
+                }
+                Ok(self.commit())
+            }
+            "new_session" => {
+                {
+                    let mut state = lock(&self.inner);
+                    let next = state.next_session_id();
+                    let title = action
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|title| !title.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let workspace = action
+                                .get("workspace")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&state.workspace_path)
+                                .to_owned();
+                            generated_title_with_template(
+                                &workspace,
+                                action
+                                    .get("topic")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("New session"),
+                                &naming_template,
+                            )
+                        });
+                    state.sessions.insert(
+                        0,
+                        Session::new(next.clone(), &title, "main", "deepseek-flash"),
+                    );
+                    state.open_sessions.retain(|existing| existing != &next);
+                    state.open_sessions.insert(0, next);
+                    state.active = 0;
+                    state.render_style();
+                }
+                Ok(self.commit())
+            }
+            "rename_session" => {
+                let title = action
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if title.is_empty() {
+                    return Err(ActionError::new(
+                        "invalid_request",
+                        "a session title must not be empty",
+                    ));
+                }
+                let target = action.get("session").and_then(Value::as_str);
+                let mut state = lock(&self.inner);
+                if let Some(index) = state
+                    .sessions
+                    .iter()
+                    .position(|item| target.is_none_or(|id| item.id == id))
+                {
+                    state.sessions[index].title = title;
+                }
+                state.active = target
+                    .and_then(|id| state.sessions.iter().position(|item| item.id == id))
+                    .unwrap_or(state.active);
+                drop(state);
+                Ok(self.commit())
+            }
+            "delete_session" => {
+                let target = action.get("session").and_then(Value::as_str);
+                let mut state = lock(&self.inner);
+                if state.sessions.len() <= 1 {
+                    return Err(ActionError::new(
+                        "invalid_state",
+                        "cannot delete the last session",
+                    ));
+                }
+                let index = state
+                    .sessions
+                    .iter()
+                    .position(|item| {
+                        target.map_or(item.id == state.sessions[state.active].id, |id| {
+                            item.id == id
+                        })
+                    })
+                    .ok_or_else(|| {
+                        ActionError::new("unknown_session", "that session does not exist")
+                    })?;
+                let removed = state.sessions.remove(index);
+                state
+                    .open_sessions
+                    .retain(|existing| existing != &removed.id);
+                if state.active == index {
+                    state.active = state.active.min(state.sessions.len().saturating_sub(1));
+                    if let Some(next_id) = state.open_sessions.get(index).or_else(|| {
+                        index
+                            .checked_sub(1)
+                            .and_then(|previous| state.open_sessions.get(previous))
+                    }) {
+                        if let Some(next_index) =
+                            state.sessions.iter().position(|item| &item.id == next_id)
+                        {
+                            state.active = next_index;
+                        }
+                    }
+                } else if state.active > index {
+                    state.active -= 1;
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "provider_connect" => {
+                let provider = action
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if provider.is_empty() {
+                    return Err(ActionError::new("invalid_request", "provider is required"));
+                }
+                let metadata: Vec<Value> = action
+                    .get("model_metadata")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let models: Vec<String> = if metadata.is_empty() {
+                    action
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    metadata
+                        .iter()
+                        .filter_map(|item| item.get("id").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let mut state = lock(&self.inner);
+                state.provider_connected = Some(provider.clone());
+                state.provider_models = models.clone();
+                for item in &metadata {
+                    let Some(id) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if state
+                        .extra_models
+                        .iter()
+                        .any(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+                    {
+                        continue;
+                    }
+                    let mut entry = item.clone();
+                    if let Some(object) = entry.as_object_mut() {
+                        object.insert(String::from("label"), json!(id));
+                        object.insert(String::from("provider"), json!(provider));
+                        object.insert(String::from("auth"), json!("present"));
+                        object.insert(String::from("current"), json!(false));
+                    }
+                    state.extra_models.push(entry);
+                }
+                if metadata.is_empty() {
+                    for model in &models {
+                        if !state.extra_models.iter().any(|item| {
+                            item.get("id").and_then(Value::as_str) == Some(model.as_str())
+                        }) {
+                            state.extra_models.push(json!({
+                                "id": model,
+                                "label": model,
+                                "provider": provider,
+                                "context": null,
+                                "max_output": null,
+                                "efforts": [],
+                                "default_effort": null,
+                                "capabilities": [],
+                                "auth": "present",
+                                "current": false,
+                            }));
+                        }
+                    }
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "select_session" => {
+                let Some(session) = action.get("session").and_then(Value::as_str) else {
+                    return Err(ActionError::new("invalid_request", "`session` is required"));
+                };
+                {
+                    let mut state = lock(&self.inner);
+                    let Some(index) = state.sessions.iter().position(|item| item.id == session)
+                    else {
+                        return Err(ActionError::new(
+                            "unknown_session",
+                            "that session does not exist",
+                        ));
+                    };
+                    state.active = index;
+                    if !state.open_sessions.iter().any(|id| id == session) {
+                        state.open_sessions.push(session.to_owned());
+                    }
+                }
+                Ok(self.commit())
+            }
+            "close_session_tab" => {
+                let target = action.get("session").and_then(Value::as_str);
+                let mut state = lock(&self.inner);
+                let active_id = state
+                    .sessions
+                    .get(state.active)
+                    .map(|session| session.id.clone())
+                    .unwrap_or_default();
+                let closing = target
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| active_id.clone());
+                let Some(position) = state.open_sessions.iter().position(|id| id == &closing)
+                else {
+                    return Err(ActionError::new(
+                        "unknown_tab",
+                        "that session is not open in a tab",
+                    ));
+                };
+                state.open_sessions.remove(position);
+                if closing == active_id {
+                    let next_id = state
+                        .open_sessions
+                        .get(position)
+                        .or_else(|| {
+                            position
+                                .checked_sub(1)
+                                .and_then(|previous| state.open_sessions.get(previous))
+                        })
+                        .cloned();
+                    if let Some(next_id) = next_id {
+                        if let Some(index) =
+                            state.sessions.iter().position(|item| item.id == next_id)
+                        {
+                            state.active = index;
+                        }
+                    }
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "set_effort" => {
+                let level = action.get("level").and_then(Value::as_str).unwrap_or("");
+                {
+                    let mut state = lock(&self.inner);
+                    let active_index = state.active;
+                    let model = state
+                        .sessions
+                        .get(active_index)
+                        .map(|active| active.model.clone())
+                        .unwrap_or_default();
+                    let offered = model_efforts(&model);
+                    if !offered.iter().any(|item| item == level) {
+                        return Err(ActionError::new(
+                            "invalid_effort",
+                            format!("effort level `{level}` is not offered by `{model}`"),
+                        ));
+                    }
+                    state.effort.level = level.to_owned();
+                    state.effort.model = model;
+                    state.effort.offered = offered;
+                    if let Some(active) = state.sessions.get_mut(active_index) {
+                        active.effort = Some(level.to_owned());
+                    }
+                }
+                Ok(self.commit())
+            }
+            "set_model" => {
+                let model = action.get("model").and_then(Value::as_str).unwrap_or("");
+                if !fixture_models()
+                    .iter()
+                    .any(|item| item.get("id").and_then(Value::as_str) == Some(model))
+                {
+                    return Err(ActionError::new(
+                        "invalid_model",
+                        format!("unknown model `{model}`"),
+                    ));
+                }
+                {
+                    let mut state = lock(&self.inner);
+                    let active_index = state.active;
+                    let offered = model_efforts(model);
+                    let default = model_default_effort(model);
+                    if let Some(active) = state.sessions.get_mut(active_index) {
+                        active.model = model.to_owned();
+                        if !active
+                            .effort
+                            .as_deref()
+                            .is_some_and(|level| offered.iter().any(|item| item == level))
+                        {
+                            active.effort = (!default.is_empty()).then(|| default.clone());
+                        }
+                    }
+                    state.effort.model = model.to_owned();
+                    state.effort.offered = offered;
+                    state.effort.level = state
+                        .sessions
+                        .get(active_index)
+                        .and_then(|active| active.effort.clone())
+                        .unwrap_or(default);
+                }
+                Ok(self.commit())
+            }
+            "set_agent" => {
+                let agent = action.get("agent").and_then(Value::as_str).unwrap_or("");
+                if !fixture_agents()
+                    .iter()
+                    .any(|item| item.get("id").and_then(Value::as_str) == Some(agent))
+                {
+                    return Err(ActionError::new(
+                        "invalid_agent",
+                        format!("unknown agent `{agent}`"),
+                    ));
+                }
+                {
+                    let mut state = lock(&self.inner);
+                    let active_index = state.active;
+                    if let Some(active) = state.sessions.get_mut(active_index) {
+                        active.agent = agent.to_owned();
+                    }
+                }
+                Ok(self.commit())
+            }
+            "credential_set" => {
+                let provider = action
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let value = action.get("value").and_then(Value::as_str).unwrap_or("");
+                if provider.is_empty() || value.is_empty() {
+                    return Err(ActionError::new(
+                        "invalid_request",
+                        "credential_set requires provider and value",
+                    ));
+                }
+                let _ = (provider, value);
+                Ok(self.commit())
+            }
+            "refresh" => Ok(self.commit()),
+            _ => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown action `{kind}`"),
+            )),
+        }
+    }
+
+    /// Apply an action, spawning deterministic streaming work for prompt,
+    /// cancel, rerun and permission actions.
+    pub async fn apply(&self, action: &Value) -> Result<Value, ActionError> {
+        self.apply_for_surface(action, automata_core::Surface::Web)
+            .await
+    }
+
+    /// Apply an action for one surface.
+    pub async fn apply_for_surface(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
+        if matches!(kind, "plugin_control" | "plugin_action") {
+            return self.apply_sync_for(action, surface);
+        }
+        if kind == "provider_connect" {
+            return self.provider_connect(action).await;
+        }
+        if let Some(daemon) = &self.daemon {
+            let naming_template = self.session_naming_template(surface);
+            let mut snapshot = if kind == "new_session"
+                && action
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_none_or(|title| title.trim().is_empty())
+            {
+                let workspace = daemon.workspace().display().to_string();
+                let topic = action
+                    .get("topic")
+                    .and_then(Value::as_str)
+                    .unwrap_or("New session");
+                let mut forwarded = action.clone();
+                forwarded["title"] = json!(generated_title_with_template(
+                    &workspace,
+                    topic,
+                    &naming_template
+                ));
+                daemon.apply_sync(&forwarded)?
+            } else if kind == "submit" {
+                let mut forwarded = action.clone();
+                forwarded["naming_template"] = json!(naming_template);
+                daemon.apply(&forwarded)?
+            } else {
+                daemon.apply(action)?
+            };
+            self.attach_plugin_controls(&mut snapshot, surface);
+            return Ok(snapshot);
+        }
+        match kind {
+            "submit" => self.submit(action),
+            "cancel" => self.cancel(),
+            "rerun" => self.rerun(action),
+            "permission_answer" => self.permission_answer(action).await,
+            "reset" | "set_style" | "new_session" | "select_session" | "close_session_tab"
+            | "set_effort" | "set_model" | "set_agent" | "credential_set" | "refresh"
+            | "rename_session" | "delete_session" => self.apply_sync_for(action, surface),
+            _ => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown action `{kind}`"),
+            )),
+        }
+    }
+
+    /// Connect a known or custom provider: discover its models from the
+    /// OpenAI-compatible /models endpoint and register the API key through the
+    /// secure credential store. The key is never echoed or stored in UI state.
+    async fn provider_connect(&self, action: &Value) -> Result<Value, ActionError> {
+        let provider = action
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let base_url = action
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let api_key = action
+            .get("api_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if provider.is_empty() || base_url.is_empty() || api_key.is_empty() {
+            return Err(ActionError::new(
+                "invalid_request",
+                "provider_connect requires provider, base_url and api_key",
+            ));
+        }
+        let provider_name = provider.clone();
+        let base = base_url.clone();
+        let key = api_key.clone();
+        let declarations =
+            tokio::task::spawn_blocking(move || discover_models(&base, &key, &provider_name))
+                .await
+                .map_err(|error| ActionError::new("internal", error.to_string()))?
+                .map_err(|error| ActionError::new("provider_discover_failed", error))?;
+        let models: Vec<String> = declarations
+            .iter()
+            .map(|declaration| declaration.id.clone())
+            .collect();
+        let metadata: Vec<Value> = declarations
+            .iter()
+            .map(|declaration| declaration_json(&provider, declaration))
+            .collect();
+        let mut forward = action.clone();
+        forward["models"] = json!(models);
+        forward["model_metadata"] = json!(metadata);
+        if let Some(daemon) = &self.daemon {
+            return daemon.apply_sync(&forward);
+        }
+        self.apply_sync(&forward)
+    }
+
+    fn submit(&self, action: &Value) -> Result<Value, ActionError> {
+        let text = action.get("text").and_then(Value::as_str).unwrap_or("");
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(ActionError::new(
+                "invalid_prompt",
+                "a prompt must not be empty",
+            ));
+        }
+        if text.chars().count() > MAX_PROMPT_CHARS {
+            return Err(ActionError::new(
+                "prompt_too_long",
+                format!("prompt exceeds {MAX_PROMPT_CHARS} characters; shorten it and try again"),
+            ));
+        }
+        let session_id;
+        let run_id;
+        let cell_number;
+        {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let revision = state.revision + 1;
+            let epoch = state.epoch;
+            let session = state
+                .sessions
+                .get(active_index)
+                .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
+            if session.status == "streaming" || session.status == "permission" {
+                return Err(ActionError::new(
+                    "busy",
+                    "a run is already in flight for this session",
+                ));
+            }
+            session_id = session.id.clone();
+            run_id = format!("run-{epoch}-{revision}");
+            let session = state.sessions.get_mut(active_index).expect("active exists");
+            session.status = "streaming".to_owned();
+            session
+                .transcript
+                .push(json!({"type": "user", "id": format!("user-{revision}"), "text": trimmed}));
+            cell_number = session.cells;
+            if trimmed.to_lowercase().contains("permission")
+                || trimmed.to_lowercase().contains("write")
+            {
+                let perm_id = format!("perm-{revision}");
+                session.transcript.push(json!({
+                    "type": "permission", "id": perm_id, "action": "fs.write", "resource": "allowed.txt",
+                    "ask": "Allow fs.write on allowed.txt?", "state": "pending"
+                }));
+                session.status = "permission".to_owned();
+            }
+            state.render_style();
+        }
+        let snapshot = self.commit();
+        let text_lower = trimmed.to_lowercase();
+        if text_lower.contains("permission") || text_lower.contains("write") {
+            return Ok(snapshot);
+        }
+        self.spawn_prompt_stream(session_id, run_id, cell_number, text_lower.contains("fail"));
+        Ok(snapshot)
+    }
+
+    fn spawn_prompt_stream(
+        &self,
+        session_id: String,
+        run_id: String,
+        cell_number: usize,
+        fail: bool,
+    ) {
+        let web = self.clone();
+        let step = Duration::from_millis(self.step_ms);
+        tokio::spawn(async move {
+            tokio::time::sleep(step).await;
+            let cancelled_before_thought = {
+                let mut state = lock(&web.inner);
+                if let Some(session) = state.sessions.iter_mut().find(|item| item.id == session_id)
+                {
+                    if session.status != "streaming" {
+                        true
+                    } else {
+                        session.transcript.push(json!({
+                            "type": "thought", "id": format!("thought-{run_id}"), "seconds": 0.6,
+                        "text": "I'll inspect the request, run the cell, and report what actually happened."
+                    }));
+                        session.transcript.push(json!({
+                        "type": "say", "id": format!("say-{run_id}-1"), "say_kind": "markdown", "title": "",
+                        "text": "Running a small real Python probe and showing its output."
+                    }));
+                        let code = if fail {
+                            "raise ValueError('deliberate failure')"
+                        } else {
+                            "value = 6 * 7\nprint('computed', value)\nvalue"
+                        };
+                        session.transcript.push(json!({
+                            "type": "cell", "id": format!("cell-{cell_number}"), "n": cell_number,
+                            "code": code, "state": "running", "stdout": "", "result": "",
+                            "annotations": []
+                        }));
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if cancelled_before_thought {
+                return;
+            }
+            web.commit();
+            tokio::time::sleep(step).await;
+            {
+                let mut state = lock(&web.inner);
+                if let Some(session) = state.sessions.iter_mut().find(|item| item.id == session_id)
+                {
+                    if session.status != "streaming" {
+                        return;
+                    }
+                    if let Some(cell) = session.transcript.iter_mut().find(|block| {
+                        block.get("type") == Some(&json!("cell"))
+                            && block.get("n") == Some(&json!(cell_number))
+                    }) {
+                        if fail {
+                            *cell = json!({
+                                "type": "cell", "id": format!("cell-{cell_number}"), "n": cell_number,
+                                "code": "raise ValueError('deliberate failure')", "state": "error",
+                                "stdout": "", "result": "",
+                                "traceback": "Traceback (most recent call last):\n  File \"<cell>\", line 1, in <module>\nValueError: deliberate failure",
+                                "annotations": []
+                            });
+                        } else {
+                            *cell = json!({
+                                "type": "cell", "id": format!("cell-{cell_number}"), "n": cell_number,
+                                "code": "value = 6 * 7\nprint('computed', value)\nvalue", "state": "ok",
+                                "stdout": "computed 42\n", "result": "42", "annotations": ["value"]
+                            });
+                        }
+                    }
+                    session.cells += 1;
+                    session.status = "complete".to_owned();
+                    let final_text = if fail {
+                        "## Probe failed\n\nThe kernel raised an error and I did not claim success."
+                    } else {
+                        "## Live check\n\nThe daemon kernel ran the cell.\n\n```text\ncomputed 42\n```\n\nThe final value was **42**."
+                    };
+                    session.transcript.push(json!({
+                        "type": "say", "id": format!("say-{run_id}-2"), "say_kind": "markdown", "title": "",
+                        "text": final_text
+                    }));
+                }
+            }
+            web.commit();
+        });
+    }
+
+    fn cancel(&self) -> Result<Value, ActionError> {
+        {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let Some(session) = state.sessions.get_mut(active_index) else {
+                return Err(ActionError::new(
+                    "invalid_state",
+                    "there is no active session",
+                ));
+            };
+            if session.status != "streaming" && session.status != "permission" {
+                return Err(ActionError::new("not_running", "there is no run to stop"));
+            }
+            session.status = "stopped".to_owned();
+            for block in &mut session.transcript {
+                if block.get("type") == Some(&json!("cell"))
+                    && block.get("state") == Some(&json!("running"))
+                {
+                    block["state"] = json!("cancelled");
+                    block["stdout"] = json!("interrupted by user\n");
+                }
+                if block.get("type") == Some(&json!("permission"))
+                    && block.get("state") == Some(&json!("pending"))
+                {
+                    block["state"] = json!("denied");
+                }
+            }
+        }
+        Ok(self.commit())
+    }
+
+    fn rerun(&self, action: &Value) -> Result<Value, ActionError> {
+        let target = action.get("cell").and_then(Value::as_u64).unwrap_or(0) as usize;
+        {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let Some(session) = state.sessions.get_mut(active_index) else {
+                return Err(ActionError::new(
+                    "invalid_state",
+                    "there is no active session",
+                ));
+            };
+            if session.status == "streaming" || session.status == "permission" {
+                return Err(ActionError::new(
+                    "busy",
+                    "a run is already in flight for this session",
+                ));
+            }
+            let source = session
+                .transcript
+                .iter()
+                .find(|block| {
+                    block.get("type") == Some(&json!("cell"))
+                        && block.get("n") == Some(&json!(target))
+                })
+                .ok_or_else(|| ActionError::new("unknown_cell", "that cell does not exist"))?
+                .clone();
+            let number = session.cells;
+            let code = source
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let stdout = source
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let result = source
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            session.transcript.push(json!({
+                "type": "cell", "id": format!("cell-{number}"), "n": number,
+                "code": code, "state": "ok", "stdout": stdout, "result": result,
+                "rerun_of": target, "annotations": source.get("annotations").cloned().unwrap_or_else(|| json!([]))
+            }));
+            session.cells += 1;
+            session.status = "complete".to_owned();
+        }
+        Ok(self.commit())
+    }
+
+    async fn permission_answer(&self, action: &Value) -> Result<Value, ActionError> {
+        let id = action
+            .get("permission")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let decision = action.get("decision").and_then(Value::as_str).unwrap_or("");
+        if !["approve", "once", "session", "workspace", "global", "deny"].contains(&decision) {
+            return Err(ActionError::new(
+                "invalid_request",
+                "decision must be once, session, workspace, global or deny",
+            ));
+        }
+        let session_id;
+        let approved;
+        {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let Some(session) = state.sessions.get_mut(active_index) else {
+                return Err(ActionError::new(
+                    "invalid_state",
+                    "there is no active session",
+                ));
+            };
+            let Some(block) = session.transcript.iter_mut().find(|block| {
+                block.get("type") == Some(&json!("permission"))
+                    && block.get("id") == Some(&json!(id))
+            }) else {
+                return Err(ActionError::new(
+                    "unknown_permission",
+                    "that permission request does not exist",
+                ));
+            };
+            if block.get("state") != Some(&json!("pending")) {
+                return Err(ActionError::new(
+                    "already_answered",
+                    "that permission request was already answered",
+                ));
+            }
+            approved = decision != "deny";
+            block["state"] = json!(if approved { "approved" } else { "denied" });
+            block["answer"] = json!(if decision == "approve" {
+                "once"
+            } else {
+                decision
+            });
+            if session.status == "permission" {
+                session.status = "streaming".to_owned();
+            }
+            session_id = session.id.clone();
+            if approved {
+                let number = session.cells;
+                session.transcript.push(json!({
+                    "type": "cell", "id": format!("cell-{number}"), "n": number,
+                    "code": "result = ai.fs.write(path='allowed.txt', text='ok')\nprint(result['path'], result.get('bytes'))",
+                    "state": "ok", "stdout": "allowed.txt 2\n", "result": "allowed.txt", "annotations": ["result"]
+                }));
+                session.cells += 1;
+                session.status = "complete".to_owned();
+                session.transcript.push(json!({
+                    "type": "say", "id": format!("say-{id}-done"), "say_kind": "markdown", "title": "",
+                    "text": "## Patch applied\n\nThe approved write completed and the run can continue."
+                }));
+            } else {
+                let number = session.cells;
+                session.transcript.push(json!({
+                    "type": "cell", "id": format!("cell-{number}"), "n": number,
+                    "code": "result = ai.fs.write(path='allowed.txt', text='ok')\nprint(result['path'], result.get('bytes'))",
+                    "state": "error", "stdout": "", "result": "",
+                    "traceback": "CapabilityError: permission.denied: fs.write on allowed.txt was denied by the operator",
+                    "annotations": []
+                }));
+                session.cells += 1;
+                session.status = "complete".to_owned();
+                session.transcript.push(json!({
+                    "type": "say", "id": format!("say-{id}-done"), "say_kind": "markdown", "title": "",
+                    "text": "## Not applied\n\nThe permission was denied, so nothing was written."
+                }));
+            }
+        }
+        let snapshot = self.commit();
+        let web = self.clone();
+        if approved {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(web.step_ms)).await;
+                let _ = session_id;
+                web.commit();
+            });
+        }
+        Ok(snapshot)
+    }
+}
+
+/// A request-level refusal with a stable code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionError {
+    code: &'static str,
+    message: String,
+}
+
+impl ActionError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Stable error code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// Human-readable refusal.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+struct State {
+    epoch: u64,
+    revision: u64,
+    style: String,
+    theme: String,
+    workspace_path: String,
+    provider_models: Vec<String>,
+    provider_connected: Option<String>,
+    extra_models: Vec<Value>,
+    sessions: Vec<Session>,
+    /// Session ids shown in the workspace tab strip, in tab order.
+    open_sessions: Vec<String>,
+    active: usize,
+    context: Value,
+    repl: Value,
+    run: Value,
+    effort: Effort,
+    goal: Value,
+    plugins: Vec<Value>,
+}
+
+struct Session {
+    id: String,
+    title: String,
+    branch: String,
+    model: String,
+    agent: String,
+    status: String,
+    cells: usize,
+    effort: Option<String>,
+    transcript: Vec<Value>,
+}
+
+struct Effort {
+    level: String,
+    model: String,
+    offered: Vec<String>,
+}
+
+impl Session {
+    fn new(id: impl Into<String>, title: &str, branch: &str, model: &str) -> Self {
+        Self {
+            id: id.into(),
+            title: title.to_owned(),
+            branch: branch.to_owned(),
+            model: model.to_owned(),
+            agent: "implementer".to_owned(),
+            status: "idle".to_owned(),
+            cells: 0,
+            effort: None,
+            transcript: Vec::new(),
+        }
+    }
+}
+
+impl State {
+    fn showcase() -> Self {
+        let transcript = showcase_transcript();
+        Self {
+            epoch: 1,
+            revision: 1,
+            style: "loom".to_owned(),
+            theme: "ayu-dark".to_owned(),
+            workspace_path: std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("/workspace/automata"))
+                .display()
+                .to_string(),
+            provider_models: Vec::new(),
+            provider_connected: None,
+            extra_models: Vec::new(),
+            sessions: vec![
+                Session {
+                    id: "sess_parser".to_owned(),
+                    title: "Fix streamed parser".to_owned(),
+                    branch: "fix/streamed-cells".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    agent: "implementer".to_owned(),
+                    status: "complete".to_owned(),
+                    cells: 5,
+                    effort: None,
+                    transcript,
+                },
+                Session::new("sess_new", "New session", "main", "deepseek-flash"),
+                Session {
+                    id: "sess_review".to_owned(),
+                    title: "Review parser patch".to_owned(),
+                    branch: "review/parser-patch".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    agent: "implementer".to_owned(),
+                    status: "permission".to_owned(),
+                    cells: 0,
+                    effort: None,
+                    transcript: vec![
+                        json!({"type": "user", "id": "u-review", "text": "Review the parser patch and apply it if it is safe."}),
+                        json!({"type": "permission", "id": "perm_review", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "pending"}),
+                    ],
+                },
+                Session {
+                    id: "sess_flaky".to_owned(),
+                    title: "Investigate flaky test".to_owned(),
+                    branch: "debug/flaky-test".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    agent: "implementer".to_owned(),
+                    status: "error".to_owned(),
+                    cells: 2,
+                    effort: None,
+                    transcript: vec![
+                        json!({"type": "user", "id": "u-flaky", "text": "Why is the parser test flaky under load?"}),
+                        json!({"type": "cell", "id": "cell-0", "n": 0, "code": "run('pytest -k stream --count=50')", "state": "error", "stdout": "", "result": "", "traceback": "AssertionError: expected 2 commits, got 1", "annotations": []}),
+                    ],
+                },
+                Session {
+                    id: "sess_audit".to_owned(),
+                    title: "Audit symbols".to_owned(),
+                    branch: "audit/symbols".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    agent: "implementer".to_owned(),
+                    status: "complete".to_owned(),
+                    cells: 96,
+                    effort: None,
+                    transcript: vec![
+                        json!({"type": "user", "id": "u-audit", "text": "Audit the workspace symbols and report stale annotations."}),
+                    ],
+                },
+            ],
+            open_sessions: vec![
+                "sess_parser".to_owned(),
+                "sess_new".to_owned(),
+                "sess_review".to_owned(),
+                "sess_flaky".to_owned(),
+                "sess_audit".to_owned(),
+            ],
+            active: 0,
+            context: json!({
+                "used": 53760u64, "window": 1048576u64, "percent": 5u8,
+                "sections": [
+                    {"label": "System & tools", "tokens": 7200u64},
+                    {"label": "Session", "tokens": 28900u64},
+                    {"label": "Artifacts", "tokens": 10660u64},
+                    {"label": "Retained symbols", "tokens": 7000u64},
+                ]
+            }),
+            goal: Value::Null,
+            repl: json!({
+                "count": 5,
+                "annotations": [
+                    {"name": "commit_ready", "state": "pinned", "summary": "Returns true only when a streamed block is closed and valid; dispatch waits for this."},
+                    {"name": "BlockAssembler", "state": "pinned", "summary": "Owns chunk buffering and emits one complete block per boundary."},
+                    {"name": "probe", "state": "stale", "summary": "Temporary split-object probe from the original reproduction."},
+                ]
+            }),
+            run: default_run(),
+            effort: Effort {
+                level: "low".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                offered: vec![
+                    "off".to_owned(),
+                    "low".to_owned(),
+                    "high".to_owned(),
+                    "max".to_owned(),
+                ],
+            },
+            plugins: vec![
+                json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
+                json!({"name": "go-ui-panels", "state": "active", "description": "Go UI plugin: custom inspector panels rendered through scene fragments."}),
+            ],
+        }
+    }
+
+    fn scenario(name: &str) -> Result<Self, ActionError> {
+        match name {
+            "showcase" => Ok(Self::showcase()),
+            "empty" => Ok(Self::empty()),
+            "permission" => Ok(Self::permission_scenario()),
+            "long" => Ok(Self::long()),
+            other => Err(ActionError::new(
+                "unknown_scenario",
+                format!("unknown scenario `{other}`"),
+            )),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            epoch: 2,
+            revision: 0,
+            style: "loom".to_owned(),
+            theme: "ayu-dark".to_owned(),
+            workspace_path: std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("/workspace/automata"))
+                .display()
+                .to_string(),
+            provider_models: Vec::new(),
+            provider_connected: None,
+            extra_models: Vec::new(),
+            sessions: vec![Session::new(
+                "sess_empty",
+                "New session",
+                "main",
+                "deepseek-flash",
+            )],
+            open_sessions: vec![String::from("sess_empty")],
+            active: 0,
+            context: json!({"used": 0u64, "window": 1048576u64, "percent": 0u8, "sections": []}),
+            goal: Value::Null,
+            repl: json!({"count": 0, "annotations": []}),
+            run: default_run(),
+            effort: Effort {
+                level: "low".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                offered: vec![
+                    "off".to_owned(),
+                    "low".to_owned(),
+                    "high".to_owned(),
+                    "max".to_owned(),
+                ],
+            },
+            plugins: vec![
+                json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
+            ],
+        }
+    }
+
+    fn permission_scenario() -> Self {
+        let mut state = Self::empty();
+        state.epoch = 3;
+        state.sessions[0].status = "permission".to_owned();
+        state.sessions[0].title = "Review parser patch".to_owned();
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-perm-empty", "text": "Apply the parser patch with permission."}),
+            json!({"type": "permission", "id": "perm_demo", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "pending"}),
+        ];
+        state
+    }
+
+    fn long() -> Self {
+        let mut state = Self::empty();
+        state.epoch = 4;
+        state.sessions[0].title = "Audit symbols".to_owned();
+        state.sessions[0].status = "complete".to_owned();
+        state.sessions[0].cells = 96;
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-long", "text": "Audit symbols across the workspace."}),
+        ];
+        for n in 0..96 {
+            state.sessions[0].transcript.push(json!({
+                "type": "cell", "id": format!("cell-{n}"), "n": n,
+                "code": format!("result = audit_symbol({n})\nprint(result)"),
+                "state": "ok", "stdout": format!("audited symbol {n}\n"), "result": format!("symbol_{n}"), "annotations": []
+            }));
+        }
+        state
+    }
+
+    fn next_session_id(&self) -> String {
+        format!("sess_new_{}", self.revision + 1)
+    }
+
+    fn render_style(&mut self) {
+        self.theme = match self.style.as_str() {
+            "folio" => "paper",
+            "signal" => "signal",
+            "loom" => "ayu-dark",
+            other => other,
+        }
+        .to_owned();
+    }
+
+    fn snapshot(&self) -> Value {
+        let active = &self.sessions[self.active];
+        let sessions: Vec<Value> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| {
+                json!({
+                    "id": session.id,
+                    "title": session.title,
+                    "status": session.status,
+                    "cells": session.cells,
+                    "active": index == self.active,
+                    "updated_at": self.revision.saturating_mul(1000).saturating_add(index as u64),
+                    "workspace": self.workspace_path,
+                })
+            })
+            .collect();
+        let workspace_name = std::path::Path::new(&self.workspace_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("automata-web")
+            .to_owned();
+        let mut models = fixture_models();
+        models.extend(self.extra_models.iter().cloned());
+        let open_sessions: Vec<Value> = self
+            .open_sessions
+            .iter()
+            .filter_map(|id| {
+                let index = self.sessions.iter().position(|item| &item.id == id)?;
+                let session = &self.sessions[index];
+                Some(json!({
+                    "id": session.id,
+                    "title": session.title,
+                    "status": session.status,
+                    "cells": session.cells,
+                    "active": index == self.active,
+                    "updated_at": self.revision.saturating_mul(1000).saturating_add(index as u64),
+                    "workspace": self.workspace_path,
+                }))
+            })
+            .collect();
+        json!({
+            "epoch": self.epoch,
+            "revision": self.revision,
+            "status": active.status,
+            "style": self.style,
+            "theme": self.theme,
+            "workspace": {"name": workspace_name, "path": self.workspace_path},
+            "session": {
+                "id": active.id, "title": active.title, "branch": active.branch,
+                "model": active.model, "provider": model_provider(&active.model),
+                "agent": active.agent, "status": active.status, "effort": active.effort,
+            },
+            "sessions": sessions,
+            "open_sessions": open_sessions,
+            "transcript": active.transcript,
+            "goal": self.goal,
+            "context": self.context,
+            "repl": self.repl,
+            "instructions": [],
+            "symbols": [],
+            "subagents": [],
+            "run": self.run,
+            "effort": {
+                "level": self.effort.level, "model": active.model,
+                "offered": model_efforts(&active.model),
+            },
+            "models": models,
+            "provider_models": self.provider_models,
+            "provider_connected": self.provider_connected,
+            "agents": fixture_agents(),
+            "provider": {
+                "name": model_provider(&active.model),
+                "auth": "present",
+                "status": "ready",
+            },
+            "plugins": self.plugins,
+            "error": Value::Null,
+        })
+    }
+}
+
+/// Apply one goal command to the scenario backend's active goal, mirroring the
+/// daemon's `session.goal` validation.
+fn apply_scenario_goal(
+    goal: &mut Value,
+    action: &str,
+    objective: Option<&str>,
+    evidence: Option<&str>,
+    tokens: Option<u64>,
+    turns: Option<u32>,
+) {
+    let existing = goal.is_object().then(|| goal.clone());
+    match action {
+        "get" => {}
+        "set" => {
+            let Some(objective) = objective.map(str::trim).filter(|value| !value.is_empty()) else {
+                return;
+            };
+            *goal = json!({
+                "objective": objective,
+                "status": "active",
+                "tokens_used": 0,
+                "token_budget": tokens.unwrap_or(2_000_000).max(1),
+                "turns_used": 0,
+                "turn_budget": turns.unwrap_or(24).max(1),
+            });
+        }
+        "pause" => {
+            if let Some(mut current) = existing
+                && current.get("status").and_then(Value::as_str) != Some("complete")
+            {
+                current["status"] = json!("paused");
+                *goal = current;
+            }
+        }
+        "resume" => {
+            if let Some(mut current) = existing
+                && current.get("status").and_then(Value::as_str) != Some("complete")
+            {
+                let used = current
+                    .get("tokens_used")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let budget = current
+                    .get("token_budget")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let turns_used = current
+                    .get("turns_used")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let turn_budget = current
+                    .get("turn_budget")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if used < budget && turns_used < turn_budget {
+                    current["status"] = json!("active");
+                    *goal = current;
+                }
+            }
+        }
+        "complete" => {
+            if let (Some(mut current), Some(evidence)) = (
+                existing,
+                evidence.map(str::trim).filter(|value| !value.is_empty()),
+            ) {
+                current["status"] = json!("complete");
+                current["evidence"] = json!(evidence);
+                *goal = current;
+            }
+        }
+        "clear" => *goal = Value::Null,
+        _ => {}
+    }
+}
+
+pub(crate) fn generated_title_with_template(
+    workspace: &str,
+    topic: &str,
+    template: &str,
+) -> String {
+    let name = std::path::Path::new(workspace)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("workspace");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let days = (now / 86_400) as i64;
+    let time_of_day = now % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let lengths = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let day_of_year = lengths.iter().take((m - 1) as usize).sum::<u64>() + d;
+    let clean = if topic.trim().is_empty() {
+        "New session"
+    } else {
+        topic.trim()
+    };
+    template
+        .replace("{workspace}", name)
+        .replace("{day}", &format!("{day_of_year:03}"))
+        .replace(
+            "{time}",
+            &format!("{:02}:{:02}", time_of_day / 3600, (time_of_day % 3600) / 60),
+        )
+        .replace("{topic}", clean)
+}
+
+fn generated_title(workspace: &str, topic: &str) -> String {
+    let name = std::path::Path::new(workspace)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("workspace");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let days = (now / 86_400) as i64;
+    let time_of_day = now % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let lengths = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let day_of_year = lengths.iter().take((m - 1) as usize).sum::<u64>() + d;
+    format!(
+        "{name} D{day_of_year:03} @ {:02}:{:02} - {}",
+        time_of_day / 3600,
+        (time_of_day % 3600) / 60,
+        if topic.trim().is_empty() {
+            "New session"
+        } else {
+            topic.trim()
+        }
+    )
+}
+
+fn fixture_models() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "deepseek-flash", "label": "DeepSeek Flash", "provider": "refuseless",
+            "context": 1048576u64, "max_output": 262144u64,
+            "efforts": ["off", "low", "high", "max"], "default_effort": "low",
+            "capabilities": ["tools", "streaming", "reasoning", "image_input"],
+            "auth": "present", "current": true
+        }),
+        json!({
+            "id": "deepseek-v4.1-flash-fast", "label": "DeepSeek V4.1 Flash Fast",
+            "provider": "refuseless", "context": 1048576u64,
+            "efforts": ["off", "low", "high", "max"], "capabilities": ["tools", "streaming", "reasoning"],
+            "auth": "present", "current": false
+        }),
+        json!({
+            "id": "glm-5.3-abliterated", "label": "GLM 5.3 Refuseless",
+            "provider": "refuseless", "context": 1048576u64,
+            "efforts": ["off", "low", "high", "max"], "default_effort": "low",
+            "capabilities": ["tools", "streaming", "reasoning"],
+            "auth": "present", "current": false
+        }),
+    ]
+}
+
+fn fixture_agents() -> Vec<Value> {
+    vec![
+        json!({"id": "plan", "label": "Plan", "description": "Read-only planning and research"}),
+        json!({"id": "implementer", "label": "Build", "description": "Implement changes with full tools"}),
+    ]
+}
+
+fn model_efforts(model: &str) -> Vec<String> {
+    for item in fixture_models() {
+        if item.get("id").and_then(Value::as_str) == Some(model) {
+            return item
+                .get("efforts")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+    }
+    Vec::new()
+}
+
+fn model_default_effort(model: &str) -> String {
+    for item in fixture_models() {
+        if item.get("id").and_then(Value::as_str) == Some(model) {
+            if let Some(default) = item.get("default_effort").and_then(Value::as_str) {
+                return default.to_owned();
+            }
+            return item
+                .get("efforts")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+        }
+    }
+    String::new()
+}
+
+fn model_provider(model: &str) -> String {
+    for item in fixture_models() {
+        if item.get("id").and_then(Value::as_str) == Some(model) {
+            return item
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("synthetic")
+                .to_owned();
+        }
+    }
+    String::from("synthetic")
+}
+
+fn default_run() -> Value {
+    json!({
+        "model": "deepseek-flash", "turns": 3,
+        "events": [
+            {"label": "Session started", "detail": "showcase fixture"},
+            {"label": "Cell 0 completed", "detail": "parser probe"},
+            {"label": "Permission approved", "detail": "fs.write src/stream/parser.py"},
+            {"label": "Run completed", "detail": "stop.answer · 3 turns"},
+        ]
+    })
+}
+
+fn showcase_transcript() -> Vec<Value> {
+    let root_cause = format!(
+        "## Root cause\n\nThe decoder committed a cell as soon as **one balanced object** appeared, before the surrounding array closed.\n\n- Split objects are committed at the wrong chunk boundary\n- A trailing partial object is dropped instead of queued\n- The diff below shows the parser state fix"
+    );
+    let fixed = format!(
+        "## Fixed\n\nCells now commit only when the block assembler reports a closed, valid input. The split-object regression is green, and the focused suite reports **14 passed, 2 skipped**.\n\n`commit_ready` stays annotated for compaction. The full patch and test log are attached."
+    );
+    let patch_content = "diff --git a/src/stream/parser.py b/src/stream/parser.py\n--- a/src/stream/parser.py\n+++ b/src/stream/parser.py\n@@ -186,7 +186,8 @@ def feed(chunk):\n-    if guess_kind(entry):\n-        commit(entry)\n+    if block.closed and block.valid:\n+        dispatch(entry)\n+    else:\n+        assembler.queue(entry)\n";
+    let report_content = "14 passed, 2 skipped in 1.42s\n\nstream/parser.py::test_split_object_across_chunks PASSED\nstream/parser.py::test_trailing_partial_object PASSED\n";
+    vec![
+        json!({"type": "user", "id": "user-1", "text": "The streamed parser drops cells when a JSON object spans chunks. Find the cause, fix it, and show me the evidence."}),
+        json!({"type": "thought", "id": "thought-1", "seconds": 8.2, "text": "A balanced object is not necessarily a finished block."}),
+        json!({"type": "say", "id": "say-1", "say_kind": "markdown", "title": "Root cause", "text": root_cause}),
+        json!({"type": "cell", "id": "cell-0", "n": 0, "code": "from stream.parser import Block\n\nblock = Block.from_chunk('{\"a\": 1}')\nprint(block.commit_ready)\nblock.commit_ready", "state": "ok", "stdout": "False\n", "result": "False", "annotations": ["commit_ready"]}),
+        json!({"type": "cell", "id": "cell-1", "n": 1, "code": "split = payload[:12] + payload[12:]\nprint('split at 12 →', assemble(split).committed)\nassemble(split).blocks", "state": "ok", "stdout": "split at 12 → committed=True blocks=1\n", "result": "['block-0']", "annotations": ["probe"]}),
+        json!({"type": "cell", "id": "cell-2", "n": 2, "code": "for chunk in ['{\"a\":', '1}', '{\"b\": 2}']:\n    print('chunk', feed(chunk))", "state": "error", "stdout": "running 3 chunks…\nchunk 1 → queued preview\nchunk 2 → committed cell 0\n", "result": "", "traceback": "Traceback (most recent call last):\n  File \"<cell>\", line 2, in <module>\n    print('chunk', feed(chunk))\nAssertionError: chunk 3 should not commit a new cell", "annotations": ["probe"]}),
+        json!({"type": "thought", "id": "thought-2", "seconds": 6.1, "text": "The second cell was committed at the chunk boundary, which confirms the hypothesis."}),
+        json!({"type": "permission", "id": "perm-1", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "approved"}),
+        json!({"type": "cell", "id": "cell-3", "n": 3, "code": "patch = build_patch('src/stream/parser.py', lines=4, removed=2)\napply_patch(patch)\npatch.summary", "state": "ok", "stdout": "1 file changed · +4 −2\n", "result": "patch-applied", "annotations": []}),
+        json!({"type": "cell", "id": "cell-4", "n": 4, "code": "for chunk in chunks_after_fix():\n    print('chunk', chunk.step, '→', chunk.outcome)", "state": "ok", "stdout": "chunk 1 → preview\nchunk 2 → closed, valid\nchunk 3 → no new cell\n", "result": "", "annotations": []}),
+        json!({"type": "say", "id": "say-math", "say_kind": "math", "title": "", "text": "commit(b) ⟺ b.closed ∧ b.inputValid", "caption": "Committed only after the block boundary closes."}),
+        json!({"type": "say", "id": "say-diagram", "say_kind": "diagram", "title": "Decoder flow after the fix", "caption": "Decoder flow after the fix", "labels": ["stream chunks", "block assembler", "closed ∧ valid", "kernel queue", "cell result"]}),
+        json!({"type": "say", "id": "say-fixed", "say_kind": "markdown", "title": "", "text": fixed, "artifacts": [
+            {"title": "patch.diff", "filename": "src/stream/parser.py", "summary": "+4 −2", "content": patch_content},
+            {"title": "test-report.txt", "filename": "test-report.txt", "summary": "14 passed · 2 skipped", "content": report_content}
+        ]}),
+    ]
+}
+
+fn merge_control_documents(documents: &[Value]) -> Option<Value> {
+    let mut merged = serde_json::Map::new();
+    for document in documents {
+        let Some(object) = document.as_object() else {
+            continue;
+        };
+        for (key, value) in object {
+            if key == "sidebar" || key == "keybindings" {
+                let entry = merged.entry(key.clone()).or_insert_with(|| json!([]));
+                if let (Some(existing), Some(extra)) = (entry.as_array_mut(), value.as_array()) {
+                    existing.extend(extra.iter().cloned());
+                }
+            } else if !merged.contains_key(key) {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(Value::Object(merged))
+    }
+}
+
+fn plugin_overrides_and_policies(
+    workspace: &std::path::Path,
+) -> (
+    std::collections::BTreeMap<String, automata_plugins::PluginOverride>,
+    std::collections::BTreeMap<String, automata_plugins::BuildPolicy>,
+    std::path::PathBuf,
+) {
+    let layers = automata_config::Layers::discover(workspace, None);
+    let resolved = automata_config::resolve(&layers).ok();
+    let mut overrides = std::collections::BTreeMap::new();
+    let mut policies = std::collections::BTreeMap::new();
+    if let Some(resolved) = &resolved {
+        for (name, settings) in &resolved.config().extensions.plugins {
+            overrides.insert(
+                name.clone(),
+                automata_plugins::PluginOverride {
+                    enabled: settings.enabled,
+                    targets: settings.targets.clone(),
+                },
+            );
+            let policy = match settings.build {
+                automata_config::PluginBuildPolicy::Auto => automata_plugins::BuildPolicy::Auto,
+                automata_config::PluginBuildPolicy::Always => automata_plugins::BuildPolicy::Always,
+                automata_config::PluginBuildPolicy::Never => automata_plugins::BuildPolicy::Never,
+            };
+            policies.insert(name.clone(), policy);
+        }
+    }
+    let cache_root = std::env::var_os("AUTOMATA_CACHE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            resolved.as_ref().and_then(|resolved| {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                automata_config::expand_tilde(
+                    std::path::Path::new(&resolved.config().workspace.cache_dir),
+                    home.as_deref(),
+                )
+            })
+        })
+        .unwrap_or_else(|| workspace.join(".automata").join("cache"));
+    (overrides, policies, cache_root.join("plugins"))
+}
+
+fn load_plugins(workspace: &std::path::Path) -> Vec<LoadedPlugin> {
+    let discovery = automata_plugins::Discovery::for_workspace(workspace);
+    let (overrides, policies, cache_root) = plugin_overrides_and_policies(workspace);
+    let cache = automata_plugins::PluginBuildCache::new(cache_root);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut plugins = Vec::new();
+    let trust_gate = automata_config::default_trust_path()
+        .and_then(|path| automata_config::TrustGate::new(workspace, &path).ok());
+    for (scope, root) in discovery.roots() {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut directories: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        directories.sort();
+        for directory in directories {
+            let Some(directory_name) = directory.file_name().map(|name| name.to_string_lossy())
+            else {
+                continue;
+            };
+            if directory_name.starts_with('.') {
+                continue;
+            }
+            let manifest_path = directory.join("plugin.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let Ok(manifest) = automata_plugins::PluginManifest::load_source(&manifest_path) else {
+                continue;
+            };
+            if manifest.name != directory_name || !seen.insert(manifest.name.clone()) {
+                continue;
+            }
+            if let Some(over) = overrides.get(&manifest.name)
+                && !over.enabled
+            {
+                continue;
+            }
+            let targets = match overrides
+                .get(&manifest.name)
+                .and_then(|over| over.targets.as_ref())
+            {
+                Some(narrow) => manifest.effective_targets(Some(narrow)).unwrap_or_default(),
+                None => manifest.targets.clone(),
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let policy = policies
+                .get(&manifest.name)
+                .copied()
+                .unwrap_or(automata_plugins::BuildPolicy::Auto);
+            let Ok(outcome) = automata_plugins::build_source_plugin(&directory, &cache, policy)
+            else {
+                continue;
+            };
+            let needs_trust = !matches!(outcome, automata_plugins::BuildOutcome::Prebuilt(_))
+                || std::path::Path::new(&manifest.entry).is_absolute();
+            if needs_trust
+                && matches!(
+                    scope,
+                    automata_plugins::PluginScope::Project
+                        | automata_plugins::PluginScope::Ancestor
+                        | automata_plugins::PluginScope::Custom
+                )
+            {
+                let accepted = trust_gate.as_ref().is_some_and(|gate| {
+                    std::fs::read(&manifest_path)
+                        .ok()
+                        .and_then(|bytes| {
+                            gate.artifact_for_file(
+                                automata_config::ArtifactKind::Plugin,
+                                &manifest.name,
+                                &manifest_path,
+                                &bytes,
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|artifact| {
+                            gate.check(&artifact) == automata_config::Verdict::Accepted
+                        })
+                });
+                if !accepted {
+                    continue;
+                }
+            }
+            let Ok(mut host) = automata_plugins::PluginHost::spawn_with_executable(
+                &manifest_path,
+                outcome.executable(),
+                5_000,
+            ) else {
+                continue;
+            };
+            let control = host.ui_control(json!({"type": "describe"})).ok();
+            let pane = if manifest.name == "ui-panels" {
+                host.pane_scene("ui-panels").ok()
+            } else {
+                None
+            };
+            plugins.push(LoadedPlugin {
+                name: manifest.name.clone(),
+                targets,
+                host: Arc::new(Mutex::new(host)),
+                control: Arc::new(Mutex::new(control)),
+                pane,
+            });
+        }
+    }
+    plugins
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Build the Axum router for a web state.
+pub fn router(web: WebState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/index.html", get(index))
+        .route("/styles.css", get(styles))
+        .route("/app.js", get(script))
+        .route("/boot.js", get(boot))
+        .route("/favicon.ico", get(favicon))
+        .route("/app_bg.wasm", get(wasm))
+        .route("/api/health", get(health))
+        .route("/api/state", get(state))
+        .route("/api/tui/state", get(tui_state))
+        .route("/api/tui/context", get(tui_context))
+        .route("/api/events", get(events))
+        .route("/api/action", post(action))
+        .with_state(web)
+}
+
+/// Run the loopback server until interrupted.
+///
+/// # Errors
+///
+/// Returns an IO error when the socket cannot bind or serve.
+pub async fn serve(port: u16, step_ms: u64) -> std::io::Result<()> {
+    serve_state(port, WebState::new(step_ms)).await
+}
+
+/// Serve loopback HTTP+SSE for an already-built state.
+///
+/// # Errors
+///
+/// Returns an IO error when the socket cannot bind or serve.
+pub async fn serve_state(port: u16, web: WebState) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let bound = listener.local_addr()?;
+    let url = format!("http://127.0.0.1:{}", bound.port());
+    web.set_url(&url);
+    println!("automata-web listening on {url}");
+    let published = if web.is_daemon() {
+        let workspace = web
+            .daemon_info()
+            .and_then(|info| {
+                info.get("workspace")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| String::from("."));
+        let info = automata_ui::server::ServerInfo {
+            url: url.clone(),
+            port: bound.port(),
+            pid: std::process::id(),
+            workspace,
+            service: String::from("automata-web"),
+        };
+        if let Err(error) = automata_ui::server::write_discovery(&info) {
+            eprintln!("automata-web: could not publish server discovery: {error}");
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    let result = axum::serve(listener, router(web))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    if published {
+        automata_ui::server::clear_discovery(&url);
+    }
+    result
+}
+
+/// Serve a web surface attached to an already-running daemon socket.
+///
+/// This is the entry point `automatad serve` uses to host the web UI in the
+/// daemon process without spawning a second daemon.
+///
+/// # Errors
+///
+/// Returns a message when the daemon socket or HTTP listener cannot be served.
+pub fn serve_attached(workspace: PathBuf, socket: PathBuf, port: u16) -> Result<(), String> {
+    let state = WebState::new_attached(workspace, socket)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot build the web runtime: {error}"))?;
+    runtime
+        .block_on(serve_state(port, state))
+        .map_err(|error| format!("web server stopped: {error}"))
+}
+
+/// Parsed web backend command-line configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebConfig {
+    /// Loopback TCP port (0 chooses an ephemeral port).
+    pub port: u16,
+    /// Streaming delay for the deterministic scenario fixture.
+    pub step_ms: u64,
+    /// Workspace root of a real `automatad` daemon when daemon mode is requested.
+    pub daemon_workspace: Option<PathBuf>,
+    /// Explicit daemon binary path, when not the sibling `automatad`.
+    pub daemon_binary: Option<PathBuf>,
+}
+
+/// Parse the full command line.
+///
+/// # Errors
+///
+/// Returns a usage message when an argument is malformed.
+pub fn parse_config(args: &[String]) -> Result<WebConfig, String> {
+    let mut config = WebConfig {
+        port: DEFAULT_PORT,
+        step_ms: 40,
+        daemon_workspace: None,
+        daemon_binary: None,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--port" => {
+                index += 1;
+                config.port = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--port needs a number"))?
+                    .parse()
+                    .map_err(|_| String::from("invalid port"))?;
+            }
+            "--step-ms" => {
+                index += 1;
+                config.step_ms = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--step-ms needs a number"))?
+                    .parse()
+                    .map_err(|_| String::from("invalid step-ms"))?;
+            }
+            "--daemon" => {
+                if config.daemon_workspace.is_none() {
+                    config.daemon_workspace =
+                        Some(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                }
+            }
+            "--daemon-workspace" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--daemon-workspace needs a directory"))?;
+                config.daemon_workspace = Some(PathBuf::from(value));
+            }
+            "--daemon-binary" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--daemon-binary needs a path"))?;
+                config.daemon_binary = Some(PathBuf::from(value));
+            }
+            "--help" | "-h" => {
+                return Err(String::from(
+                    "usage: automata-web [--port N] [--step-ms MS] [--daemon-workspace DIR] [--daemon-binary PATH] [--daemon]",
+                ));
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        index += 1;
+    }
+    Ok(config)
+}
+
+/// Parse command-line arguments into `(port, step_ms)`.
+///
+/// # Errors
+///
+/// Returns a usage message when an argument is malformed.
+pub fn parse_args(args: &[String]) -> Result<(u16, u64), String> {
+    let config = parse_config(args)?;
+    if config.daemon_workspace.is_some() || config.daemon_binary.is_some() {
+        return Err(String::from("daemon options require parse_config"));
+    }
+    Ok((config.port, config.step_ms))
+}
+
+async fn index(headers: HeaderMap) -> Response {
+    let _ = headers;
+    asset(INDEX_HTML.as_bytes(), "text/html; charset=utf-8")
+}
+
+async fn styles() -> Response {
+    asset(STYLES_CSS.as_bytes(), "text/css; charset=utf-8")
+}
+
+async fn script() -> Response {
+    asset(APP_JS.as_bytes(), "text/javascript; charset=utf-8")
+}
+
+async fn boot() -> Response {
+    asset(BOOT_JS.as_bytes(), "text/javascript; charset=utf-8")
+}
+
+async fn favicon() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn wasm() -> Response {
+    asset(APP_WASM, "application/wasm")
+}
+
+fn asset(body: &[u8], content_type: &'static str) -> Response {
+    let mut response = (StatusCode::OK, body.to_vec()).into_response();
+    let headers = response.headers_mut();
+    let _ = headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let _ = headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let _ = headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    let _ = headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    let _ = headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    let _ = headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
+    );
+    response
+}
+
+/// Action kinds this web/daemon adapter accepts.
+///
+/// Advertised by `/api/health` so a client can tell a live daemon from a stale
+/// process started before a newer action existed.
+pub const UI_ACTIONS: &[&str] = &[
+    "repl",
+    "replay",
+    "submit",
+    "cancel",
+    "permission_answer",
+    "reset",
+    "set_style",
+    "new_session",
+    "select_session",
+    "close_session_tab",
+    "set_effort",
+    "set_model",
+    "set_agent",
+    "credential_set",
+    "refresh",
+    "rename_session",
+    "delete_session",
+    "provider_connect",
+];
+
+async fn health(AxumState(web): AxumState<WebState>) -> Response {
+    let (epoch, revision) = web.epoch_revision();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "service": "automata-web",
+            "url": web.url(),
+            "epoch": epoch,
+            "revision": revision,
+            "daemon": web.daemon_info(),
+            "actions": UI_ACTIONS,
+        }),
+    )
+}
+
+fn request_surface(
+    headers: &HeaderMap,
+    default: automata_core::Surface,
+    expected: Option<automata_core::Surface>,
+) -> Result<automata_core::Surface, (StatusCode, Value)> {
+    let surface = match headers.get("X-Automata-Surface") {
+        None => default,
+        Some(value) => {
+            let text = value.to_str().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "X-Automata-Surface is not valid UTF-8", "code": "unknown_surface"}),
+                )
+            })?;
+            automata_core::Surface::parse(text.trim()).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("unknown surface `{text}`; use tui, web or gui"),
+                        "code": "unknown_surface"
+                    }),
+                )
+            })?
+        }
+    };
+    if let Some(expected) = expected
+        && surface != expected
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": format!("surface `{surface}` may not use the `{expected}` route"),
+                "code": "surface_mismatch"
+            }),
+        ));
+    }
+    Ok(surface)
+}
+
+async fn state(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+    match request_surface(&headers, automata_core::Surface::Web, None) {
+        Ok(surface) => json_response(StatusCode::OK, &web.snapshot_for_surface(surface)),
+        Err((status, body)) => json_response(status, &body),
+    }
+}
+
+async fn tui_state(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+    match request_surface(
+        &headers,
+        automata_core::Surface::Tui,
+        Some(automata_core::Surface::Tui),
+    ) {
+        Ok(surface) => json_response(StatusCode::OK, &web.snapshot_for_surface(surface)),
+        Err((status, body)) => json_response(status, &body),
+    }
+}
+
+async fn tui_context(
+    AxumState(web): AxumState<WebState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let (Some(turn), Some(round)) = (
+        query
+            .get("turn")
+            .and_then(|value| value.parse::<u64>().ok()),
+        query
+            .get("round")
+            .and_then(|value| value.parse::<u64>().ok()),
+    ) {
+        return match web.context_round(turn, round) {
+            Some(round) => json_response(StatusCode::OK, &json!({"round": round})),
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                &json!({"error": "context round not found"}),
+            ),
+        };
+    }
+    json_response(StatusCode::OK, &json!({"rounds": web.context_rounds()}))
+}
+
+async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+    let surface = match request_surface(&headers, automata_core::Surface::Web, None) {
+        Ok(surface) => surface,
+        Err((status, body)) => return json_response(status, &body),
+    };
+    let initial = web.snapshot_for_surface(surface);
+    let receiver = web.updates.subscribe();
+    let stream = stream::unfold(
+        (Some(initial), receiver, web, surface),
+        |(initial, mut receiver, web, surface)| async move {
+            if let Some(snapshot) = initial {
+                let data = snapshot.to_string();
+                return Some((
+                    Ok::<Event, Infallible>(Event::default().data(data)),
+                    (None, receiver, web, surface),
+                ));
+            }
+            match receiver.recv().await {
+                Ok(mut snapshot) => {
+                    web.attach_plugin_controls(&mut snapshot, surface);
+                    let data = snapshot.to_string();
+                    Some((
+                        Ok::<Event, Infallible>(Event::default().data(data)),
+                        (None, receiver, web, surface),
+                    ))
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let snapshot = json!({"type": "lagged"});
+                    Some((
+                        Ok::<Event, Infallible>(Event::default().data(snapshot.to_string())),
+                        (None, receiver, web, surface),
+                    ))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+async fn action(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(error) = guard_action(&headers) {
+        return json_response(error.0, &error.1);
+    }
+    let surface = match request_surface(&headers, automata_core::Surface::Web, None) {
+        Ok(surface) => surface,
+        Err((status, body)) => return json_response(status, &body),
+    };
+    match web.apply_for_surface(&payload, surface).await {
+        Ok(snapshot) => json_response(StatusCode::OK, &snapshot),
+        Err(error) => json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": error.message, "code": error.code}),
+        ),
+    }
+}
+
+fn guard_action(headers: &HeaderMap) -> Result<(), (StatusCode, Value)> {
+    if headers.get(UI_MARKER).and_then(|value| value.to_str().ok()) != Some("1") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({"error": "missing or invalid X-Automata-UI marker", "code": "missing_marker"}),
+        ));
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !origin.starts_with("http://127.0.0.1:") && !origin.starts_with("http://localhost:") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                json!({"error": "cross-origin write refused", "code": "bad_origin"}),
+            ));
+        }
+    }
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+    {
+        if site != "same-origin" && site != "none" {
+            return Err((
+                StatusCode::FORBIDDEN,
+                json!({"error": "cross-site write refused", "code": "cross_site"}),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn json_response(status: StatusCode, value: &Value) -> Response {
+    let mut response = (status, Json(value.clone())).into_response();
+    let headers = response.headers_mut();
+    let _ = headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let _ = headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    let _ = headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    response
+}
+
+/// Test helper: inspect the guard directly.
+#[must_use]
+pub fn guard_action_for_test(headers: &HeaderMap) -> Result<(), (StatusCode, Value)> {
+    guard_action(headers)
+}
+
+/// Test helper: create a router and a state handle.
+#[must_use]
+pub fn test_state(step_ms: u64) -> WebState {
+    WebState::new(step_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use automata_ui::ThemeCatalog;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn showcase_snapshot_has_blocks_and_sessions() {
+        let state = State::showcase();
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot["style"], "loom");
+        assert_eq!(snapshot["session"]["title"], "Fix streamed parser");
+        assert!(snapshot["transcript"].as_array().unwrap().len() > 8);
+        assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            ThemeCatalog::bundled().get("ayu-dark").unwrap().name,
+            "ayu-dark"
+        );
+    }
+
+    #[test]
+    fn open_session_tabs_are_separate_from_living_sessions() {
+        let web = WebState::new(0);
+        let snapshot = web.snapshot();
+        assert_eq!(snapshot["sessions"].as_array().map(Vec::len), Some(5));
+        assert_eq!(snapshot["open_sessions"].as_array().map(Vec::len), Some(5));
+        let closed = web
+            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
+            .unwrap();
+        assert_eq!(closed["sessions"].as_array().map(Vec::len), Some(5));
+        assert_eq!(closed["open_sessions"].as_array().map(Vec::len), Some(4));
+        assert!(
+            !closed["open_sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "sess_review")
+        );
+        let reopened = web
+            .apply_sync(&json!({"type": "select_session", "session": "sess_review"}))
+            .unwrap();
+        assert_eq!(reopened["session"]["title"], "Review parser patch");
+        assert_eq!(reopened["open_sessions"].as_array().map(Vec::len), Some(5));
+        let created = web
+            .apply_sync(&json!({"type": "new_session", "title": "Fresh tab"}))
+            .unwrap();
+        assert_eq!(created["open_sessions"][0]["title"], "Fresh tab");
+        let active_closed = web
+            .apply_sync(&json!({"type": "close_session_tab"}))
+            .unwrap();
+        assert_eq!(active_closed["sessions"].as_array().map(Vec::len), Some(6));
+        assert_eq!(
+            active_closed["open_sessions"].as_array().map(Vec::len),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn style_and_effort_actions_mutate_the_snapshot() {
+        let web = WebState::new(0);
+        let style = web
+            .apply_sync(&json!({"type": "set_style", "style": "folio"}))
+            .unwrap();
+        assert_eq!(style["style"], "folio");
+        assert_eq!(style["theme"], "paper");
+        let effort = web
+            .apply_sync(&json!({"type": "set_effort", "level": "high"}))
+            .unwrap();
+        assert_eq!(effort["effort"]["level"], "high");
+        assert!(
+            web.apply_sync(&json!({"type": "set_style", "style": "missing"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn model_agent_context_and_credential_actions_mutate_snapshot() {
+        let web = WebState::new(0);
+        let snapshot = web.snapshot();
+        assert_eq!(snapshot["models"].as_array().map(Vec::len), Some(3));
+        assert_eq!(snapshot["agents"].as_array().map(Vec::len), Some(2));
+        assert_eq!(snapshot["context"]["used"], 53760);
+        assert_eq!(snapshot["context"]["window"], 1048576);
+        let model = web
+            .apply_sync(&json!({"type": "set_model", "model": "glm-5.3-abliterated"}))
+            .unwrap();
+        assert_eq!(model["session"]["model"], "glm-5.3-abliterated");
+        assert_eq!(model["session"]["provider"], "refuseless");
+        assert_eq!(
+            model["effort"]["offered"],
+            json!(["off", "low", "high", "max"])
+        );
+        assert_eq!(model["effort"]["level"], "low");
+        let effort = web
+            .apply_sync(&json!({"type": "set_effort", "level": "max"}))
+            .unwrap();
+        assert_eq!(effort["effort"]["level"], "max");
+        let agent = web
+            .apply_sync(&json!({"type": "set_agent", "agent": "plan"}))
+            .unwrap();
+        assert_eq!(agent["session"]["agent"], "plan");
+        assert!(
+            web.apply_sync(&json!({"type": "set_agent", "agent": "nope"}))
+                .is_err()
+        );
+        assert!(
+            web.apply_sync(&json!({"type": "set_effort", "level": "minimal"}))
+                .is_err()
+        );
+        assert!(
+            web.apply_sync(&json!({"type": "set_model", "model": "nope"}))
+                .is_err()
+        );
+        let credential = web
+            .apply_sync(&json!({"type": "credential_set", "provider": "refuseless", "value": "placeholder"}))
+            .unwrap();
+        assert!(credential["error"].is_null());
+        assert!(
+            !credential.to_string().contains("placeholder"),
+            "credential value must never enter the snapshot"
+        );
+        let styled = web
+            .apply_sync(&json!({"type": "set_style", "style": "rose-dusk"}))
+            .unwrap();
+        assert_eq!(styled["style"], "rose-dusk");
+        assert_eq!(styled["theme"], "rose-dusk");
+    }
+
+    #[test]
+    fn actions_validate_prompt_and_permission() {
+        let web = WebState::new(0);
+        let state = web.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            assert!(state.apply(&json!({"type": "submit", "text": "   "})).await.is_err());
+            assert!(state.apply(&json!({"type": "submit", "text": "a".repeat(20_001)})).await.is_err());
+            state.apply(&json!({"type": "reset", "scenario": "permission"})).await.unwrap();
+            let answered = state
+                .apply(&json!({"type": "permission_answer", "permission": "perm_demo", "decision": "approve"}))
+                .await
+                .unwrap();
+            assert_eq!(answered["status"], "complete");
+            assert_eq!(answered["transcript"].as_array().unwrap().iter().any(|b| b["type"] == "permission" && b["state"] == "approved"), true);
+            assert!(state
+                .apply(&json!({"type": "permission_answer", "permission": "perm_demo", "decision": "deny"}))
+                .await
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn action_guard_requires_marker_and_same_origin() {
+        let mut headers = HeaderMap::new();
+        assert!(guard_action(&headers).is_err());
+        let _ = headers.insert(UI_MARKER, HeaderValue::from_static("1"));
+        assert!(guard_action(&headers).is_ok());
+        let _ = headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(guard_action(&headers).is_err());
+        let _ = headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8787"),
+        );
+        let _ = headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(guard_action(&headers).is_ok());
+    }
+
+    #[test]
+    fn argument_parser_refuses_bad_input() {
+        assert_eq!(
+            parse_args(&["--port".to_owned(), "9000".to_owned()]).unwrap(),
+            (9000, 40)
+        );
+        assert!(parse_args(&["--host".to_owned(), "0.0.0.0".to_owned()]).is_err());
+    }
+
+    fn plugin_source(name: &str) -> PathBuf {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for ancestor in manifest.ancestors() {
+            for candidate in [
+                ancestor.join(format!("automata-plugin-{name}")),
+                ancestor.join("components").join("plugins").join(name),
+                ancestor
+                    .join("components")
+                    .join(format!("automata-plugin-{name}")),
+                ancestor.join("plugins").join(name),
+            ] {
+                if candidate.join("plugin.toml").is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!(
+            "cannot find the `{name}` plugin source beside the daemon checkout; check out \
+             automata-plugin-{name} beside it or in components/plugins"
+        );
+    }
+
+    fn build_todo_plugin(workspace: &std::path::Path) {
+        for (name, binary_name) in [
+            ("ui-panels", "automata-plugin-ui-panels"),
+            ("todo", "automata-plugin-todo"),
+            ("goal", "automata-plugin-goal"),
+        ] {
+            let source = plugin_source(name);
+            let dir = workspace.join(".automata").join("plugins").join(name);
+            std::fs::create_dir_all(&dir).expect("plugin fixture directory");
+            std::fs::copy(source.join("plugin.toml"), dir.join("plugin.toml"))
+                .expect("copy plugin manifest");
+            let binary = dir.join(binary_name);
+            let status = std::process::Command::new("go")
+                .args(["build", "-o", binary.to_str().unwrap(), "."])
+                .current_dir(&source)
+                .status()
+                .expect("go build must run for the plugin test");
+            assert!(status.success(), "go build {name} plugin failed");
+        }
+    }
+
+    #[test]
+    fn merged_plugins_route_goal_command_and_render_goal_panel() {
+        let workspace = automata_testkit::TempDir::new("web-goal").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "goal.command",
+                "context": {"args": "set --tokens 500 --turns 8 ship the goal plugin"},
+            }))
+            .expect("goal.command action");
+        assert_eq!(snapshot["goal"]["objective"], "ship the goal plugin");
+        assert_eq!(snapshot["goal"]["status"], "active");
+        assert_eq!(snapshot["goal"]["token_budget"], 500);
+        assert_eq!(snapshot["goal"]["turn_budget"], 8);
+        let sidebar = snapshot["plugin_control"]["sidebar"]
+            .as_array()
+            .expect("sidebar array");
+        let panel = sidebar
+            .iter()
+            .find(|panel| panel["id"] == "goal")
+            .expect("goal panel present");
+        assert_eq!(panel["plugin"], "goal");
+        assert!(
+            panel["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["id"] == "tokens"))
+        );
+        let paused = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "goal.command",
+                "context": {"args": "pause"},
+            }))
+            .expect("goal pause");
+        assert_eq!(paused["goal"]["status"], "paused");
+        let resumed = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "goal.command",
+                "context": {"args": "resume"},
+            }))
+            .expect("goal resume");
+        assert_eq!(resumed["goal"]["status"], "active");
+        let completed = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "goal.command",
+                "context": {"args": "complete cargo test green"},
+            }))
+            .expect("goal complete");
+        assert_eq!(completed["goal"]["status"], "complete");
+        assert_eq!(completed["goal"]["evidence"], "cargo test green");
+        let cleared = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "goal.command",
+                "context": {"args": "clear"},
+            }))
+            .expect("goal clear");
+        assert!(cleared["goal"].is_null());
+    }
+
+    #[test]
+    fn merged_plugins_project_todo_sidebar_and_route_keybinding() {
+        let fixture = automata_testkit::TempDir::new("web-todo").expect("fixture dir");
+        build_todo_plugin(fixture.path());
+        let web = WebState::new_with_workspace(fixture.path(), 0);
+        lock(&web.inner).workspace_path = fixture.path().display().to_string();
+        let session = web.snapshot()["session"]["id"]
+            .as_str()
+            .expect("scenario session id")
+            .to_owned();
+        let session_dir = fixture
+            .path()
+            .join(".automata")
+            .join("sessions")
+            .join(&session);
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        std::fs::write(
+            session_dir.join("todo.json"),
+            r#"{
+              "version": 1, "active": "t1",
+              "items": {
+                "t1": {
+                  "id": "t1", "title": "Write the store", "kind": "implement",
+                  "description": "Persist the session todolist as versioned JSON.",
+                  "skills": ["rust-strict"], "depends_on": [], "status": "active",
+                  "revision": 1, "frozen": true,
+                  "checks": [{"id": "c1", "kind": "test", "description": "passes",
+                    "command": "true", "expect_exit": 0, "timeout_s": 5}],
+                  "results": {"c1": {"passed": true, "exit_code": 0, "timed_out": false,
+                    "output": "", "command": "true", "revision": 1}},
+                  "judgement": null, "validated_by": "checks", "blocked_reason": null
+                },
+                "t2": {
+                  "id": "t2", "title": "Panel", "kind": "implement",
+                  "description": "Render the sidebar panel.",
+                  "skills": [], "depends_on": ["t1"], "status": "open",
+                  "revision": 1, "frozen": false, "checks": [], "results": {},
+                  "judgement": null, "validated_by": null, "blocked_reason": null
+                }
+              }
+            }"#,
+        )
+        .expect("write todo fixture");
+        let snapshot = web.snapshot();
+        let control = &snapshot["plugin_control"];
+        assert_eq!(control["label"], "Go UI plugin");
+        let sidebar = control["sidebar"].as_array().expect("sidebar array");
+        assert!(sidebar.iter().any(|panel| panel["id"] == "plugin.activity"));
+        let todo = sidebar
+            .iter()
+            .find(|panel| panel["id"] == "todo")
+            .expect("todo panel present");
+        assert_eq!(todo["title"], "Todos");
+        assert_eq!(todo["plugin"], "todo");
+        let items = todo["items"].as_array().expect("todo items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "t1");
+        assert_eq!(items[0]["state"], "active");
+        assert_eq!(items[0]["detail"]["title"], "t1 · Write the store");
+        assert_eq!(items[1]["id"], "t2");
+        let bindings = control["keybindings"].as_array().expect("keybindings");
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding["id"] == "todo.open" && binding["keys"] == json!(["alt+o"]))
+        );
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+        let opened = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "todo.open",
+                "context": {"tab": "conversation"},
+            }))
+            .expect("todo.open action");
+        assert_eq!(
+            opened["plugin_effects"],
+            json!([{"type": "open_pane", "pane": "todo"}])
+        );
+        let cycled = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "ui-panels.cycle-theme",
+                "context": {"tab": "conversation"},
+            }))
+            .expect("ui-panels action");
+        assert!(
+            cycled["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+    }
+
+    #[test]
+    fn plugin_targets_and_config_narrow_surfaces_and_refuse_cross_surface_actions() {
+        let workspace = automata_testkit::TempDir::new("web-surfaces").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let config = workspace.path().join(".automata").join("config.toml");
+        std::fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+        std::fs::write(
+            &config,
+            "schema_version = 1\n\n[extensions.plugins.ui-panels]\ntargets = [\"tui\"]\n\n[extensions.plugins.todo]\ntargets = [\"web\"]\n\n[extensions.plugins.goal]\nenabled = false\n",
+        )
+        .expect("write config");
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let web_snapshot = web.snapshot();
+        assert!(web_snapshot.get("plugin_pane").is_none());
+        let web_bindings = web_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("web keybindings");
+        assert!(
+            web_bindings
+                .iter()
+                .any(|binding| binding["id"] == "todo.open")
+        );
+        assert!(
+            !web_bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+
+        let tui_snapshot = web.snapshot_for_surface(automata_core::Surface::Tui);
+        assert!(tui_snapshot.get("plugin_pane").is_some());
+        let tui_bindings = tui_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("tui keybindings");
+        assert!(
+            tui_bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+        assert!(
+            !tui_bindings
+                .iter()
+                .any(|binding| binding["id"] == "todo.open")
+        );
+
+        let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
+        assert!(gui_snapshot.get("plugin_control").is_none());
+        assert!(gui_snapshot.get("plugin_pane").is_none());
+
+        let refused = web
+            .apply_sync(&json!({
+                "type": "plugin_action", "id": "ui-panels.cycle-theme",
+                "context": {"tab": "conversation"},
+            }))
+            .expect_err("web surface must not run a tui-only plugin action");
+        assert_eq!(refused.code, "unsupported_plugin_action");
+        let allowed = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action", "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Tui,
+            )
+            .expect("tui surface runs its plugin action");
+        assert!(
+            allowed["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+    }
+}
