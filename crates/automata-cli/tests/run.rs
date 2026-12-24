@@ -28,7 +28,7 @@
 //! check rather than a content check: it folds the log twice and compares the
 //! projection counts, so a payload rewritten to a falsehood would still replay
 //! `identical`. The payloads are asserted directly, in
-//! `the_eight_facts_of_a_run_are_in_the_log`, which reads the log.
+//! `the_nine_facts_of_a_run_are_in_the_log`, which reads the log.
 
 mod common;
 
@@ -315,6 +315,90 @@ const LISTENER_ANSWER: &str = concat!(
     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
     "data: [DONE]\n\n",
 );
+
+/// An SSE answer with one assistant text fragment and a stop.
+fn sse_answer(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": text}}]
+        }),
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        }),
+    )
+}
+
+/// One HTTP response a status listener sends: status and SSE body.
+type Reply = (u16, String);
+
+/// A listener that serves one scripted HTTP status/body per connection.
+fn serve_replies(replies: Vec<Reply>) -> Result<Listener, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let handle = std::thread::spawn(move || {
+        for (status, answer) in replies {
+            let (mut socket, _) = listener.accept()?;
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while socket.read(&mut byte)? == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let mut length = 0_usize;
+            for line in head.lines() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0_u8; length];
+            socket.read_exact(&mut body)?;
+            if let Ok(mut seen) = recorded.lock() {
+                seen.push(Served { head, body });
+            }
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            socket.write_all(response.as_bytes())?;
+            socket.flush()?;
+        }
+        Ok(())
+    });
+    Ok((port, seen, handle))
+}
+
+/// Parse the single JSON object printed by `--output json`.
+fn result_json(output: &Output) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let text = stdout(output);
+    serde_json::from_str(&text)
+        .map_err(|error| format!("stdout is not one JSON object: {error}: {text}").into())
+}
+
+/// Parse every non-empty line printed by `--output stream-json`.
+fn stream_json(output: &Output) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let text = stdout(output);
+    let mut events = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        events.push(
+            serde_json::from_str(line)
+                .map_err(|error| format!("stream line is not JSON: {error}: {line}"))?,
+        );
+    }
+    Ok(events)
+}
 
 /// The credential the live run tests store, as `automata auth set` would.
 ///
@@ -771,7 +855,7 @@ fn a_task_runs_headlessly_and_its_cell_comes_back() -> Result<(), Box<dyn std::e
     assert!(digest.contains("said     running the kernel"), "{digest}");
     assert!(digest.contains("said     done"), "{digest}");
     // The run is recorded, not only printed.
-    assert!(digest.contains("events   8"), "{digest}");
+    assert!(digest.contains("events   9"), "{digest}");
     assert!(
         log_path(&root, "headless").is_file(),
         "the event log must exist: {digest}"
@@ -1145,7 +1229,7 @@ fn two_sessions_that_differ_by_case_do_not_share_an_identifier()
 }
 
 #[test]
-fn the_eight_facts_of_a_run_are_in_the_log() -> Result<(), Box<dyn std::error::Error>> {
+fn the_nine_facts_of_a_run_are_in_the_log() -> Result<(), Box<dyn std::error::Error>> {
     // The digest is a summary; the log is the record. This reads the record and
     // checks each fact: what kind, who acted, what caused it, and what the tool
     // call actually said. A fingerprint over counts would pass with every
@@ -1158,9 +1242,9 @@ fn the_eight_facts_of_a_run_are_in_the_log() -> Result<(), Box<dyn std::error::E
 
     let log = events(&root, "headless")?;
     // The order the report is written in: every model call in turn order, then
-    // every dispatch in the order it happened. The eight share one timestamp,
-    // because the report is written at one instant after the run; a live trace
-    // would need the daemon's event stream.
+    // every dispatch in the order it happened, then the saved conversation for
+    // resume/fork. The nine share one timestamp, because the report is written
+    // at one instant after the run; a live trace is the stream-json output.
     let kinds: Vec<&str> = log.iter().map(Event::kind).collect();
     assert_eq!(
         kinds,
@@ -1173,8 +1257,9 @@ fn the_eight_facts_of_a_run_are_in_the_log() -> Result<(), Box<dyn std::error::E
             "model_call.finished",
             "tool_call.started",
             "tool_call.finished",
+            "conversation.saved",
         ],
-        "the run's facts are not the eight it must record"
+        "the run's facts are not the nine it must record"
     );
 
     let model = Actor::Model {
@@ -1194,7 +1279,8 @@ fn the_eight_facts_of_a_run_are_in_the_log() -> Result<(), Box<dyn std::error::E
             &model,
             &model,
             &tool,
-            &tool
+            &tool,
+            &Actor::System
         ]
     );
 
@@ -1380,7 +1466,7 @@ fn the_log_a_headless_run_writes_replays_identically() -> Result<(), Box<dyn std
     assert_eq!(code(&replay)?, 0, "stderr: {}", stderr(&replay));
     let report = stdout(&replay);
     assert!(report.contains("identical"), "{report}");
-    assert!(report.contains("8 events"), "{report}");
+    assert!(report.contains("9 events"), "{report}");
     Ok(())
 }
 
@@ -1395,7 +1481,7 @@ fn a_second_run_appends_to_the_same_log() -> Result<(), Box<dyn std::error::Erro
     // The second run adds its own facts and no second session creation: seven
     // events, one fewer than the first run's eight.
     assert!(
-        stdout(&second).contains("events   7"),
+        stdout(&second).contains("events   8"),
         "{}",
         stdout(&second)
     );
@@ -1404,7 +1490,7 @@ fn a_second_run_appends_to_the_same_log() -> Result<(), Box<dyn std::error::Erro
         &["replay", "--session", "headless", "--assert-identical"],
     )?;
     assert_eq!(code(&replay)?, 0, "stderr: {}", stderr(&replay));
-    assert!(stdout(&replay).contains("15 events"), "{}", stdout(&replay));
+    assert!(stdout(&replay).contains("17 events"), "{}", stdout(&replay));
     Ok(())
 }
 
@@ -3172,7 +3258,7 @@ fn a_run_does_not_follow_a_planted_stderr_log_link() -> Result<(), Box<dyn std::
     );
     let digest = stdout(&output);
     assert!(digest.contains("cells    1"), "{digest}");
-    assert!(digest.contains("events   8"), "{digest}");
+    assert!(digest.contains("events   9"), "{digest}");
     Ok(())
 }
 
@@ -3210,9 +3296,9 @@ fn a_run_does_not_follow_a_planted_event_log_link() -> Result<(), Box<dyn std::e
         "the log name is still a link: {metadata:?}"
     );
     let digest = stdout(&output);
-    assert!(digest.contains("events   8"), "{digest}");
+    assert!(digest.contains("events   9"), "{digest}");
     let facts = events(&root, "headless")?;
-    assert_eq!(facts.len(), 8, "the session's log is not the run's log");
+    assert_eq!(facts.len(), 9, "the session's log is not the run's log");
     Ok(())
 }
 
@@ -3285,5 +3371,739 @@ fn a_run_refuses_a_planted_body_directory_link() -> Result<(), Box<dyn std::erro
         "the body writer reached the decoy"
     );
     assert_eq!(std::fs::read_dir(&decoy)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn json_output_is_versioned_and_reports_paths_and_cost() -> Result<(), Box<dyn std::error::Error>> {
+    let root = fixture("run-json-output")?;
+    let output = run_in_root(
+        &root,
+        &[
+            "run",
+            "list the files",
+            "--provider",
+            "mock",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
+    let result = result_json(&output)?;
+    assert_eq!(result["schema"], "automata.run.result.v1");
+    assert_eq!(result["version"], 1);
+    assert_eq!(result["output"], "json");
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["session_name"], "headless");
+    assert_eq!(result["session_mode"], "append");
+    assert!(
+        result["session_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("sess_")),
+        "{result}"
+    );
+    assert_eq!(result["stop"], "stop.answer");
+    assert_eq!(result["answered"], true);
+    assert_eq!(result["turns"], 2);
+    assert_eq!(result["usage"]["input"], 300);
+    assert_eq!(result["usage"]["output"], 40);
+    assert!(result["weighted_tokens"].as_u64().is_some());
+    assert_eq!(result["cost"]["currency"], "USD");
+    assert_eq!(result["cost"]["unknown"], true);
+    assert_eq!(result["cost"]["amount_micros"], serde_json::Value::Null);
+    assert_eq!(result["cost"]["unpriced_turns"], 2);
+    assert_eq!(result["cells"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["calls"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["calls"][0]["ok"], true);
+    assert_eq!(result["failed_calls"], 0);
+    assert_eq!(result["allowed"], serde_json::json!([]));
+    assert_eq!(result["attachments"], serde_json::json!([]));
+    assert!(result["error"].is_null());
+    let artifacts = result["artifacts"].as_object().ok_or("artifacts object")?;
+    for field in ["session_dir", "event_log", "out", "http", "stderr_log"] {
+        let path = artifacts[field].as_str().ok_or("artifact path")?;
+        assert!(path.contains(".automata"), "{field}: {path}");
+    }
+    assert!(log_path(&root, "headless").is_file());
+    Ok(())
+}
+
+#[test]
+fn stream_json_emits_ordered_schema_valid_events() -> Result<(), Box<dyn std::error::Error>> {
+    let root = fixture("run-stream-json")?;
+    let output = run_in_root(
+        &root,
+        &[
+            "run",
+            "list the files",
+            "--provider",
+            "mock",
+            "--output",
+            "stream-json",
+        ],
+    )?;
+    assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
+    let events = stream_json(&output)?;
+    assert!(events.len() >= 8, "too few events: {events:#?}");
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["schema"], "automata.run.event.v1", "{event}");
+        assert_eq!(event["version"], 1, "{event}");
+        assert_eq!(event["seq"], index as u64 + 1, "{event}");
+        let kind = event["type"].as_str().ok_or("event type")?;
+        let allowed = [
+            "session",
+            "turn.started",
+            "text.delta",
+            "reasoning.delta",
+            "tool.started",
+            "tool.finished",
+            "permission.asked",
+            "permission.answered",
+            "turn.finished",
+            "usage",
+            "cost",
+            "model.fallback",
+            "error",
+            "result",
+        ];
+        assert!(
+            allowed.contains(&kind),
+            "unknown event type {kind}: {event}"
+        );
+    }
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(types.first(), Some(&"session"));
+    assert_eq!(types.last(), Some(&"result"));
+    for required in [
+        "session",
+        "turn.started",
+        "text.delta",
+        "tool.started",
+        "tool.finished",
+        "turn.finished",
+        "usage",
+        "cost",
+        "result",
+    ] {
+        assert!(types.contains(&required), "missing {required}: {types:?}");
+    }
+    let session = &events[0];
+    assert_eq!(session["session_name"], "headless");
+    assert_eq!(session["provider"], "mock");
+    assert_eq!(session["model"], "mock-model");
+    assert_eq!(session["mode"], "append");
+    assert_eq!(session["permission_profile"], "standard");
+    assert_eq!(session["approver"], "fail");
+    let result = &events.last().ok_or("result event")?["result"];
+    assert_eq!(result["schema"], "automata.run.result.v1");
+    assert_eq!(result["version"], 1);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["stop"], "stop.answer");
+    assert_eq!(result["turns"], 2);
+    Ok(())
+}
+
+#[test]
+fn exit_codes_and_negative_parse_follow_the_documented_matrix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = fixture("run-matrix")?;
+    // Usage and negative parse errors are exit 2.
+    for args in [
+        vec!["run"],
+        vec!["run", "task", "--output", "yaml"],
+        vec!["run", "task", "--unknown"],
+        vec!["run", "task", "--max-time", "soon"],
+        vec!["run", "task", "--permission-profile", "root"],
+        vec!["run", "task", "--approver", "auto"],
+    ] {
+        let output = run_in_root(&root, &args)?;
+        assert_eq!(code(&output)?, 2, "{args:?}: {}", stderr(&output));
+        assert!(!stderr(&output).is_empty(), "{args:?}");
+    }
+    // A failed dispatch is a failed run: exit 1, and the JSON says so.
+    let cells = root
+        .join(WORKSPACE_MARKER)
+        .join("sessions")
+        .join("failed")
+        .join("out");
+    std::fs::create_dir_all(&cells)?;
+    std::fs::write(cells.join("1"), b"not a directory")?;
+    let failed = run_in_root(
+        &root,
+        &[
+            "run",
+            "list the files",
+            "--provider",
+            "mock",
+            "--session",
+            "failed",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(code(&failed)?, 1, "stderr: {}", stderr(&failed));
+    let result = result_json(&failed)?;
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["exit_code"], 1);
+    assert_eq!(result["stop"], "stop.answer");
+    assert_eq!(result["failed_calls"], 1);
+    assert_eq!(result["cells"].as_array().map(Vec::len), Some(0));
+    assert_eq!(result["calls"][0]["ok"], false);
+    Ok(())
+}
+
+#[test]
+fn permission_refusal_stream_reports_events_and_opens_no_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("run-spend-stream")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    configure_at(
+        &root,
+        "llama",
+        "local",
+        &["llama"],
+        Some(&format!("http://127.0.0.1:{port}/v1")),
+    )?;
+    credential_at(&root, "llama", LIVE_KEY)?;
+    let output = run_in_root(
+        &root,
+        &[
+            "run",
+            "say hi",
+            "--provider",
+            "llama",
+            "--output",
+            "stream-json",
+        ],
+    )?;
+    assert_eq!(code(&output)?, 2, "stdout: {}", stdout(&output));
+    let events = stream_json(&output)?;
+    let asked = events
+        .iter()
+        .find(|event| event["type"] == "permission.asked")
+        .ok_or("no permission.asked event")?;
+    assert_eq!(asked["tool"], "model.call");
+    let answered = events
+        .iter()
+        .find(|event| event["type"] == "permission.answered")
+        .ok_or("no permission.answered event")?;
+    assert_eq!(answered["allowed"], false);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "error" && event["code"] == "permission.denied"),
+        "no typed error event: {events:#?}"
+    );
+    let result = &events.last().ok_or("result event")?["result"];
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["exit_code"], 2);
+    assert_eq!(result["error"]["code"], "permission.denied");
+    assert!(
+        !stdout(&output).contains(LIVE_KEY) && !stderr(&output).contains(LIVE_KEY),
+        "credential leaked: {}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => return Err(format!("a denied run opened a socket: {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn guards_stop_with_typed_codes_and_exit_one() -> Result<(), Box<dyn std::error::Error>> {
+    let root = fixture("run-guards")?;
+    for (name, extra, expected) in [
+        ("cancel", vec!["--cancel-after", "0"], "stop.cancelled"),
+        ("wall", vec!["--max-time", "0"], "stop.limit.wall_clock"),
+        ("tokens", vec!["--max-tokens", "1"], "stop.limit.tokens"),
+        (
+            "tools",
+            vec!["--max-tool-calls", "0"],
+            "stop.limit.tool_calls",
+        ),
+        ("turns", vec!["--turns", "1"], "stop.limit.turns"),
+    ] {
+        let mut args = vec![
+            "run",
+            "list the files",
+            "--provider",
+            "mock",
+            "--session",
+            name,
+            "--output",
+            "json",
+        ];
+        args.extend(extra);
+        let output = run_in_root(&root, &args)?;
+        assert_eq!(
+            code(&output)?,
+            1,
+            "{name}: stdout {} stderr {}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let result = result_json(&output)?;
+        assert_eq!(result["ok"], false, "{name}: {result}");
+        assert_eq!(result["exit_code"], 1, "{name}: {result}");
+        assert_eq!(result["stop"], expected, "{name}: {result}");
+        assert_eq!(result["answered"], false, "{name}: {result}");
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_carries_the_saved_conversation_into_the_next_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("run-resume-live")?;
+    let (port, seen, server) = serve_script(vec![
+        sse_answer("first answer"),
+        sse_answer("second answer"),
+    ])?;
+    configure_at(
+        &root,
+        "llama",
+        "local",
+        &["llama"],
+        Some(&format!("http://127.0.0.1:{port}/v1")),
+    )?;
+    credential_at(&root, "llama", LIVE_KEY)?;
+    let first = run_live_in_root(
+        &root,
+        &[
+            "run",
+            "first prompt",
+            "--provider",
+            "llama",
+            "--session",
+            "convo",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(code(&first)?, 0, "stderr: {}", stderr(&first));
+    let first_result = result_json(&first)?;
+    assert_eq!(first_result["session_mode"], "append");
+    assert_eq!(first_result["session_name"], "convo");
+
+    let second = run_live_in_root(
+        &root,
+        &[
+            "run",
+            "second prompt",
+            "--provider",
+            "llama",
+            "--resume",
+            "convo",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(
+        code(&second)?,
+        0,
+        "stderr: {} stdout: {}",
+        stderr(&second),
+        stdout(&second)
+    );
+    let second_result = result_json(&second)?;
+    assert_eq!(second_result["session_mode"], "resume");
+    assert_eq!(second_result["session_source"], "convo");
+    assert_eq!(second_result["session_name"], "convo");
+    server
+        .join()
+        .map_err(|_| "the listener thread panicked")??;
+    let requests_seen = requests(&seen);
+    assert_eq!(requests_seen.len(), 2, "resume did not send a second call");
+    let second_body = requests_seen[1]
+        .json()
+        .ok_or("the resumed request body was not JSON")?;
+    let messages = second_body["messages"]
+        .as_array()
+        .ok_or("the resumed request has no messages")?;
+    let user_texts: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(
+        user_texts.iter().any(|text| text.contains("first prompt")),
+        "{user_texts:?}"
+    );
+    assert!(
+        user_texts.iter().any(|text| text.contains("second prompt")),
+        "{user_texts:?}"
+    );
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("first answer"))
+        }),
+        "the prior assistant answer is missing: {messages:#?}"
+    );
+    let log = events(&root, "convo")?;
+    let prompts = log
+        .iter()
+        .filter(|event| event.kind() == automata_events::kinds::PROMPT_SUBMITTED)
+        .count();
+    assert_eq!(prompts, 2, "both prompts belong to the resumed session");
+    Ok(())
+}
+
+#[test]
+fn fork_copies_history_into_a_new_session_and_leaves_the_source_alone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("run-fork-live")?;
+    let (port, seen, server) =
+        serve_script(vec![sse_answer("source answer"), sse_answer("fork answer")])?;
+    configure_at(
+        &root,
+        "llama",
+        "local",
+        &["llama"],
+        Some(&format!("http://127.0.0.1:{port}/v1")),
+    )?;
+    credential_at(&root, "llama", LIVE_KEY)?;
+    let source = run_live_in_root(
+        &root,
+        &[
+            "run",
+            "source prompt",
+            "--provider",
+            "llama",
+            "--session",
+            "source",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(code(&source)?, 0, "stderr: {}", stderr(&source));
+    let source_before = events(&root, "source")?;
+    let forked = run_live_in_root(
+        &root,
+        &[
+            "run",
+            "fork prompt",
+            "--provider",
+            "llama",
+            "--fork",
+            "source",
+            "--session",
+            "child",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(
+        code(&forked)?,
+        0,
+        "stderr: {} stdout: {}",
+        stderr(&forked),
+        stdout(&forked)
+    );
+    let result = result_json(&forked)?;
+    assert_eq!(result["session_mode"], "fork");
+    assert_eq!(result["session_source"], "source");
+    assert_eq!(result["session_name"], "child");
+    server
+        .join()
+        .map_err(|_| "the listener thread panicked")??;
+    let requests_seen = requests(&seen);
+    assert_eq!(requests_seen.len(), 2);
+    let fork_body = requests_seen[1]
+        .json()
+        .ok_or("the fork request body was not JSON")?;
+    let messages = fork_body["messages"]
+        .as_array()
+        .ok_or("the fork request has no messages")?;
+    assert!(
+        messages.iter().any(|message| message["role"] == "assistant"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("source answer"))),
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|message| message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("fork prompt"))),
+        "{messages:#?}"
+    );
+    assert_eq!(
+        events(&root, "source")?.len(),
+        source_before.len(),
+        "fork wrote to the source session log"
+    );
+    let child_events = events(&root, "child")?;
+    assert!(
+        child_events
+            .iter()
+            .any(|event| matches!(&event.payload, Payload::SessionCreated { .. })),
+        "the fork has its own session creation"
+    );
+    Ok(())
+}
+
+#[test]
+fn continue_create_and_missing_session_modes_follow_the_contract()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = fixture("run-session-modes")?;
+    for (session, task) in [("alpha", "first task"), ("beta", "second task")] {
+        let output = run_in_root(
+            &root,
+            &["run", task, "--provider", "mock", "--session", session],
+        )?;
+        assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
+    }
+    let continued = run_in_root(
+        &root,
+        &[
+            "run",
+            "third task",
+            "--provider",
+            "mock",
+            "--continue",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(code(&continued)?, 0, "stderr: {}", stderr(&continued));
+    let result = result_json(&continued)?;
+    assert_eq!(result["session_mode"], "continue");
+    assert_eq!(result["session_name"], "beta");
+    let beta_prompts = events(&root, "beta")?
+        .iter()
+        .filter(|event| event.kind() == automata_events::kinds::PROMPT_SUBMITTED)
+        .count();
+    assert_eq!(beta_prompts, 2, "continue appended to beta");
+
+    let refused = run_in_root(
+        &root,
+        &[
+            "run",
+            "fourth task",
+            "--provider",
+            "mock",
+            "--session",
+            "beta",
+            "--create",
+        ],
+    )?;
+    assert_eq!(code(&refused)?, 2, "stdout: {}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("already exists"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let created = run_in_root(
+        &root,
+        &[
+            "run",
+            "fifth task",
+            "--provider",
+            "mock",
+            "--session",
+            "gamma",
+            "--create",
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(code(&created)?, 0, "stderr: {}", stderr(&created));
+    let result = result_json(&created)?;
+    assert_eq!(result["session_mode"], "create");
+    assert_eq!(result["session_name"], "gamma");
+
+    let missing = run_in_root(
+        &root,
+        &[
+            "run",
+            "sixth task",
+            "--provider",
+            "mock",
+            "--resume",
+            "absent",
+        ],
+    )?;
+    assert_eq!(code(&missing)?, 2, "stdout: {}", stdout(&missing));
+    assert!(
+        stderr(&missing).contains("has no event log"),
+        "{}",
+        stderr(&missing)
+    );
+    Ok(())
+}
+
+#[test]
+fn attachments_reach_the_provider_and_the_json_result() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("run-attachments-live")?;
+    let (port, seen, server) = serve_script(vec![sse_answer("attached answer")])?;
+    configure_at(
+        &root,
+        "llama",
+        "local",
+        &["llama"],
+        Some(&format!("http://127.0.0.1:{port}/v1")),
+    )?;
+    credential_at(&root, "llama", LIVE_KEY)?;
+    let note = root.path().join("note.txt");
+    std::fs::write(&note, b"the attachment body")?;
+    let note_text = note.to_string_lossy().into_owned();
+    let output = run_live_in_root(
+        &root,
+        &[
+            "run",
+            "read the attachment",
+            "--provider",
+            "llama",
+            "--attach",
+            &note_text,
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(
+        code(&output)?,
+        0,
+        "stderr: {} stdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let result = result_json(&output)?;
+    assert_eq!(result["attachments"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["attachments"][0]["kind"], "text");
+    assert_eq!(result["attachments"][0]["bytes"], 19);
+    server
+        .join()
+        .map_err(|_| "the listener thread panicked")??;
+    let requests_seen = requests(&seen);
+    let body = requests_seen
+        .first()
+        .ok_or("no request reached the listener")?
+        .json()
+        .ok_or("the request body was not JSON")?;
+    let messages = body["messages"]
+        .as_array()
+        .ok_or("no messages in the request")?;
+    assert!(
+        messages.iter().any(|message| message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("the attachment body"))),
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|message| message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("[attachment: note.txt]"))),
+        "{messages:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_model_retries_a_pre_response_failure_and_emits_an_event()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("run-fallback-live")?;
+    let (port, seen, server) = serve_replies(vec![
+        (500, String::new()),
+        (200, sse_answer("fallback answer")),
+    ])?;
+    configure_at(
+        &root,
+        "llama",
+        "local",
+        &["llama"],
+        Some(&format!("http://127.0.0.1:{port}/v1")),
+    )?;
+    credential_at(&root, "llama", LIVE_KEY)?;
+    let output = run_live_in_root(
+        &root,
+        &[
+            "run",
+            "say hi",
+            "--provider",
+            "llama",
+            "--model",
+            "primary-model",
+            "--fallback-model",
+            "fallback-model",
+            "--output",
+            "stream-json",
+        ],
+    )?;
+    assert_eq!(
+        code(&output)?,
+        0,
+        "stderr: {} stdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let events = stream_json(&output)?;
+    let fallback = events
+        .iter()
+        .find(|event| event["type"] == "model.fallback")
+        .ok_or("no model.fallback event")?;
+    assert_eq!(fallback["from_model"], "primary-model");
+    assert_eq!(fallback["to_model"], "fallback-model");
+    assert_eq!(fallback["error_code"], "provider.server");
+    server
+        .join()
+        .map_err(|_| "the listener thread panicked")??;
+    let requests_seen = requests(&seen);
+    assert_eq!(requests_seen.len(), 2, "fallback did not retry");
+    let first = requests_seen[0].json().ok_or("first request")?;
+    let second = requests_seen[1].json().ok_or("second request")?;
+    assert_eq!(first["model"], "primary-model");
+    assert_eq!(second["model"], "fallback-model");
+    Ok(())
+}
+
+#[test]
+fn explicit_config_directory_selects_the_provider_catalogue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("run-config-dir")?;
+    let config = root.path().join("custom-config");
+    std::fs::create_dir_all(&config)?;
+    std::fs::write(
+        config.join("config.toml"),
+        provider_config("mock", "mock", &["mock"], None),
+    )?;
+    let config_text = config.to_string_lossy().into_owned();
+    let output = run_in_root(
+        &root,
+        &[
+            "run",
+            "list the files",
+            "--provider",
+            "mock",
+            "--config",
+            &config_text,
+            "--output",
+            "json",
+        ],
+    )?;
+    assert_eq!(
+        code(&output)?,
+        0,
+        "stderr: {} stdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let result = result_json(&output)?;
+    assert_eq!(result["ok"], true);
     Ok(())
 }

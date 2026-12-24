@@ -243,8 +243,9 @@
 //! *projection* counts, which is a determinism check: it would still say
 //! `identical` if a payload had been rewritten to a falsehood, because the
 //! fingerprint does not read payload text. The payloads themselves are asserted
-//! by `crates/automata-cli/tests/run.rs`, which reads the log and checks the eight
-//! facts of a run one by one.
+//! by `crates/automata-cli/tests/run.rs`, which reads the log and checks the nine
+//! facts of a run one by one (the last saves the redacted conversation for
+//! resume and fork).
 //!
 //! # What a cancellation does, and does not, stop
 //!
@@ -256,18 +257,18 @@
 //! gap in this verb, not in the kernel, and it is reported rather than papered
 //! over.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use automata_agent::{
-    Agent, Clock, Context, Limits, ModulePrompt, SystemClock, ToolError, ToolOutput, ToolRequest,
-    Tools,
+    Agent, Cancel, Clock, Context, Limits, Millis, ModulePrompt, Sink, SystemClock, ToolError,
+    ToolOutput, ToolRequest, Tools,
 };
 use automata_bridge::Bridge;
 use automata_budget::{Attribution, Ledger, PoolConfig};
@@ -284,9 +285,9 @@ use automata_kernel::{
 };
 use automata_permissions::{Decision, Rule, Scope};
 use automata_provider::{
-    AdapterKind, Admitted, Conversation, Error, HttpRequest, NetTransport, NetworkMode, Provider,
-    ReasoningEffort, Refusal, Response, Role, Routed, Scripted, ScriptedTransport, ToolDefinition,
-    Transport, admit,
+    AdapterKind, Admitted, Content, Conversation, Error, HttpRequest, Message, NetTransport,
+    NetworkMode, Part, Provider, ReasoningBlock, ReasoningEffort, Refusal, Response, Role, Routed,
+    Scripted, ScriptedTransport, ToolCall, ToolDefinition, Transport, TurnEnd, admit,
 };
 use automata_sandbox::Profile;
 use automata_secrets::{
@@ -297,7 +298,9 @@ use automata_skills::{
 };
 use automata_store::{LogIdentity, Store};
 
+use crate::capability::{ApproverMode, PermissionProfile};
 use crate::output;
+use crate::run_schema::{Events, OutputMode};
 use crate::session::session_component;
 
 /// The usage text.
@@ -335,12 +338,39 @@ options:
                        grant a model power over itself by writing one
   --effort <level>     reasoning effort for every model call: low, medium,
                        high or max (default: the provider's own default)
+  --output <mode>      text (default), json (one result object) or
+                       stream-json (one versioned event per line)
+  --config <dir>       use `<dir>` as the explicit global configuration layer
+  --cwd <dir>          explicit working directory and workspace root (same as
+                       `--root`; the last one given wins)
+  --permission-profile <profile>
+                       standard (default), read-only or workspace-write: the
+                       policy the cell's capability host declares for this run
+  --approver <mode>    fail (default: asks fail closed), deny or allow:
+                       the configured non-interactive permission approver
+  --attach <path|url>  attach a prompt file (text is bounded and embedded;
+                       image files become data URLs; http/data image URLs are
+                       kept) or image URL; repeatable
+  --create             require this session to be new; refuse an existing one
+  --resume <session>   resume an existing session and carry its saved
+                       conversation into this run
+  --continue           resume the most recent session in the workspace
+  --fork <session>     copy an existing session's conversation into a new
+                       session named by `--session` (which must differ)
+  --fallback-model <m> retry a pre-response provider failure once on model `m`
+                       and continue on it after a fallback
+  --max-time <ms>      wall-clock bound for the whole run
+  --max-tokens <n>     weighted-token bound for the whole run
+  --max-tool-calls <n> tool-dispatch bound for the whole run
+  --cancel-after <ms>  cancel the run's cancel token after `ms` milliseconds
   -h, --help           this text
 
 exit codes:
   0  the model answered and every call it dispatched succeeded
-  1  the run did not: a stop that is not an answer, or a call that failed
-  2  the run could not start: a usage error, a refused provider, or no kernel
+  1  the run did not: a stop that is not an answer, a limit/cancel, or a call
+     that failed
+  2  the run could not start or was refused: usage, config, trust, provider
+     admission, lock, kernel, or a pre-spend permission refusal
 ";
 
 /// The model the scripted transport registers when neither `--model` nor the
@@ -374,6 +404,62 @@ const DEFAULT_CELL_TIMEOUT_MS: u64 = 30_000;
 
 /// The default bound on the run's model calls.
 const DEFAULT_TURNS: u32 = 4;
+
+/// Options of the production headless surface: output, sessions, policy and
+/// guards. Grouped so `Invocation`'s original fields and their tests stay
+/// readable and a new automation knob is one member here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    /// The result/event output format.
+    pub output: OutputMode,
+    /// An explicit global configuration layer, when `--config` named one.
+    pub config: Option<PathBuf>,
+    /// The capability policy profile for the cell.
+    pub permission_profile: PermissionProfile,
+    /// How a non-interactive permission `ask` is answered.
+    pub approver: ApproverMode,
+    /// Prompt attachments: local files or image URLs.
+    pub attachments: Vec<String>,
+    /// Require the session to be new.
+    pub create: bool,
+    /// Resume this existing session.
+    pub resume: Option<String>,
+    /// Resume the most recent session in the workspace.
+    pub continue_session: bool,
+    /// Fork this existing session into `Invocation::session`.
+    pub fork: Option<String>,
+    /// Fallback model for a pre-response provider failure.
+    pub fallback_model: Option<String>,
+    /// Wall-clock bound in milliseconds.
+    pub max_time_ms: Option<u64>,
+    /// Weighted-token bound.
+    pub max_tokens: Option<u64>,
+    /// Tool-call bound.
+    pub max_tool_calls: Option<u32>,
+    /// Cancel the token after this many milliseconds.
+    pub cancel_after_ms: Option<u64>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            output: OutputMode::Text,
+            config: None,
+            permission_profile: PermissionProfile::Standard,
+            approver: ApproverMode::Fail,
+            attachments: Vec::new(),
+            create: false,
+            resume: None,
+            continue_session: false,
+            fork: None,
+            fallback_model: None,
+            max_time_ms: None,
+            max_tokens: None,
+            max_tool_calls: None,
+            cancel_after_ms: None,
+        }
+    }
+}
 
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +497,8 @@ pub struct Invocation {
     pub item: Option<String>,
     /// The reasoning effort (`low`, `medium`, `high`, `max`) for every model call.
     pub effort: Option<ReasoningEffort>,
+    /// The production surface options (output, session mode, policy, guards).
+    pub options: RunOptions,
 }
 
 /// The entry point, so `main` stays one line per verb.
@@ -456,6 +544,7 @@ where
     let mut workflow: Option<String> = None;
     let mut item: Option<String> = None;
     let mut effort: Option<ReasoningEffort> = None;
+    let mut options = RunOptions::default();
 
     while let Some(arg) = args.next() {
         let arg = arg.as_ref();
@@ -463,8 +552,58 @@ where
             "-h" | "--help" => return Ok(None),
             "--provider" => provider = value(&mut args, "--provider")?,
             "--model" => model = Some(value(&mut args, "--model")?),
-            "--root" => root = PathBuf::from(value(&mut args, "--root")?),
+            "--root" | "--cwd" => root = PathBuf::from(value(&mut args, arg)?),
             "--session" => session = value(&mut args, "--session")?,
+            "--output" => {
+                options.output = OutputMode::parse(&value(&mut args, "--output")?)?;
+            }
+            "--config" => options.config = Some(PathBuf::from(value(&mut args, "--config")?)),
+            "--permission-profile" => {
+                options.permission_profile =
+                    PermissionProfile::parse(&value(&mut args, "--permission-profile")?)?;
+            }
+            "--approver" => {
+                options.approver = ApproverMode::parse(&value(&mut args, "--approver")?)?;
+            }
+            "--attach" => {
+                let attachment = value(&mut args, "--attach")?;
+                if attachment.is_empty() {
+                    return Err(String::from("`--attach` needs a non-empty path or URL"));
+                }
+                options.attachments.push(attachment);
+            }
+            "--create" => options.create = true,
+            "--resume" => options.resume = Some(value(&mut args, "--resume")?),
+            "--continue" => options.continue_session = true,
+            "--fork" => options.fork = Some(value(&mut args, "--fork")?),
+            "--fallback-model" => {
+                options.fallback_model = Some(value(&mut args, "--fallback-model")?);
+            }
+            "--max-time" => {
+                let text = value(&mut args, "--max-time")?;
+                options.max_time_ms =
+                    Some(text.parse::<u64>().map_err(|_| {
+                        format!("`--max-time {text}` is not a number of milliseconds")
+                    })?);
+            }
+            "--max-tokens" => {
+                let text = value(&mut args, "--max-tokens")?;
+                options.max_tokens = Some(text.parse::<u64>().map_err(|_| {
+                    format!("`--max-tokens {text}` is not a count of weighted tokens")
+                })?);
+            }
+            "--max-tool-calls" => {
+                let text = value(&mut args, "--max-tool-calls")?;
+                options.max_tool_calls = Some(text.parse::<u32>().map_err(|_| {
+                    format!("`--max-tool-calls {text}` is not a count of dispatches")
+                })?);
+            }
+            "--cancel-after" => {
+                let text = value(&mut args, "--cancel-after")?;
+                options.cancel_after_ms = Some(text.parse::<u64>().map_err(|_| {
+                    format!("`--cancel-after {text}` is not a number of milliseconds")
+                })?);
+            }
             "--workflow" => workflow = Some(value(&mut args, "--workflow")?),
             "--item" => item = Some(value(&mut args, "--item")?),
             "--effort" => {
@@ -514,6 +653,7 @@ where
     let task =
         task.ok_or_else(|| String::from("run needs a task; a run of nothing would prove nothing"))?;
     check_session_name(&session)?;
+    check_session_options(&session, &options)?;
     if turns == 0 {
         return Err(String::from("`--turns 0` would make no model call at all"));
     }
@@ -555,7 +695,554 @@ where
         allow,
         workflow,
         item,
+        options,
     }))
+}
+
+/// Validate the session and automation option combination before a run.
+///
+/// The four session operations are mutually exclusive where they mean
+/// different things: create, resume, continue, fork, or the default append.
+/// Fork needs a distinct new target; the rest are checked here so a conflict
+/// is a usage error (exit 2) and never a half-created session directory.
+fn check_session_options(session: &str, options: &RunOptions) -> Result<(), String> {
+    let selected = usize::from(options.resume.is_some())
+        + usize::from(options.continue_session)
+        + usize::from(options.fork.is_some());
+    if selected > 1 {
+        return Err(String::from(
+            "`--resume`, `--continue` and `--fork` are different ways to pick a session;              give at most one",
+        ));
+    }
+    if options.create && selected > 0 {
+        return Err(String::from(
+            "`--create` requires a new session and cannot be combined with `--resume`,              `--continue` or `--fork`",
+        ));
+    }
+    if options.continue_session && session != DEFAULT_SESSION {
+        return Err(String::from(
+            "`--continue` picks the most recent session; do not also name `--session`",
+        ));
+    }
+    if let Some(source) = &options.resume {
+        check_session_name(source)?;
+        if session != DEFAULT_SESSION && session != source {
+            return Err(format!(
+                "`--resume {source}` names the session to resume; drop `--session {session}`"
+            ));
+        }
+    }
+    if let Some(source) = &options.fork {
+        check_session_name(source)?;
+        if session_component(source) == session_component(session) {
+            return Err(format!(
+                "`--fork {source}` copies a session into a new one; name a new target with                  `--session <new>`"
+            ));
+        }
+    }
+    if options.fallback_model.as_deref().is_some_and(str::is_empty) {
+        return Err(String::from("`--fallback-model` needs a model id"));
+    }
+    for attachment in &options.attachments {
+        if attachment.contains('\0') {
+            return Err(String::from(
+                "`--attach` names a path or URL; it cannot contain a NUL byte",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Which session operation a run performs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionMode {
+    /// Append to an existing session or create it when absent.
+    Append,
+    /// Require a new session.
+    Create,
+    /// Continue an existing session.
+    Resume,
+    /// Continue the newest existing session.
+    Continue,
+    /// Copy an existing session's conversation into a new session.
+    Fork,
+}
+
+impl SessionMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::Create => "create",
+            Self::Resume => "resume",
+            Self::Continue => "continue",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+/// The session a run resolved to, its mode and the history it inherited.
+struct SessionPlan {
+    name: String,
+    mode: SessionMode,
+    source: Option<String>,
+    history: Option<Conversation>,
+}
+
+/// The directory one session's state lives in.
+fn session_dir_path(root: &Path, session: &str) -> PathBuf {
+    root.join(WORKSPACE_MARKER)
+        .join("sessions")
+        .join(session_component(session))
+}
+
+/// Open a session log read-only, with the verified copy the replay verb uses.
+fn open_log_read_only(root: &Path, session: &str) -> Result<Store, String> {
+    let path = log_path(root, session);
+    let scratch = root.join(WORKSPACE_MARKER).join("sessions");
+    Store::open_verified_read_only(&path, scratch).map_err(|error| {
+        if let automata_store::StoreError::Io { error: cause, .. } = &error
+            && cause.kind() == std::io::ErrorKind::NotFound
+        {
+            return format!("session `{session}` has no event log at {}", path.display());
+        }
+        format!("the session `{session}` event log: {error}")
+    })
+}
+
+/// The newest session directory with an event log.
+fn latest_session(root: &Path) -> Result<Option<String>, String> {
+    let directory = root.join(WORKSPACE_MARKER).join("sessions");
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "list the session directory {}: {error}",
+                directory.display()
+            ));
+        }
+    };
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "read a session directory entry in {}: {error}",
+                directory.display()
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            format!(
+                "inspect a session directory entry in {}: {error}",
+                directory.display()
+            )
+        })?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if check_session_name(&name).is_err() {
+            continue;
+        }
+        let log = entry.path().join(LOG_FILE);
+        let Ok(metadata) = std::fs::metadata(&log) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((when, current)) => modified > *when || (modified == *when && name > *current),
+        };
+        if replace {
+            best = Some((modified, name));
+        }
+    }
+    Ok(best.map(|(_, name)| name))
+}
+
+/// Rebuild a conversation from a session log. The latest saved conversation
+/// wins; a log that never saved one (an older or daemon-only session) folds its
+/// prompts into user messages so a resume still has the operator's words.
+fn load_history(root: &Path, session: &str) -> Result<Conversation, String> {
+    let store = open_log_read_only(root, session)?;
+    let events = store
+        .read_all()
+        .map_err(|error| format!("read the session `{session}` event log: {error}"))?;
+    let _ = store.close();
+    if let Some(saved) = events.iter().rev().find_map(|event| match &event.payload {
+        Payload::ConversationSaved { messages, .. } => Some(messages.clone()),
+        _ => None,
+    }) {
+        return conversation_from_saved(&saved).map_err(|error| {
+            format!("the saved conversation in session `{session}` is invalid: {error}")
+        });
+    }
+    let mut conversation = Conversation::new();
+    for event in events {
+        if let Payload::PromptSubmitted { text, .. } = event.payload {
+            conversation.user(text);
+        }
+    }
+    Ok(conversation)
+}
+
+/// Resolve the invocation's session flags into a concrete target and history.
+fn resolve_session_plan(invocation: &Invocation) -> Result<SessionPlan, String> {
+    let root = &invocation.root;
+    if invocation.options.continue_session {
+        let Some(name) = latest_session(root)? else {
+            return Err(format!(
+                "no session with an event log exists under {}",
+                root.join(WORKSPACE_MARKER).join("sessions").display()
+            ));
+        };
+        let history = load_history(root, &name)?;
+        return Ok(SessionPlan {
+            name,
+            mode: SessionMode::Continue,
+            source: None,
+            history: Some(history),
+        });
+    }
+    if let Some(source) = &invocation.options.resume {
+        let history = load_history(root, source)?;
+        return Ok(SessionPlan {
+            name: session_component(source),
+            mode: SessionMode::Resume,
+            source: Some(source.clone()),
+            history: Some(history),
+        });
+    }
+    if let Some(source) = &invocation.options.fork {
+        let history = load_history(root, source)?;
+        let target = session_component(&invocation.session);
+        if session_dir_path(root, &invocation.session).exists() {
+            return Err(format!(
+                "`--fork {source}` needs a new target session, but `{target}` already exists"
+            ));
+        }
+        return Ok(SessionPlan {
+            name: target,
+            mode: SessionMode::Fork,
+            source: Some(source.clone()),
+            history: Some(history),
+        });
+    }
+    if invocation.options.create && session_dir_path(root, &invocation.session).exists() {
+        return Err(format!(
+            "`--create` requires a new session, but `{}` already exists",
+            invocation.session
+        ));
+    }
+    Ok(SessionPlan {
+        name: invocation.session.clone(),
+        mode: if invocation.options.create {
+            SessionMode::Create
+        } else {
+            SessionMode::Append
+        },
+        source: None,
+        history: None,
+    })
+}
+
+/// The saved conversation envelope written as `conversation.saved`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedConversation {
+    schema: String,
+    version: u32,
+    messages: Vec<SavedMessage>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedMessage {
+    role: String,
+    content: SavedContent,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    reasoning: Vec<ReasoningBlock>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SavedContent {
+    Text { text: String },
+    Parts { parts: Vec<SavedPart> },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SavedPart {
+    Text { text: String },
+    Image { url: String },
+}
+
+/// Serialize a conversation in the stable `automata.conversation.v1` form.
+fn conversation_to_saved(conversation: &Conversation) -> Result<String, RunError> {
+    let messages = conversation
+        .messages()
+        .iter()
+        .map(|message| SavedMessage {
+            role: match message.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            }
+            .to_owned(),
+            content: match &message.content {
+                Content::Text(text) => SavedContent::Text { text: text.clone() },
+                Content::Parts(parts) => SavedContent::Parts {
+                    parts: parts
+                        .iter()
+                        .map(|part| match part {
+                            Part::Text(text) => SavedPart::Text { text: text.clone() },
+                            Part::Image { url } => SavedPart::Image { url: url.clone() },
+                        })
+                        .collect(),
+                },
+            },
+            tool_calls: message.tool_calls.clone(),
+            tool_call_id: message.tool_call_id.clone(),
+            name: message.name.clone(),
+            reasoning: message.reasoning.clone(),
+        })
+        .collect();
+    let envelope = SavedConversation {
+        schema: String::from("automata.conversation.v1"),
+        version: 1,
+        messages,
+    };
+    serde_json::to_string(&envelope)
+        .map_err(|error| RunError::Log(format!("serialize the saved conversation: {error}")))
+}
+
+/// Parse a saved conversation, refusing an unknown schema or version rather
+/// than guessing what an incompatible producer meant.
+fn conversation_from_saved(text: &str) -> Result<Conversation, String> {
+    let saved: SavedConversation =
+        serde_json::from_str(text).map_err(|error| format!("not conversation JSON: {error}"))?;
+    if saved.schema != "automata.conversation.v1" {
+        return Err(format!(
+            "schema `{}` is not `automata.conversation.v1`",
+            saved.schema
+        ));
+    }
+    if saved.version != 1 {
+        return Err(format!(
+            "version {} is not the supported version 1",
+            saved.version
+        ));
+    }
+    let mut messages = Vec::with_capacity(saved.messages.len());
+    for message in saved.messages {
+        let role = match message.role.as_str() {
+            "system" => Role::System,
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            other => return Err(format!("unknown message role `{other}`")),
+        };
+        let content = match message.content {
+            SavedContent::Text { text } => Content::Text(text),
+            SavedContent::Parts { parts } => Content::Parts(
+                parts
+                    .into_iter()
+                    .map(|part| match part {
+                        SavedPart::Text { text } => Part::Text(text),
+                        SavedPart::Image { url } => Part::Image { url },
+                    })
+                    .collect(),
+            ),
+        };
+        messages.push(Message {
+            role,
+            content,
+            tool_calls: message.tool_calls,
+            tool_call_id: message.tool_call_id,
+            name: message.name,
+            reasoning: message.reasoning,
+        });
+    }
+    Ok(Conversation::from_messages(messages))
+}
+
+/// The most prompt files one run may attach.
+const MAX_ATTACHMENTS: usize = 16;
+/// The most bytes one text attachment may carry into the prompt.
+const ATTACH_TEXT_MAX: u64 = 64 * 1024;
+/// The most bytes one image attachment may carry as a data URL.
+const ATTACH_IMAGE_MAX: u64 = 1024 * 1024;
+
+/// One text attachment embedded in the prompt.
+#[derive(Clone)]
+struct AttachmentText {
+    name: String,
+    text: String,
+}
+
+/// Resolved prompt attachments and the report written to the result.
+#[derive(Clone, Default)]
+struct PreparedAttachments {
+    images: Vec<String>,
+    texts: Vec<AttachmentText>,
+    report: Vec<serde_json::Value>,
+}
+
+/// Read and classify the attachments named on the command line.
+fn prepare_attachments(raw: &[String]) -> Result<PreparedAttachments, String> {
+    if raw.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_ATTACHMENTS} prompt attachments are supported; got {}",
+            raw.len()
+        ));
+    }
+    let mut prepared = PreparedAttachments {
+        images: Vec::new(),
+        texts: Vec::new(),
+        report: Vec::new(),
+    };
+    for value in raw {
+        if value.starts_with("http://")
+            || value.starts_with("https://")
+            || value.starts_with("data:image/")
+        {
+            prepared.images.push(value.clone());
+            prepared
+                .report
+                .push(serde_json::json!({"kind": "image", "source": value}));
+            continue;
+        }
+        let path = Path::new(value);
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("`--attach {value}` cannot be read: {error}"))?;
+        if !metadata.is_file() {
+            return Err(format!("`--attach {value}` is not a regular file"));
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let image_mime = match extension.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "gif" => Some("image/gif"),
+            "webp" => Some("image/webp"),
+            _ => None,
+        };
+        if let Some(mime) = image_mime {
+            if metadata.len() > ATTACH_IMAGE_MAX {
+                return Err(format!(
+                    "`--attach {value}` is {} bytes; an image attachment is capped at {ATTACH_IMAGE_MAX}",
+                    metadata.len()
+                ));
+            }
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("`--attach {value}` cannot be read: {error}"))?;
+            prepared
+                .images
+                .push(format!("data:{mime};base64,{}", base64_encode(&bytes)));
+            prepared.report.push(serde_json::json!({
+                "kind": "image",
+                "source": value,
+                "bytes": bytes.len(),
+            }));
+        } else {
+            if metadata.len() > ATTACH_TEXT_MAX {
+                return Err(format!(
+                    "`--attach {value}` is {} bytes; a text attachment is capped at {ATTACH_TEXT_MAX}",
+                    metadata.len()
+                ));
+            }
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("`--attach {value}` cannot be read: {error}"))?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                format!(
+                    "`--attach {value}` is neither a UTF-8 text file nor a supported image                      (png, jpg, gif, webp)"
+                )
+            })?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(value)
+                .to_owned();
+            prepared
+                .report
+                .push(serde_json::json!({"kind": "text", "source": value, "bytes": text.len()}));
+            prepared.texts.push(AttachmentText { name, text });
+        }
+    }
+    Ok(prepared)
+}
+
+/// The user prompt with text attachments appended as named sections.
+fn prompt_with_attachments(task: &str, attachments: &PreparedAttachments) -> String {
+    let mut prompt = task.to_owned();
+    for attachment in &attachments.texts {
+        let _ = write!(
+            prompt,
+            "\n\n[attachment: {}]\n{}",
+            attachment.name, attachment.text
+        );
+    }
+    prompt
+}
+
+/// The user message carrying the prompt and any image attachments.
+fn user_message(prompt: String, images: &[String]) -> Message {
+    if images.is_empty() {
+        return Message::user(prompt);
+    }
+    let mut parts = vec![Part::Text(prompt)];
+    parts.extend(images.iter().cloned().map(|url| Part::Image { url }));
+    Message {
+        role: Role::User,
+        content: Content::Parts(parts),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+        reasoning: Vec::new(),
+    }
+}
+
+/// Standard base64 with padding, so an image file can become a data URL
+/// without adding a dependency to this crate.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = chunk.get(1).copied().map_or(0, u32::from);
+        let third = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(char::from(ALPHABET[((triple >> 18) & 0x3f) as usize]));
+        out.push(char::from(ALPHABET[((triple >> 12) & 0x3f) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((triple >> 6) & 0x3f) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(triple & 0x3f) as usize])
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// One operator grant, in the settings grammar: `<action>:<pattern>`.
@@ -690,6 +1377,9 @@ struct Route {
     admitted: Admitted,
     /// The `[providers.catalog]` entry the decision came from.
     entry: automata_config::ProviderEntry,
+    /// Price records resolved from `[routing.models.*.price]`, keyed by the
+    /// model id the provider is asked for.
+    prices: automata_budget::PriceTable,
 }
 
 /// The transport this build wires for a kind, and the defaults an entry may
@@ -744,6 +1434,9 @@ enum Wire {
     /// larger than the scripted double, and a `Live` exists once per run: the
     /// indirection is cheaper than every `Wire` being the client's size.
     Net(Box<NetTransport>),
+    /// A transport wrapper that rewrites the model on a pre-response transient
+    /// failure and then keeps the fallback model.
+    Fallback(Box<FallbackWire>),
 }
 
 impl Transport for Wire {
@@ -751,6 +1444,125 @@ impl Transport for Wire {
         match self {
             Self::Scripted(transport) => transport.send(request),
             Self::Net(transport) => transport.send(request),
+            Self::Fallback(transport) => transport.send(request),
+        }
+    }
+}
+
+/// The fallback state of one transport wrapper.
+struct FallbackState {
+    active: String,
+}
+
+/// A transport wrapper that sends the fallback model after a pre-response
+/// transient failure and keeps sending it for later turns.
+///
+/// The adapter's capability check stays with the configured primary model;
+/// the fallback is another model on the same provider and endpoint, and the
+/// `model.fallback` event names the closed-set code that caused the switch.
+struct FallbackWire {
+    inner: Wire,
+    primary: String,
+    fallback: String,
+    events: Arc<Events>,
+    state: Mutex<FallbackState>,
+}
+
+impl FallbackWire {
+    fn new(inner: Wire, primary: String, fallback: String, events: Arc<Events>) -> Self {
+        Self {
+            inner,
+            state: Mutex::new(FallbackState {
+                active: primary.clone(),
+            }),
+            primary,
+            fallback,
+            events,
+        }
+    }
+
+    fn switch(&self, error_code: &str) {
+        self.events.emit(
+            "model.fallback",
+            serde_json::json!({
+                "from_model": self.primary,
+                "to_model": self.fallback,
+                "error_code": error_code,
+            }),
+        );
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone_from(&self.fallback);
+    }
+}
+
+/// Rewrite the `model` member of a JSON request body, preserving every other
+/// field and dropping a stale content-length header.
+fn rewrite_request_model(request: &HttpRequest, model: &str) -> HttpRequest {
+    let Some(mut body) = request.json() else {
+        return request.clone();
+    };
+    if body.get("model").is_none() {
+        return request.clone();
+    }
+    body["model"] = serde_json::Value::String(model.to_owned());
+    let Ok(bytes) = serde_json::to_vec(&body) else {
+        return request.clone();
+    };
+    let headers = request
+        .headers()
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("content-length"))
+        .cloned()
+        .collect();
+    HttpRequest::post(request.url().to_owned(), headers, bytes)
+}
+
+/// Whether a transport error is a pre-response transient class a fallback can
+/// retry.
+fn fallback_eligible(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::RateLimited { .. } | Error::Server { .. } | Error::Transport { .. } | Error::Net(_)
+    )
+}
+
+impl Transport for FallbackWire {
+    fn send(&self, request: HttpRequest) -> Result<Response, Error> {
+        let active = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone();
+        let prepared = if active == self.primary {
+            request.clone()
+        } else {
+            rewrite_request_model(&request, &active)
+        };
+        match self.inner.send(prepared) {
+            Ok(response)
+                if active == self.primary
+                    && (response.status() == 429 || response.status() >= 500) =>
+            {
+                let code = if response.status() == 429 {
+                    "provider.rate_limited"
+                } else {
+                    "provider.server"
+                };
+                self.switch(code);
+                self.inner
+                    .send(rewrite_request_model(&request, &self.fallback))
+            }
+            Ok(response) => Ok(response),
+            Err(error) if active == self.primary && fallback_eligible(&error) => {
+                self.switch(error.code().as_str());
+                self.inner
+                    .send(rewrite_request_model(&request, &self.fallback))
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -1395,6 +2207,9 @@ fn mode_of(invocation: &Invocation, providers: &EffectiveProviders) -> NetworkMo
 /// `--network` flag.
 fn layers_for(invocation: &Invocation) -> Layers {
     let mut layers = Layers::discover(&invocation.root, None);
+    if let Some(config) = &invocation.options.config {
+        layers = layers.with_global(config.clone());
+    }
     for (key, value) in &invocation.flags {
         layers.set(key.clone(), value.clone());
     }
@@ -1449,16 +2264,6 @@ fn run_with_layers(
     trust_path: Option<&std::path::Path>,
     layers: Option<Layers>,
 ) -> ExitCode {
-    let session = match session_id(&invocation.session) {
-        Ok(session) => session,
-        Err(error) => {
-            output::err(&format!(
-                "automata run: `{}` is not a session id: {error}\n",
-                invocation.session
-            ));
-            return ExitCode::from(2);
-        }
-    };
     // One resolve, then the entry is passed down. Reading the layers again
     // inside `execute` would let the provider a run admits disagree with the
     // provider it calls.
@@ -1526,6 +2331,36 @@ fn run_with_layers(
             return ExitCode::from(2);
         }
     };
+    let attachments = match prepare_attachments(&invocation.options.attachments) {
+        Ok(attachments) => attachments,
+        Err(error) => {
+            output::err(&format!("automata run: {error}\n"));
+            return ExitCode::from(2);
+        }
+    };
+    let plan = match resolve_session_plan(invocation) {
+        Ok(plan) => plan,
+        Err(error) => {
+            output::err(&format!("automata run: {error}\n"));
+            return ExitCode::from(2);
+        }
+    };
+    let session_mode = plan.mode;
+    let session_source = plan.source.clone();
+    let mut effective = invocation.clone();
+    effective.session = plan.name;
+    let invocation = &effective;
+    let session = match session_id(&invocation.session) {
+        Ok(session) => session,
+        Err(error) => {
+            output::err(&format!(
+                "automata run: `{}` is not a session id: {error}\n",
+                invocation.session
+            ));
+            return ExitCode::from(2);
+        }
+    };
+    let events = Arc::new(Events::new(invocation.options.output));
     // The session directory is pinned once, before the provider's response
     // artifacts and the kernel exist. `out/`, the HTTP body directory, the
     // kernel's stderr log and the event log all live in it, and a cell's
@@ -1584,32 +2419,76 @@ fn run_with_layers(
         ));
         return ExitCode::from(2);
     }
+    let mut prices = automata_budget::PriceTable::new();
+    for (name, route) in &config.routing.models {
+        let Some(price) = route.price else {
+            continue;
+        };
+        let price = automata_budget::Price::new(
+            price.input,
+            price.cache_read,
+            price.cache_write,
+            price.output,
+        );
+        prices.insert(name.clone(), price);
+        if let Some(model) = &route.model {
+            prices.insert(model.clone(), price);
+        }
+    }
     let route = Route {
         admitted,
         entry: entry.clone(),
+        prices,
     };
     // The id is the name of the run's body directory and the id its log
     // records; `live` minted it where the directory was created.
     let run = live.run;
+    events.emit(
+        "session",
+        serde_json::json!({
+            "session_id": session.to_string(),
+            "session_name": invocation.session,
+            "run": run.to_string(),
+            "provider": invocation.provider,
+            "model": model,
+            "mode": session_mode.label(),
+            "source": session_source,
+            "permission_profile": invocation.options.permission_profile.label(),
+            "approver": invocation.options.approver.label(),
+        }),
+    );
     match execute(
         invocation,
         &route,
         live,
         tree,
-        RunStart::new(session, run, &model, trust_path),
+        RunStart::new(session, run, &model, trust_path, Arc::clone(&events))
+            .with_surface(session_mode, session_source.clone(), plan.history)
+            .with_attachments(attachments),
     ) {
         Ok(report) => {
-            output::out(&report.render());
+            finish_run(
+                invocation,
+                &events,
+                &report,
+                session_mode.label(),
+                session_source.as_deref(),
+            );
             if run_failed(&report) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
             }
         }
-        Err(error) => {
-            output::err(&format!("automata run: {error}\n"));
-            ExitCode::from(2)
-        }
+        Err(error) => finish_error(
+            invocation,
+            &events,
+            &error,
+            run,
+            session,
+            session_mode.label(),
+            session_source.as_deref(),
+        ),
     }
 }
 
@@ -1635,7 +2514,7 @@ fn check_trust(
 /// live transport and the artifact tree; these four travel together into the
 /// workflow and the turn loop, and eight positional arguments is one more than
 /// the house linter allows.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RunStart<'a> {
     /// The session the run appends to.
     session: SessionId,
@@ -1646,16 +2525,54 @@ struct RunStart<'a> {
     /// The trust record the caller named; the workflow loader reads the same
     /// one `check_trust` did, never a second path.
     trust_path: Option<&'a Path>,
+    /// The output writer that receives stream events.
+    events: Arc<Events>,
+    /// Prompt attachments that already parsed before the kernel started.
+    attachments: PreparedAttachments,
+    /// The conversation inherited by resume, continue and fork.
+    history: Option<Conversation>,
+    /// Which session operation this run is.
+    session_mode: SessionMode,
+    /// The source session for resume and fork.
+    source: Option<String>,
 }
 
 impl<'a> RunStart<'a> {
-    fn new(session: SessionId, run: RunId, model: &'a str, trust_path: Option<&'a Path>) -> Self {
+    fn new(
+        session: SessionId,
+        run: RunId,
+        model: &'a str,
+        trust_path: Option<&'a Path>,
+        events: Arc<Events>,
+    ) -> Self {
         Self {
             session,
             run,
             model,
             trust_path,
+            events,
+            attachments: PreparedAttachments::default(),
+            history: None,
+            session_mode: SessionMode::Append,
+            source: None,
         }
+    }
+
+    fn with_surface(
+        mut self,
+        session_mode: SessionMode,
+        source: Option<String>,
+        history: Option<Conversation>,
+    ) -> Self {
+        self.session_mode = session_mode;
+        self.source = source;
+        self.history = history;
+        self
+    }
+
+    fn with_attachments(mut self, attachments: PreparedAttachments) -> Self {
+        self.attachments = attachments;
+        self
     }
 }
 
@@ -1858,8 +2775,13 @@ pub enum RunError {
     /// `internal.unexpected`, which reads as a harness bug and is one. The
     /// refusal names the namespace and the reason before a kernel exists.
     Capability(String),
-    /// The turn loop refused to run.
-    Turn(String),
+    /// The turn loop refused to run: a typed code and the redacted message.
+    Turn {
+        /// The stable provider/agent error code.
+        code: String,
+        /// What happened, already redacted.
+        message: String,
+    },
     /// The workflow the run named could not be loaded, gated or started.
     ///
     /// The graph's own action refusals are outcomes, not this: they are
@@ -1878,8 +2800,27 @@ impl std::fmt::Display for RunError {
             Self::Busy(why) => write!(formatter, "the session is busy: {why}"),
             Self::Trust(why) => write!(formatter, "the workspace is not trusted: {why}"),
             Self::Capability(why) => write!(formatter, "the capability host: {why}"),
-            Self::Turn(why) => write!(formatter, "the run could not be carried out: {why}"),
+            Self::Turn { message, .. } => {
+                write!(formatter, "the run could not be carried out: {message}")
+            }
             Self::Workflow(why) => write!(formatter, "the workflow could not start: {why}"),
+        }
+    }
+}
+
+impl RunError {
+    /// The stable code written to an error event and a JSON result.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Kernel(_) => "kernel.unavailable",
+            Self::Launcher(_) => "sandbox.launcher",
+            Self::Log(_) => "store.log",
+            Self::Budget(_) => "budget.pool",
+            Self::Busy(_) => "run.busy",
+            Self::Trust(_) => "workspace.untrusted",
+            Self::Capability(_) => "capability.host",
+            Self::Turn { code, .. } => code,
+            Self::Workflow(_) => "workflow.error",
         }
     }
 }
@@ -1888,6 +2829,10 @@ impl std::error::Error for RunError {}
 
 /// What the run left behind, in the order a reader wants it.
 struct Report {
+    /// The session identifier the run belongs to.
+    session_id: SessionId,
+    /// The run id the facts are recorded under.
+    run: RunId,
     /// Whether the model answered.
     answered: bool,
     /// The stop reason's dotted code.
@@ -1898,6 +2843,12 @@ struct Report {
     usage: automata_provider::Usage,
     /// The weighted tokens the run was charged.
     weighted: u64,
+    /// The money the run billed in micros, when every turn was priced.
+    cost_micros: Option<u64>,
+    /// How many settled turns carried a price.
+    priced_turns: u64,
+    /// How many settled turns carried no price.
+    unpriced_turns: u64,
     /// What the model said, one line per turn.
     text: String,
     /// One line per cell, in the order they ran.
@@ -1917,6 +2868,8 @@ struct Report {
     /// A grant widens what the model may do, so a digest that omitted it would
     /// let a reader believe the run ran under the compiled-in policy alone.
     allowed: Vec<String>,
+    /// The attachments supplied to this run, as reported in the result.
+    attachments: Vec<serde_json::Value>,
 }
 
 impl Report {
@@ -2081,6 +3034,10 @@ struct ReplTools {
     /// session's scratch root are removed when this drops, and the kernel must
     /// be gone first.
     _skills: Option<SessionSkills>,
+    /// Stream-json writer, when the run selected it.
+    events: Option<Arc<Events>>,
+    /// Redactor for tool event text, when a credential was resolved.
+    event_redactor: Option<Arc<Redactor>>,
 }
 
 impl ReplTools {
@@ -2117,7 +3074,23 @@ impl ReplTools {
             cells: RefCell::new(Vec::new()),
             calls: RefCell::new(Vec::new()),
             _skills: skills,
+            events: None,
+            event_redactor: None,
         }
+    }
+
+    /// Attach the stream-json writer and redactor for tool events.
+    fn with_stream(mut self, events: Arc<Events>, redactor: Arc<Redactor>) -> Self {
+        self.events = Some(events);
+        self.event_redactor = Some(redactor);
+        self
+    }
+
+    /// Redact one event string with the resolved credential, when present.
+    fn visible(&self, text: &str) -> String {
+        self.event_redactor
+            .as_ref()
+            .map_or_else(|| text.to_owned(), |redactor| redactor.redact(text))
     }
 
     /// The cells that ran, in order.
@@ -2156,6 +3129,15 @@ impl Tools for ReplTools {
             });
         }
         let raw = request.call().arguments.as_str();
+        if let Some(events) = &self.events {
+            events.emit(
+                "tool.started",
+                serde_json::json!({
+                    "tool": request.name(),
+                    "arguments": digest_arguments(&self.visible(raw)),
+                }),
+            );
+        }
         match code_of(raw) {
             Ok(code) => self.finish(request, &code, self.execute(&code)),
             Err(error) => {
@@ -2210,12 +3192,23 @@ impl ReplTools {
 
     /// Push one dispatch onto the record.
     fn note(&self, tool: &str, arguments: &str, ok: bool, summary: String) {
+        let stream_summary = self.visible(&summary);
         self.calls.borrow_mut().push(CallDigest {
             tool: tool.to_owned(),
             arguments: digest_arguments(arguments),
             ok,
             summary,
         });
+        if let Some(events) = &self.events {
+            events.emit(
+                "tool.finished",
+                serde_json::json!({
+                    "tool": tool,
+                    "ok": ok,
+                    "summary": stream_summary,
+                }),
+            );
+        }
     }
 
     /// Run one cell and answer with its digest.
@@ -2442,6 +3435,69 @@ fn digest_arguments(code: &str) -> String {
 /// the provider caches.
 const INSTRUCTIONS: &str = automata_agent::harness::HARNESS;
 
+/// The sink that turns the agent loop's live frames into stream-json events.
+struct StreamSink {
+    events: Arc<Events>,
+    redactor: Arc<Redactor>,
+    call: Cell<u32>,
+    attempt: Cell<u32>,
+}
+
+impl Sink for StreamSink {
+    fn attempt(&self, call: u32, attempt: u32) {
+        self.call.set(call);
+        self.attempt.set(attempt);
+        self.events.emit(
+            "turn.started",
+            serde_json::json!({"call": call, "attempt": attempt}),
+        );
+    }
+
+    fn text(&self, fragment: &str) {
+        self.events.emit(
+            "text.delta",
+            serde_json::json!({
+                "call": self.call.get(),
+                "attempt": self.attempt.get(),
+                "text": self.redactor.redact(fragment),
+            }),
+        );
+    }
+
+    fn reasoning(&self, fragment: &str) {
+        self.events.emit(
+            "reasoning.delta",
+            serde_json::json!({
+                "call": self.call.get(),
+                "attempt": self.attempt.get(),
+                "text": self.redactor.redact(fragment),
+            }),
+        );
+    }
+}
+
+/// The usage object shared by events and the result document.
+fn usage_json(usage: automata_provider::Usage) -> serde_json::Value {
+    serde_json::json!({
+        "input": usage.input,
+        "output": usage.output,
+        "reasoning": usage.reasoning,
+        "cache_read": usage.cache_read,
+        "cache_write": usage.cache_write,
+    })
+}
+
+/// The provider vocabulary word for one turn end.
+fn turn_end_label(end: Option<TurnEnd>) -> &'static str {
+    match end {
+        Some(TurnEnd::Answer) => "answer",
+        Some(TurnEnd::ToolCalls) => "tool_calls",
+        Some(TurnEnd::Length) => "length",
+        Some(TurnEnd::Filtered) => "filtered",
+        None => "failed",
+    }
+}
+
 /// Build, run, record and report.
 fn execute(
     invocation: &Invocation,
@@ -2463,6 +3519,8 @@ fn execute(
     // transport registered, before the transport is moved: one resolution, one
     // value, and the Context and the client cannot disagree about it.
     let redactor = context_filter(live.credential.as_deref());
+    let save_filter = context_filter(live.credential.as_deref());
+    let event_filter = Arc::new(context_filter(live.credential.as_deref()));
     let capability = automata_provider::discovery::ModelStore::default_store()
         .and_then(|store| {
             store
@@ -2478,16 +3536,49 @@ fn execute(
     // The operator's grants, from the command line only. No workspace file is
     // read for them (see `headless_policy`): the run's own report names each
     // one, so a grant is never silent.
-    let workspace = crate::capability::workspace_with_allow(&invocation.root, &invocation.allow)?;
+    let workspace = crate::capability::workspace_with_options(
+        &invocation.root,
+        &invocation.allow,
+        invocation.options.permission_profile,
+        invocation.options.approver,
+        Some(Arc::clone(&start.events)),
+    )?;
+    let transport = match &invocation.options.fallback_model {
+        Some(fallback) if fallback != start.model => Wire::Fallback(Box::new(FallbackWire::new(
+            live.transport,
+            start.model.to_owned(),
+            fallback.clone(),
+            Arc::clone(&start.events),
+        ))),
+        _ => live.transport,
+    };
     let inner: Arc<dyn Provider + Send + Sync> = Arc::new(Routed::with_capability(
         &route.admitted,
-        live.transport,
+        transport,
         base_url.clone(),
         start.model,
         capability,
     ));
     let spend_gate = (route.admitted.kind != AdapterKind::Mock).then(|| {
+        let events = Arc::clone(&start.events);
         crate::spend::SpendGate::new(workspace.clone(), route.admitted.name.clone(), base_url)
+            .with_sink(Arc::new(move |audit: &crate::spend::SpendAudit| {
+                events.emit(
+                    "permission.asked",
+                    serde_json::json!({
+                        "tool": audit.action,
+                        "reason": audit.resource,
+                    }),
+                );
+                events.emit(
+                    "permission.answered",
+                    serde_json::json!({
+                        "tool": audit.action,
+                        "allowed": audit.decision == "allow",
+                        "code": audit.code,
+                    }),
+                );
+            }))
     });
     let provider: Arc<dyn Provider + Send + Sync> = match spend_gate.clone() {
         Some(gate) => Arc::new(crate::spend::GatedProvider::new(inner, gate)),
@@ -2497,9 +3588,17 @@ fn execute(
         PoolConfig::new(u64::from(invocation.turns), automata_agent::ONE_TURN)
             .map_err(|error| RunError::Budget(error.to_string()))?,
     ));
+    ledger.set_prices(route.prices.clone());
     let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock);
     let who = Attribution::new(start.session, "headless")
         .map_err(|error| RunError::Budget(error.to_string()))?;
+    ledger.route(
+        who.clone(),
+        start.model.to_owned(),
+        Some(route.admitted.name.clone()),
+        None,
+        None,
+    );
     // The workflow starts after the caller's trust refusal and before the turn
     // loop. It uses the same host type the daemon builds, and the host writes
     // the item's `workflow:` line before its first action - this verb never
@@ -2509,6 +3608,9 @@ fn execute(
         session,
         run: run_id,
         model,
+        events: run_events,
+        attachments,
+        history,
         ..
     } = start;
 
@@ -2555,11 +3657,46 @@ fn execute(
         bridge,
         Duration::from_millis(invocation.cell_timeout_ms),
         spawned.skills,
-    );
+    )
+    .with_stream(Arc::clone(&run_events), Arc::clone(&event_filter));
     let context = Context::new()
         .with_system(INSTRUCTIONS)
         .with_module_prompts(module_prompts)
         .with_redactor(redactor);
+    let mut limits = Limits::default().with_turns(invocation.turns);
+    if let Some(ms) = invocation.options.max_time_ms {
+        limits = limits.with_wall_clock(Millis::from_millis(ms));
+    }
+    if let Some(tokens) = invocation.options.max_tokens {
+        limits = limits.with_tokens(tokens);
+    }
+    if let Some(calls) = invocation.options.max_tool_calls {
+        limits = limits.with_tool_calls(calls);
+    }
+    let cancel = Cancel::new();
+    let cancel_thread = invocation.options.cancel_after_ms.and_then(|ms| {
+        if ms == 0 {
+            cancel.cancel();
+            return None;
+        }
+        let canceller = cancel.clone();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if matches!(
+                stop_rx.recv_timeout(Duration::from_millis(ms)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                canceller.cancel();
+            }
+        });
+        Some(stop_tx)
+    });
+    let sink = StreamSink {
+        events: Arc::clone(&run_events),
+        redactor: Arc::clone(&event_filter),
+        call: Cell::new(0),
+        attempt: Cell::new(0),
+    };
     let agent = Agent::new(
         provider.as_ref(),
         ledger.as_ref(),
@@ -2569,15 +3706,23 @@ fn execute(
     )
     .with_context(context)
     .with_tools(&tools)
+    .with_sink(&sink)
+    .with_cancel(cancel)
     .with_reasoning(invocation.effort)
-    .with_limits(Limits::default().with_turns(invocation.turns));
+    .with_limits(limits);
 
-    // The task is the conversation. The instructions are the context, because a
-    // conversation system message would be compiled into the history section.
-    let mut conversation = Conversation::new();
-    conversation.user(&invocation.task);
+    // The inherited conversation (resume/continue/fork) comes first; the new
+    // prompt, with any text attachments embedded and image attachments beside
+    // it, is one user message after it.
+    let mut messages = history.unwrap_or_default().messages().to_vec();
+    let prompt = prompt_with_attachments(&invocation.task, &attachments);
+    messages.push(user_message(prompt, &attachments.images));
+    let mut conversation = Conversation::from_messages(messages);
 
     let outcome = agent.run(&mut conversation);
+    if let Some(stop_tx) = cancel_thread {
+        let _ = stop_tx.send(());
+    }
     tools.shutdown();
     let spend = spend_gate
         .as_ref()
@@ -2585,6 +3730,12 @@ fn execute(
     let run = match outcome {
         Ok(run) => run,
         Err(error) => {
+            let code = error.code().to_owned();
+            let message = save_filter.redact(&error.to_string());
+            run_events.emit(
+                "error",
+                serde_json::json!({"code": code, "message": message}),
+            );
             if matches!(
                 &error,
                 automata_agent::TurnError::Provider {
@@ -2593,18 +3744,37 @@ fn execute(
             ) {
                 record_spend_refusal(invocation, &session_dir, &session, run_id, &spend)?;
             }
-            return Err(RunError::Turn(error.to_string()));
+            return Err(RunError::Turn { code, message });
         }
     };
+    for turn in run.turns() {
+        let usage = turn.usage();
+        run_events.emit(
+            "turn.finished",
+            serde_json::json!({
+                "call": turn.call(),
+                "attempt": turn.attempt(),
+                "stop_reason": turn_end_label(turn.end()),
+                "usage": usage_json(usage),
+                "weighted_tokens": turn.charged(),
+            }),
+        );
+    }
 
     let calls = tools.calls();
     let failed = failed_calls(&calls);
+    let totals = ledger.report().totals;
     let report = Report {
+        session_id: session,
+        run: run_id,
         answered: run.stop().is_answer(),
         stop: run.code(),
         turns: run.turn_count(),
         usage: total_usage(&run),
         weighted: run.weighted(),
+        cost_micros: totals.money.map(|money| money.micros),
+        priced_turns: totals.priced_turns,
+        unpriced_turns: totals.unpriced_turns,
         text: said(&conversation),
         cells: tools.cells(),
         calls,
@@ -2613,6 +3783,7 @@ fn execute(
         log: log_path(&invocation.root, &invocation.session),
         workflow,
         allowed: invocation.allow.clone(),
+        attachments: attachments.report,
     };
     let events = record(
         invocation,
@@ -2625,15 +3796,213 @@ fn execute(
             calls: &report.calls,
             audit: audit.as_ref(),
             spend: &spend,
+            conversation: Some(&conversation),
+            redactor: Some(&save_filter),
         },
     )?;
     // A `skills.test` that ran before the log had a root waited in the sink;
     // the run's own facts are in the log now, so its results are written.
     let flushed = skill_events.flush().map_err(RunError::Log)?;
-    Ok(Report {
+    let report = Report {
         events: events.saturating_add(flushed),
         ..report
+    };
+    run_events.emit(
+        "usage",
+        serde_json::json!({
+            "usage": usage_json(report.usage),
+            "weighted_tokens": report.weighted,
+        }),
+    );
+    run_events.emit(
+        "cost",
+        serde_json::json!({
+            "currency": "USD",
+            "amount_micros": report.cost_micros,
+            "unknown": report.cost_micros.is_none(),
+            "priced_turns": report.priced_turns,
+            "unpriced_turns": report.unpriced_turns,
+        }),
+    );
+    Ok(report)
+}
+
+/// The artifact and log paths a result reports for one session.
+fn artifact_report(root: &Path, session: &str) -> serde_json::Value {
+    let directory = session_dir_path(root, session);
+    serde_json::json!({
+        "session_dir": directory.display().to_string(),
+        "event_log": log_path(root, session).display().to_string(),
+        "out": directory.join("out").display().to_string(),
+        "http": directory.join("http").display().to_string(),
+        "stderr_log": directory.join(STDERR_LOG).display().to_string(),
     })
+}
+
+/// The result object printed by `--output json` and nested in the stream's
+/// final `result` event.
+fn result_document(
+    invocation: &Invocation,
+    report: &Report,
+    session_mode: &'static str,
+    session_source: Option<&str>,
+    ok: bool,
+    exit_code: u8,
+    error: &serde_json::Value,
+) -> serde_json::Value {
+    let cell_rows: Vec<serde_json::Value> = report
+        .cells
+        .iter()
+        .map(|cell| {
+            serde_json::json!({
+                "cell": cell.cell,
+                "status": cell.status,
+                "value": cell.value,
+                "stdout": cell.stdout,
+                "stderr": cell.stderr,
+                "tail_truncated": cell.tail_truncated,
+                "artifacts": cell.artifacts.display().to_string(),
+            })
+        })
+        .collect();
+    let dispatch_rows: Vec<serde_json::Value> = report
+        .calls
+        .iter()
+        .map(|call| {
+            serde_json::json!({
+                "tool": call.tool,
+                "arguments": call.arguments,
+                "ok": call.ok,
+                "summary": call.summary,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema": crate::run_schema::RESULT_SCHEMA,
+        "version": crate::run_schema::SCHEMA_VERSION,
+        "run": report.run.to_string(),
+        "ok": ok,
+        "exit_code": exit_code,
+        "session_name": invocation.session,
+        "session_id": report.session_id.to_string(),
+        "session_mode": session_mode,
+        "session_source": session_source,
+        "output": invocation.options.output.label(),
+        "stop": report.stop,
+        "answered": report.answered,
+        "turns": report.turns,
+        "limits": {
+            "turns": invocation.turns,
+            "max_time_ms": invocation.options.max_time_ms,
+            "max_tokens": invocation.options.max_tokens,
+            "max_tool_calls": invocation.options.max_tool_calls,
+        },
+        "usage": usage_json(report.usage),
+        "weighted_tokens": report.weighted,
+        "cost": {
+            "currency": "USD",
+            "amount_micros": report.cost_micros,
+            "unknown": report.cost_micros.is_none(),
+            "priced_turns": report.priced_turns,
+            "unpriced_turns": report.unpriced_turns,
+        },
+        "text": report.text,
+        "cells": cell_rows,
+        "calls": dispatch_rows,
+        "failed_calls": report.failed,
+        "events": report.events,
+        "allowed": report.allowed,
+        "attachments": report.attachments,
+        "permission_profile": invocation.options.permission_profile.label(),
+        "approver": invocation.options.approver.label(),
+        "workflow": report.workflow.as_ref().map(automata_workflow_host::Completed::render),
+        "artifacts": artifact_report(&invocation.root, &invocation.session),
+        "error": error,
+    })
+}
+
+/// Write the successful (or stopped) run's result in the selected mode.
+fn finish_run(
+    invocation: &Invocation,
+    events: &Events,
+    report: &Report,
+    session_mode: &'static str,
+    session_source: Option<&str>,
+) {
+    let failed = run_failed(report);
+    let exit_code = u8::from(failed);
+    let result = result_document(
+        invocation,
+        report,
+        session_mode,
+        session_source,
+        !failed,
+        exit_code,
+        &serde_json::Value::Null,
+    );
+    if events.mode() == OutputMode::Text {
+        output::out(&report.render());
+    } else {
+        events.finish(&result);
+    }
+}
+
+/// Write an error that happened while a run was executing (exit 2).
+///
+/// The stderr sentence stays for humans in every mode; `--output json` and
+/// `--output stream-json` also get a schema-valid result document (and, for
+/// the stream, an `error` event first) so a CI parser reads the refusal rather
+/// than an empty stdout.
+fn finish_error(
+    invocation: &Invocation,
+    events: &Events,
+    error: &RunError,
+    report_run: RunId,
+    session: SessionId,
+    session_mode: &'static str,
+    session_source: Option<&str>,
+) -> ExitCode {
+    let message = automata_secrets::redact(&error.to_string());
+    let code = error.code().to_owned();
+    events.emit(
+        "error",
+        serde_json::json!({"code": code, "message": message}),
+    );
+    output::err(&format!("automata run: {error}\n"));
+    if events.mode() != OutputMode::Text {
+        let report = Report {
+            session_id: session,
+            run: report_run,
+            answered: false,
+            stop: "stop.error",
+            turns: 0,
+            usage: automata_provider::Usage::ZERO,
+            weighted: 0,
+            cost_micros: None,
+            priced_turns: 0,
+            unpriced_turns: 0,
+            text: String::new(),
+            cells: Vec::new(),
+            calls: Vec::new(),
+            failed: 0,
+            events: 0,
+            log: log_path(&invocation.root, &invocation.session),
+            workflow: None,
+            allowed: invocation.allow.clone(),
+            attachments: Vec::new(),
+        };
+        let result = result_document(
+            invocation,
+            &report,
+            session_mode,
+            session_source,
+            false,
+            2,
+            &serde_json::json!({"code": code, "message": message}),
+        );
+        events.finish(&result);
+    }
+    ExitCode::from(2)
 }
 
 /// How many of a run's dispatches failed: the count `Report.failed` carries.
@@ -3575,6 +4944,10 @@ struct RunFacts<'a> {
     audit: Option<&'a AuditRecord>,
     /// Pre-spend permission/network decisions for this run.
     spend: &'a [crate::spend::SpendAudit],
+    /// The conversation after the turn loop, saved for resume/fork.
+    conversation: Option<&'a Conversation>,
+    /// The redactor applied to the saved conversation.
+    redactor: Option<&'a Redactor>,
 }
 
 /// Add the permission questions and typed refusals of one pre-spend gate.
@@ -3712,6 +5085,21 @@ fn record(
                 tool: call.tool.clone(),
                 ok: call.ok,
                 summary: call.summary.clone(),
+            },
+        ));
+    }
+    // Save the conversation after the run's facts so a later resume/fork has
+    // the exact history the model saw, and never the resolved credential:
+    // the envelope is redacted with the same filter the Context uses.
+    if let (Some(conversation), Some(redactor)) = (facts.conversation, facts.redactor) {
+        let saved = conversation_to_saved(conversation)?;
+        let saved = redactor.redact(&saved);
+        drafts.push((
+            Actor::System,
+            Payload::ConversationSaved {
+                session: *session,
+                run,
+                messages: saved,
             },
         ));
     }
@@ -4055,6 +5443,157 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_production_surface_flags_parse() -> Fallible {
+        let invocation = parse_args(&[
+            "task",
+            "--output",
+            "stream-json",
+            "--config",
+            "/tmp/cfg",
+            "--cwd",
+            "/tmp/work",
+            "--permission-profile",
+            "workspace-write",
+            "--approver",
+            "allow",
+            "--attach",
+            "note.txt",
+            "--attach",
+            "https://example.test/pic.png",
+            "--fallback-model",
+            "backup-model",
+            "--max-time",
+            "1500",
+            "--max-tokens",
+            "9000",
+            "--max-tool-calls",
+            "7",
+            "--cancel-after",
+            "250",
+            "--create",
+        ])?
+        .ok_or("the invocation must parse")?;
+        assert_eq!(invocation.root, PathBuf::from("/tmp/work"));
+        assert_eq!(invocation.options.output, OutputMode::StreamJson);
+        assert_eq!(invocation.options.config, Some(PathBuf::from("/tmp/cfg")));
+        assert_eq!(
+            invocation.options.permission_profile,
+            PermissionProfile::WorkspaceWrite
+        );
+        assert_eq!(invocation.options.approver, ApproverMode::Allow);
+        assert_eq!(invocation.options.attachments.len(), 2);
+        assert_eq!(
+            invocation.options.fallback_model.as_deref(),
+            Some("backup-model")
+        );
+        assert_eq!(invocation.options.max_time_ms, Some(1500));
+        assert_eq!(invocation.options.max_tokens, Some(9000));
+        assert_eq!(invocation.options.max_tool_calls, Some(7));
+        assert_eq!(invocation.options.cancel_after_ms, Some(250));
+        assert!(invocation.options.create);
+
+        let resumed = parse_args(&["again", "--resume", "source"])?.ok_or("resume must parse")?;
+        assert_eq!(resumed.options.resume.as_deref(), Some("source"));
+        let forked = parse_args(&["again", "--fork", "source", "--session", "child"])?
+            .ok_or("fork must parse")?;
+        assert_eq!(forked.options.fork.as_deref(), Some("source"));
+        assert_eq!(forked.session, "child");
+        let continued = parse_args(&["again", "--continue"])?.ok_or("continue must parse")?;
+        assert!(continued.options.continue_session);
+
+        for args in [
+            vec!["task", "--output", "yaml"],
+            vec!["task", "--permission-profile", "root"],
+            vec!["task", "--approver", "auto"],
+            vec!["task", "--max-time", "soon"],
+            vec!["task", "--max-tokens", "-1"],
+            vec!["task", "--max-tool-calls", "many"],
+            vec!["task", "--cancel-after", "later"],
+            vec!["task", "--attach", ""],
+            vec!["task", "--resume", "source", "--continue"],
+            vec!["task", "--create", "--resume", "source"],
+            vec!["task", "--session", "other", "--continue"],
+            vec!["task", "--fork", "source", "--session", "source"],
+        ] {
+            let error = parse_args(&args)
+                .err()
+                .ok_or_else(|| format!("{args:?} must be refused"))?;
+            assert!(!error.is_empty(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversations_round_trip_and_invalid_envelopes_are_refused() -> Fallible {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: Content::Parts(vec![
+                Part::Text(String::from("looking")),
+                Part::Image {
+                    url: String::from("data:image/png;base64,AA=="),
+                },
+            ]),
+            tool_calls: vec![ToolCall::new("call_1", "repl", r#"{"code":"print(1)"}"#)],
+            tool_call_id: None,
+            name: None,
+            reasoning: vec![ReasoningBlock {
+                kind: String::from("thinking"),
+                text: String::from("plan"),
+                signature: String::from("sig"),
+            }],
+        };
+        let tool = Message {
+            role: Role::Tool,
+            content: Content::Text(String::from("ok")),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(String::from("call_1")),
+            name: Some(String::from("repl")),
+            reasoning: Vec::new(),
+        };
+        let original = Conversation::from_messages(vec![Message::user("hello"), assistant, tool]);
+        let saved = conversation_to_saved(&original)?;
+        assert!(saved.contains("automata.conversation.v1"), "{saved}");
+        let restored = conversation_from_saved(&saved)
+            .map_err(|error| format!("round trip refused: {error}"))?;
+        assert_eq!(restored.messages(), original.messages());
+        assert!(restored.pending().is_empty(), "the answered call is done");
+
+        for bad in [
+            r#"{"schema":"automata.conversation.v2","version":1,"messages":[]}"#,
+            r#"{"schema":"automata.conversation.v1","version":2,"messages":[]}"#,
+            r#"{"schema":"automata.conversation.v1","version":1,"messages":[{"role":"alien","content":{"kind":"text","text":"x"}}]}"#,
+            r#"{"schema":"automata.conversation.v1","version":1,"extra":true,"messages":[]}"#,
+        ] {
+            assert!(conversation_from_saved(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn base64_and_attachment_text_are_deterministic() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        let prepared = PreparedAttachments {
+            images: vec![String::from("data:image/png;base64,AA==")],
+            texts: vec![AttachmentText {
+                name: String::from("note.txt"),
+                text: String::from("the note"),
+            }],
+            report: Vec::new(),
+        };
+        let prompt = prompt_with_attachments("ask", &prepared);
+        assert_eq!(prompt, "ask\n\n[attachment: note.txt]\nthe note");
+        let message = user_message(prompt, &prepared.images);
+        assert!(message.has_image());
+        assert!(matches!(message.content, Content::Parts(_)));
+    }
+
     /// Write one workspace-layer config that admits `name` as `kind`.
     fn configure(
         root: &Path,
@@ -4186,6 +5725,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let live = Live {
             transport: Wire::Scripted(ScriptedTransport::new(Vec::new())),
@@ -4364,6 +5904,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let session = pinned_session(root.path(), DEFAULT_SESSION)?;
         let live = live_transport(
@@ -4624,6 +6165,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         }
     }
 
@@ -5425,6 +6967,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let launcher = PathBuf::from("/usr/bin/true");
         let session = pinned_session(root.path(), DEFAULT_SESSION)?;
@@ -5497,6 +7040,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let session = pinned_session(root.path(), DEFAULT_SESSION)?;
         let spec = kernel_spec(
@@ -5718,11 +7262,16 @@ mod tests {
         let failed = failed_calls(&calls);
         assert_eq!(failed, 1, "the failed call is not counted: {calls:?}");
         let report = Report {
+            session_id: SessionId::parse("sess_0000000000000000000000000a")?,
+            run: RunId::generate(),
             answered: false,
             stop: "stop.failed",
             turns: 1,
             usage: automata_provider::Usage::default(),
             weighted: 0,
+            cost_micros: None,
+            priced_turns: 0,
+            unpriced_turns: 0,
             text: String::new(),
             cells: tools.cells(),
             calls,
@@ -5731,6 +7280,7 @@ mod tests {
             log: root.join("run.log"),
             workflow: None,
             allowed: vec!["fs.write:src/**".to_owned()],
+            attachments: Vec::new(),
         };
         let rendered = report.render();
         assert!(
@@ -5960,6 +7510,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let tree = artifact_tree(&invocation)?;
         assert!(
@@ -6015,6 +7566,7 @@ mod tests {
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let canonical_tree = artifact_tree(&invocation(&canonical))?;
         let alias_tree = artifact_tree(&invocation(&aliased))?;
@@ -6306,6 +7858,8 @@ sys.stdin.read()\n";
                 calls: &[],
                 audit: None,
                 spend: &[],
+                conversation: None,
+                redactor: None,
             },
         )?;
         assert!(written >= 4, "the session, prompt and two calls at least");
@@ -6341,6 +7895,7 @@ sys.stdin.read()\n";
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
 
         let run = compaction_run(&invocation, session)?;
@@ -6449,6 +8004,7 @@ sys.stdin.read()\n";
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         }
     }
 
@@ -6560,6 +8116,8 @@ sys.stdin.read()\n";
                 calls: &[],
                 audit: None,
                 spend: &[],
+                conversation: None,
+                redactor: None,
             },
         )?;
         assert_eq!(
@@ -6609,6 +8167,8 @@ sys.stdin.read()\n";
                 calls: &[],
                 audit: Some(&audit),
                 spend: &[],
+                conversation: None,
+                redactor: None,
             },
         )?;
         assert_eq!(
@@ -6709,6 +8269,8 @@ sys.stdin.read()\n";
                 calls: &[],
                 audit: None,
                 spend: &[],
+                conversation: None,
+                redactor: None,
             },
         );
         let Err(RunError::Log(message)) = refused else {
@@ -6785,6 +8347,7 @@ sys.stdin.read()\n";
             workflow: None,
             item: None,
             effort: None,
+            options: RunOptions::default(),
         };
         let refused = artifact_tree(&invocation)
             .err()

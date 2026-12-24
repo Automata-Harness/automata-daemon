@@ -61,6 +61,7 @@ pub mod records;
 pub mod remote;
 pub mod replay;
 mod run;
+mod run_schema;
 // The daemon admits its provider through the same function `automata run` uses, so
 // the two cannot disagree about whether a catalogue entry is usable. Only that
 // one function is exported: the seam is the admission question, not the verb.
