@@ -156,6 +156,8 @@ struct Snapshot {
     presence: Value,
     #[serde(default)]
     notifications: Value,
+    #[serde(default)]
+    background: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -464,6 +466,7 @@ struct AppState {
     attachment_preview: Option<(AttachmentInfo, String)>,
     attachments_open: bool,
     queue_next_round: bool,
+    background_diff: Option<Value>,
 }
 
 impl Default for AppState {
@@ -502,6 +505,7 @@ impl Default for AppState {
             attachment_preview: None,
             attachments_open: false,
             queue_next_round: false,
+            background_diff: None,
         }
     }
 }
@@ -1343,7 +1347,74 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
     Ok(())
 }
 
+fn load_background_diff(window: Window, id: String) {
+    spawn_local(async move {
+        match fetch_json(
+            &window,
+            "/api/action",
+            Some(json!({"type": "background_diff", "id": id})),
+        )
+        .await
+        {
+            Ok(value) => {
+                let diff = value.get("background_diff").cloned();
+                with_app(|app| {
+                    app.background_diff = diff;
+                    app.error = None;
+                });
+            }
+            Err(error) => {
+                with_app(|app| {
+                    app.error = Some(
+                        error
+                            .as_string()
+                            .unwrap_or_else(|| String::from("could not load background diff")),
+                    );
+                });
+            }
+        }
+        redraw(&window);
+    });
+}
+
 fn handle_click(window: &Window, action: &str) {
+    if action == "background-refresh" {
+        post_action(json!({"type": "background_list"}));
+        return;
+    }
+    if action == "background-start-demo" {
+        post_action(json!({
+            "type": "background_start",
+            "title": "Web background demo",
+            "program": "/bin/sh",
+            "args": ["-c", "printf 'background demo from web\\n' > background-demo.txt"]
+        }));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("background-pause:") {
+        post_action(json!({"type": "background_pause", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("background-resume:") {
+        post_action(json!({"type": "background_resume", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("background-cancel:") {
+        post_action(json!({"type": "background_cancel", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("background-fork:") {
+        post_action(json!({"type": "background_fork", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("background-cleanup:") {
+        post_action(json!({"type": "background_cleanup", "id": id, "force": true}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("background-diff:") {
+        load_background_diff(window.clone(), id.to_owned());
+        return;
+    }
     if action == "notify-toggle" {
         let enabled = with_app(|app| {
             app.snapshot
@@ -3718,6 +3789,7 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         ("plugins", "Plugins"),
         ("automations", "Automations"),
         ("notifications", "Notifications"),
+        ("background", "Background"),
         ("instructions", "Instructions"),
         ("symbols", "Symbols"),
         ("subagents", "Subagents"),
@@ -3734,6 +3806,7 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         "plugins" => render_plugins_panel(snapshot),
         "automations" => render_automations_panel(snapshot),
         "notifications" => render_notifications_panel(snapshot),
+        "background" => render_background_panel(snapshot),
         "instructions" => render_instructions_panel(snapshot),
         "symbols" => render_symbols_panel(snapshot),
         "subagents" => render_subagents_panel(snapshot),
@@ -3963,6 +4036,93 @@ fn render_notifications_panel(snapshot: &Snapshot) -> String {
                 escape_html(reason)
             ));
         }
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn render_background_panel(snapshot: &Snapshot) -> String {
+    let background = &snapshot.background;
+    let tasks = background
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let limits = background.get("limits").cloned().unwrap_or(Value::Null);
+    let diff = with_app(|app| app.background_diff.clone());
+    let mut html =
+        String::from("<div class=\"background-panel\" data-testid=\"background-panel\">");
+    html.push_str(&format!(
+        "<div class=\"panel-section-label\">Background work · {} tasks · lanes {}</div>",
+        tasks.len(),
+        limits
+            .get("max_concurrency")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    html.push_str(
+        "<div class=\"notification-actions\"><button class=\"mini-button\" data-act=\"background-refresh\" data-testid=\"background-refresh\">Refresh</button><button class=\"mini-button\" data-act=\"background-start-demo\" data-testid=\"background-start\">Start demo task</button></div>",
+    );
+    if tasks.is_empty() {
+        html.push_str("<p class=\"event-detail\">No background tasks recorded.</p>");
+    }
+    for task in tasks {
+        let id = task.get("id").and_then(Value::as_str).unwrap_or("");
+        let title = task.get("title").and_then(Value::as_str).unwrap_or(id);
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        let reason = task.get("reason").and_then(Value::as_str).unwrap_or("");
+        let worktree = task.get("worktree").and_then(Value::as_str).unwrap_or("");
+        let cleaned = task
+            .get("cleaned")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active = matches!(status, "queued" | "running" | "paused");
+        let mut controls = String::new();
+        if status == "running" {
+            controls.push_str(&format!(
+                "<button class=\"mini-button\" data-act=\"background-pause:{id}\" data-testid=\"background-pause-{id}\">Pause</button>"
+            ));
+        }
+        if status == "paused" {
+            controls.push_str(&format!(
+                "<button class=\"mini-button\" data-act=\"background-resume:{id}\" data-testid=\"background-resume-{id}\">Resume</button>"
+            ));
+        }
+        if active {
+            controls.push_str(&format!(
+                "<button class=\"mini-button\" data-act=\"background-cancel:{id}\" data-testid=\"background-cancel-{id}\">Cancel</button>"
+            ));
+        }
+        if !cleaned {
+            controls.push_str(&format!(
+                "<button class=\"mini-button\" data-act=\"background-diff:{id}\" data-testid=\"background-diff-{id}\">Review diff</button>"
+            ));
+            controls.push_str(&format!(
+                "<button class=\"mini-button\" data-act=\"background-fork:{id}\" data-testid=\"background-fork-{id}\">Fork</button>"
+            ));
+        }
+        if !active && !cleaned {
+            controls.push_str(&format!(
+                "<button class=\"mini-button\" data-act=\"background-cleanup:{id}\" data-testid=\"background-cleanup-{id}\">Cleanup</button>"
+            ));
+        }
+        html.push_str(&format!(
+            "<div class=\"background-row\" data-testid=\"background-task-{id}\"><div><strong>{}</strong> <span data-testid=\"background-status-{id}\">{}</span></div><div class=\"event-detail\">{} · {} · {}{}</div><div class=\"notification-actions\">{}</div></div>",
+            escape_html(title),
+            escape_html(status),
+            escape_html(id),
+            escape_html(reason),
+            escape_html(worktree),
+            if cleaned { " · cleaned" } else { "" },
+            controls
+        ));
+    }
+    if let Some(diff) = diff {
+        let formatted = serde_json::to_string_pretty(&diff).unwrap_or_default();
+        html.push_str(&format!(
+            "<div class=\"panel-section-label\">Diff review</div><pre class=\"background-diff\" data-testid=\"background-diff\">{}</pre>",
+            escape_html(&formatted)
+        ));
     }
     html.push_str("</div>");
     html

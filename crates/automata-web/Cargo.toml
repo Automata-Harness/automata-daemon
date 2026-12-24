@@ -35,6 +35,8 @@ automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git"
 automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "20131cb99edc77f673f42629bce15a73eff0bf52" }
 automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "20131cb99edc77f673f42629bce15a73eff0bf52" }
 
+automata-cli = { path = "../automata-cli" }
+
 [dev-dependencies]
 automata-testkit = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "20131cb99edc77f673f42629bce15a73eff0bf52" }
 

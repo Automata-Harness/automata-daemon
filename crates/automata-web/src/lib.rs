@@ -73,11 +73,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use automata_cli::background::{BackgroundManager, TaskSpec as BackgroundTaskSpec};
 use automata_net::notify::{
     DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
     now_ms as notify_now_ms,
@@ -215,6 +216,7 @@ pub struct WebState {
     recent_actions: Arc<Mutex<VecDeque<RecentAction>>>,
     shares: Arc<Mutex<BTreeMap<String, ShareRecord>>>,
     notifications: Arc<Mutex<notifications::NotificationCenter>>,
+    background: Arc<Mutex<BackgroundManager>>,
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +341,7 @@ impl WebState {
         let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
             workspace,
         )));
+        let background = Arc::new(Mutex::new(open_background_manager(workspace)));
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
@@ -358,6 +361,7 @@ impl WebState {
             recent_actions: Arc::new(Mutex::new(VecDeque::new())),
             shares: Arc::new(Mutex::new(BTreeMap::new())),
             notifications,
+            background,
         }
     }
 
@@ -398,6 +402,7 @@ impl WebState {
         let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
             &workspace,
         )));
+        let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
@@ -417,6 +422,7 @@ impl WebState {
             recent_actions: Arc::new(Mutex::new(VecDeque::new())),
             shares: Arc::new(Mutex::new(BTreeMap::new())),
             notifications,
+            background,
         })
     }
 
@@ -444,6 +450,7 @@ impl WebState {
         let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
             &workspace,
         )));
+        let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
         let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
@@ -467,6 +474,7 @@ impl WebState {
             recent_actions: Arc::new(Mutex::new(VecDeque::new())),
             shares: Arc::new(Mutex::new(BTreeMap::new())),
             notifications,
+            background,
         })
     }
 
@@ -526,6 +534,7 @@ impl WebState {
         }
         self.attach_presence(&mut snapshot);
         self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
         snapshot
     }
 
@@ -544,6 +553,7 @@ impl WebState {
         self.attach_plugin_controls(&mut snapshot, automata_core::Surface::Tui);
         self.attach_presence(&mut snapshot);
         self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
         snapshot
     }
 
@@ -1158,6 +1168,7 @@ impl WebState {
             state.snapshot()
         };
         self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -1179,6 +1190,7 @@ impl WebState {
         let mut snapshot = state.snapshot();
         drop(state);
         self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -2219,6 +2231,9 @@ impl WebState {
                 | "notification_audit"
         ) {
             return self.apply_notification_action(action, surface);
+        }
+        if kind.starts_with("background_") {
+            return self.apply_background_action(action, surface);
         }
         if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command")
             || kind.starts_with("automation_")
@@ -4074,6 +4089,19 @@ pub const UI_ACTIONS: &[&str] = &[
     "notification_quiet",
     "notification_test",
     "notification_audit",
+    "background_limits",
+    "background_start",
+    "background_list",
+    "background_status",
+    "background_logs",
+    "background_pause",
+    "background_resume",
+    "background_cancel",
+    "background_steer",
+    "background_fork",
+    "background_diff",
+    "background_cleanup",
+    "background_recover",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4195,6 +4223,7 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                     web.attach_plugin_controls(&mut snapshot, surface);
                     web.attach_presence(&mut snapshot);
                     web.attach_notifications(&mut snapshot);
+                    web.attach_background(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
@@ -5047,6 +5076,215 @@ impl WebState {
         }
     }
 }
+fn open_background_manager(workspace: &Path) -> BackgroundManager {
+    BackgroundManager::open(workspace).unwrap_or_else(|_| {
+        BackgroundManager::open(std::env::temp_dir())
+            .unwrap_or_else(|_| unreachable!("temporary background state opens"))
+    })
+}
+
+impl WebState {
+    fn attach_background(&self, snapshot: &mut Value) {
+        snapshot["background"] = self.background_snapshot();
+    }
+
+    fn background_snapshot(&self) -> Value {
+        let mut manager = self
+            .background
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limits = manager.limits().clone();
+        let tasks = manager.list().unwrap_or_default();
+        json!({"limits": limits, "tasks": tasks})
+    }
+
+    fn background_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_background_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = || -> Result<String, ActionError> {
+            action
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ActionError::new("invalid_request", "id is required"))
+        };
+        let mut manager = self
+            .background
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kind {
+            "background_limits" => {
+                let mut limits = manager.limits().clone();
+                let apply = |key: &str, slot: &mut u64| -> Result<(), ActionError> {
+                    if let Some(value) = action.get(key) {
+                        *slot = value.as_u64().ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("{key} must be a non-negative integer"),
+                            )
+                        })?;
+                    }
+                    Ok(())
+                };
+                let mut concurrency = u64::from(limits.max_concurrency);
+                apply("max_concurrency", &mut concurrency)?;
+                limits.max_concurrency = u32::try_from(concurrency).map_err(|_| {
+                    ActionError::new("invalid_request", "max_concurrency is out of range")
+                })?;
+                let mut depth = u64::from(limits.max_depth);
+                apply("max_depth", &mut depth)?;
+                limits.max_depth = u32::try_from(depth).map_err(|_| {
+                    ActionError::new("invalid_request", "max_depth is out of range")
+                })?;
+                let mut capacity = limits.queue_capacity as u64;
+                apply("queue_capacity", &mut capacity)?;
+                limits.queue_capacity = usize::try_from(capacity).map_err(|_| {
+                    ActionError::new("invalid_request", "queue_capacity is out of range")
+                })?;
+                let mut rate = u64::from(limits.rate_limit_per_minute);
+                apply("rate_limit_per_minute", &mut rate)?;
+                limits.rate_limit_per_minute = u32::try_from(rate).map_err(|_| {
+                    ActionError::new("invalid_request", "rate_limit_per_minute is out of range")
+                })?;
+                apply("budget_tokens_total", &mut limits.budget_tokens_total)?;
+                apply("budget_tokens_per_task", &mut limits.budget_tokens_per_task)?;
+                manager
+                    .set_limits(limits)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, None)
+            }
+            "background_start" => {
+                let spec: BackgroundTaskSpec =
+                    serde_json::from_value(action.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("background task: {error}"))
+                    })?;
+                let task = manager
+                    .start(spec)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_list" => {
+                drop(manager);
+                self.background_response(surface, None)
+            }
+            "background_status" => {
+                let task = manager
+                    .task(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_logs" => {
+                let tail = action
+                    .get("tail")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(8000);
+                let logs = manager
+                    .logs(&id()?, tail)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_logs", logs)))
+            }
+            "background_pause" => {
+                let task = manager
+                    .pause(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_resume" => {
+                let task = manager
+                    .resume(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_cancel" => {
+                let task = manager
+                    .cancel(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_steer" => {
+                let message = action
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "message is required"))?;
+                let task = manager
+                    .steer(&id()?, message)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_fork" => {
+                let task = manager
+                    .fork(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_diff" => {
+                let diff = manager
+                    .diff(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_diff", diff)))
+            }
+            "background_cleanup" => {
+                let force = action
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let task = manager
+                    .cleanup(&id()?, force)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_recover" => {
+                let report = manager
+                    .recover()
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_recovery", json!(report))))
+            }
+            _ => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown background action `{kind}`"),
+            )),
+        }
+    }
+}
+
 impl WebState {
     fn allow_action(&self) -> bool {
         self.action_rate
@@ -6979,6 +7217,113 @@ capabilities = ["ui:block"]
             test_result["notification_report"]["deliveries"][0]["outcome"],
             "quiet_hours"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn background_web_actions_start_diff_cleanup_limits_and_recover()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-background")?;
+        let root = workspace.path();
+        let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()?;
+            assert!(status.success(), "git {args:?}");
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        git(&["config", "user.email", "test@example.com"])?;
+        git(&["config", "user.name", "Test"])?;
+        std::fs::write(root.join("README.md"), "fixture\n")?;
+        git(&["add", "README.md"])?;
+        git(&["commit", "-q", "-m", "init"])?;
+        let web = WebState::new_with_workspace(root, 0);
+        let rt = tokio::runtime::Runtime::new()?;
+        let limits = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "background_limits",
+                    "max_concurrency": 1,
+                    "max_depth": 2,
+                    "budget_tokens_total": 2000,
+                    "budget_tokens_per_task": 1000
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(limits["background"]["limits"]["max_concurrency"], 1);
+        let started = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "background_start",
+                    "title": "web background task",
+                    "program": "/bin/sh",
+                    "args": ["-c", "printf 'bg done\\n' > bg.txt"],
+                    "network": "off"
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let id = started["background_task"]["id"]
+            .as_str()
+            .ok_or("background id")?
+            .to_owned();
+        let mut completed = false;
+        for _ in 0..1_000 {
+            let snapshot = web.snapshot_for_surface(automata_core::Surface::Web);
+            let tasks = snapshot["background"]["tasks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if tasks
+                .iter()
+                .any(|task| task["id"] == id.as_str() && task["status"] == "completed")
+            {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(completed, "background task did not complete");
+        let diff = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "background_diff", "id": id}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let untracked = diff["background_diff"]["untracked"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            untracked.iter().any(|file| file["path"] == "bg.txt"
+                && file["preview"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("bg done"))),
+            "{untracked:?}"
+        );
+        assert!(!root.join("bg.txt").exists());
+        let cleanup = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "background_cleanup", "id": id, "force": true}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(cleanup["background_task"]["cleaned"], true);
+        let worktree = cleanup["background_task"]["worktree"]
+            .as_str()
+            .ok_or("worktree")?;
+        assert!(!std::path::Path::new(worktree).exists());
+        let recovered = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "background_recover"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert!(recovered["background_recovery"]["orphaned"].is_array());
         Ok(())
     }
 }

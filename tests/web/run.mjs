@@ -1,7 +1,7 @@
 import { chromium } from 'playwright';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import net from 'node:net';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -1592,6 +1592,65 @@ await test('notification settings are opt-in, persistent and deep link selects s
     ),
   );
   await page.screenshot({ path: path.join(artifacts, 'notifications-settings.png') });
+  await reset('showcase');
+});
+await test('background task panel starts work, shows status and reviews then cleans diff', async () => {
+  const git = (...args) => execFileSync('git', ['-C', workdir, ...args], { stdio: 'ignore' });
+  try {
+    git('rev-parse', '--verify', 'HEAD');
+  } catch {
+    git('init', '-q');
+    git('config', 'user.email', 'web-test@example.com');
+    git('config', 'user.name', 'Web Test');
+    writeFileSync(path.join(workdir, 'README.md'), 'web background fixture\n');
+    git('add', 'README.md');
+    git('commit', '-q', '-m', 'init');
+  }
+  await fresh('showcase');
+  await page.getByTestId('inspector-tab-background').click();
+  await page.getByTestId('background-panel').waitFor();
+  await page.getByTestId('background-start').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid^="background-task-"]').length > 0,
+  );
+  let task = null;
+  for (let i = 0; i < 100 && !task; i++) {
+    const state = await (await fetch(`${base}/api/state`)).json();
+    const tasks = state.background.tasks || [];
+    task = tasks.find((item) => item.title === 'Web background demo' && !item.cleaned) || null;
+    if (!task) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert(task, 'started background task is listed');
+  let finished = task;
+  for (let i = 0; i < 100 && !['completed', 'failed'].includes(finished.status); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const state = await (await fetch(`${base}/api/state`)).json();
+    finished = (state.background.tasks || []).find((item) => item.id === task.id) || finished;
+  }
+  assert(finished.status === 'completed', `background task finished: ${finished.status}`);
+  await page.getByTestId('background-refresh').click();
+  await page.waitForFunction(
+    (id) =>
+      (document.querySelector(`[data-testid="background-status-${id}"]`)?.textContent || '')
+        .toLowerCase()
+        .includes('completed'),
+    task.id,
+  );
+  await page.locator(`[data-testid="background-diff-${task.id}"]`).click();
+  await page.getByTestId('background-diff').waitFor();
+  assert(
+    (await page.getByTestId('background-diff').innerText()).includes('background-demo.txt'),
+    'diff review lists the worker file',
+  );
+  await page.locator(`[data-testid="background-cleanup-${task.id}"]`).click();
+  await page.waitForFunction(
+    (id) =>
+      (document.querySelector(`[data-testid="background-task-${id}"]`)?.textContent || '')
+        .toLowerCase()
+        .includes('cleaned'),
+    task.id,
+  );
+  await page.screenshot({ path: path.join(artifacts, 'background-panel.png') });
   await reset('showcase');
 });
 await test('web E2E matrix recorded no unexpected console or page errors', async () => {

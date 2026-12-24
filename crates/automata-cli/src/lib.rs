@@ -39,6 +39,7 @@
 pub mod addons;
 mod auth;
 pub mod automations;
+pub mod background;
 pub mod backup;
 pub mod board;
 mod capability;
@@ -256,6 +257,12 @@ const VERBS: &[Verb] = &[
         run: Some(notify_verb),
     },
     Verb {
+        name: "bg",
+        summary: "run background tasks in isolated worktrees with limits and cleanup",
+        later: None,
+        run: Some(bg_verb),
+    },
+    Verb {
         name: "trust",
         summary: "list, accept and decline the checkout's executable artifacts",
         later: None,
@@ -404,6 +411,7 @@ adapters! {
     replay_verb => replay::main,
     session_archive_verb => session_archive::main,
     notify_verb => notify::main,
+    bg_verb => background::main,
     cost_verb => cost::main,
 }
 

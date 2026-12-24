@@ -185,6 +185,7 @@ dependencies = [
  "automata-workspace",
  "base64 0.22.1",
  "blake3",
+ "nix",
  "serde",
  "serde_json",
  "toml",
@@ -814,6 +815,7 @@ dependencies = [
 name = "automata-web"
 version = "0.1.0"
 dependencies = [
+ "automata-cli",
  "automata-config",
  "automata-core",
  "automata-net",
