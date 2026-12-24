@@ -315,7 +315,7 @@ fn run_command(args: &[String]) -> u8 {
             let enabled = flags
                 .values
                 .get("--enabled")
-                .map_or(true, |value| value != "false");
+                .is_none_or(|value| value != "false");
             let created_ms = flags
                 .values
                 .get("--created-ms")
@@ -400,9 +400,6 @@ fn run_command(args: &[String]) -> u8 {
                     None
                 };
                 print_snapshot(&value, json_output, filter)
-            } else if json_output {
-                output::out(&format!("{value}\n"));
-                OK
             } else {
                 output::out(&format!("{value}\n"));
                 OK
