@@ -2568,9 +2568,9 @@ fn load_plugins(workspace: &std::path::Path) -> Vec<LoadedPlugin> {
                 .and_then(|over| over.targets.as_ref())
             {
                 Some(narrow) => manifest.effective_targets(Some(narrow)).unwrap_or_default(),
-                None => manifest.targets.clone(),
+                None => manifest.ui_targets(),
             };
-            if targets.is_empty() {
+            if targets.is_empty() && manifest.runtime_capabilities().is_empty() {
                 continue;
             }
             let policy = policies
@@ -3735,5 +3735,67 @@ mod tests {
                     .iter()
                     .any(|effect| effect["type"] == "apply_theme"))
         );
+    }
+
+    #[test]
+    fn plugin_v2_runtime_part_stays_active_when_ui_is_web_only() {
+        let workspace = automata_testkit::TempDir::new("web-runtime-ui").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let manifest = workspace
+            .path()
+            .join(".automata")
+            .join("plugins")
+            .join("ui-panels")
+            .join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            r#"name = "ui-panels"
+version = "0.1.0"
+description = "Runtime tools with Web-only UI."
+entry = "automata-plugin-ui-panels"
+manifest_version = 2
+
+[runtime]
+capabilities = ["tool:register", "hook:observe"]
+
+[ui.web]
+capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
+"#,
+        )
+        .expect("write v2 manifest");
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let host = web.plugin_host().expect("runtime plugin host loaded");
+        let echoed = {
+            let mut host = lock(&host);
+            host.call_tool("echo", json!({"text": "runtime active"}))
+                .expect("runtime tool callable through shared process")
+        };
+        assert_eq!(echoed["output"], "echo:runtime active");
+
+        let web_snapshot = web.snapshot();
+        assert!(web_snapshot.get("plugin_pane").is_some());
+        let web_bindings = web_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("web keybindings");
+        assert!(
+            web_bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+        let tui_snapshot = web.snapshot_for_surface(automata_core::Surface::Tui);
+        assert!(
+            tui_snapshot.get("plugin_pane").is_none(),
+            "tui receives no web-only ui-panels pane"
+        );
+        let tui_bindings = tui_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("tui keybindings");
+        assert!(
+            !tui_bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+        let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
+        assert!(gui_snapshot.get("plugin_pane").is_none());
     }
 }

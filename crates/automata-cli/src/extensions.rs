@@ -500,7 +500,7 @@ fn render_effective_targets(
     let Some(over) = overrides.get(plugin.name()) else {
         return plugin
             .manifest()
-            .targets
+            .ui_targets()
             .iter()
             .map(|target| target.as_str())
             .collect::<Vec<_>>()
@@ -535,7 +535,7 @@ fn render_plugins_list(
         count += 1;
         let targets = plugin
             .manifest()
-            .targets
+            .ui_targets()
             .iter()
             .map(|target| target.as_str())
             .collect::<Vec<_>>()
@@ -593,7 +593,7 @@ fn render_plugin_show(
         "targets: {}",
         plugin
             .manifest()
-            .targets
+            .ui_targets()
             .iter()
             .map(|target| target.as_str())
             .collect::<Vec<_>>()
@@ -610,7 +610,7 @@ fn render_plugin_show(
     let _ = writeln!(
         text,
         "capabilities: {}",
-        plugin.manifest().capabilities.join(", ")
+        plugin.manifest().declared_capabilities().join(", ")
     );
     if let Some(digest) = &plugin.manifest().digest {
         let _ = writeln!(text, "digest: {digest}");
@@ -643,7 +643,7 @@ fn render_plugins_validate(
                 plugin.label(),
                 plugin
                     .manifest()
-                    .targets
+                    .ui_targets()
                     .iter()
                     .map(|target| target.as_str())
                     .collect::<Vec<_>>()
