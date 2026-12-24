@@ -308,8 +308,16 @@ fn plugins_command(args: &[String]) -> ExitCode {
             if !parsed.positional.is_empty() || surface.is_some() {
                 return usage_error("plugins schema takes no arguments");
             }
-            output::out(&automata_plugins::schema::plugin_schema_json());
-            ExitCode::from(OK)
+            match automata_plugins::schema::plugin_schema_json() {
+                Ok(schema) => {
+                    output::out(&schema);
+                    ExitCode::from(OK)
+                }
+                Err(error) => {
+                    output::err(&format!("automata extensions plugins schema: {error}\n"));
+                    ExitCode::from(REFUSED)
+                }
+            }
         }
         other => usage_error(&format!("unknown plugins verb '{other}'")),
     }
