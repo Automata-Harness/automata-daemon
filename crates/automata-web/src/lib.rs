@@ -192,6 +192,7 @@ pub struct WebState {
     step_ms: u64,
     daemon: Option<Arc<DaemonRuntime>>,
     plugins: Arc<automata_plugins::PluginRuntime>,
+    automations: Arc<Mutex<automata_plugins::automation::AutomationEngine>>,
     todo_control: Arc<Mutex<Option<(String, Value)>>>,
     goal_control: Arc<Mutex<Option<(String, Value)>>>,
     url: Arc<Mutex<Option<String>>>,
@@ -227,12 +228,16 @@ impl WebState {
         plugins: Arc<automata_plugins::PluginRuntime>,
     ) -> Self {
         let (updates, _) = broadcast::channel(128);
+        let automations = Arc::new(Mutex::new(
+            automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
+        ));
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
             step_ms,
             daemon: None,
             plugins,
+            automations,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
@@ -243,6 +248,12 @@ impl WebState {
     #[must_use]
     pub fn plugin_runtime(&self) -> Arc<automata_plugins::PluginRuntime> {
         Arc::clone(&self.plugins)
+    }
+
+    /// Shared durable automation engine owned by this backend.
+    #[must_use]
+    pub fn automation_engine(&self) -> Arc<Mutex<automata_plugins::automation::AutomationEngine>> {
+        Arc::clone(&self.automations)
     }
 
     /// Build a backend connected to a real `automatad` daemon for `workspace`.
@@ -263,12 +274,17 @@ impl WebState {
         let (updates, _) = broadcast::channel(128);
         let runtime = DaemonRuntime::start(workspace, binary, trust_record, updates.clone())?;
         let workspace = runtime.workspace().to_path_buf();
+        let plugins = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
+        let automations = Arc::new(Mutex::new(
+            automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
+        ));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
             step_ms: 0,
             daemon: Some(runtime),
-            plugins: Arc::new(automata_plugins::PluginRuntime::load(&workspace)),
+            plugins,
+            automations,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
@@ -297,12 +313,16 @@ impl WebState {
     ) -> Result<Self, String> {
         let (updates, _) = broadcast::channel(128);
         let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
+        let automations = Arc::new(Mutex::new(
+            automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
+        ));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
             step_ms: 0,
             daemon: Some(runtime),
             plugins,
+            automations,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
@@ -507,6 +527,186 @@ impl WebState {
         Ok(next)
     }
 
+    fn apply_automation_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+        kind: &str,
+    ) -> Result<Value, ActionError> {
+        let now = action
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(automata_plugins::automation::current_unix_ms);
+        let budget = action.get("budget_tokens").and_then(Value::as_u64);
+        let id = action.get("id").and_then(Value::as_str).unwrap_or("");
+        let executor = WebAutomationExecutor { web: self.clone() };
+        let detail = {
+            let mut engine = lock(&self.automations);
+            let result: Result<Value, automata_plugins::automation::AutomationError> = match kind {
+                "automation_list" => Ok(engine.snapshot_json(now)),
+                "automation_get" => {
+                    if engine.get(id).is_none() {
+                        Err(automata_plugins::automation::AutomationError::NotFound(
+                            id.to_owned(),
+                        ))
+                    } else {
+                        Ok(engine.snapshot_json(now))
+                    }
+                }
+                "automation_upsert" | "automation_create" => action
+                    .get("automation")
+                    .cloned()
+                    .ok_or_else(|| {
+                        automata_plugins::automation::AutomationError::Invalid(String::from(
+                            "automation is required",
+                        ))
+                    })
+                    .and_then(|raw| {
+                        let mut parsed: automata_plugins::automation::Automation =
+                            serde_json::from_value(raw).map_err(|error| {
+                                automata_plugins::automation::AutomationError::Invalid(
+                                    error.to_string(),
+                                )
+                            })?;
+                        if parsed.created_ms == 0 {
+                            parsed.created_ms = now;
+                        }
+                        parsed.updated_ms = now;
+                        engine
+                            .upsert(parsed)
+                            .map(|saved| json!({"automation": saved}))
+                    }),
+                "automation_delete" => engine.remove(id).map(|removed| json!({"removed": removed})),
+                "automation_enable" => engine
+                    .set_enabled(id, true)
+                    .map(|automation| json!({"automation": automation})),
+                "automation_disable" => engine
+                    .set_enabled(id, false)
+                    .map(|automation| json!({"automation": automation})),
+                "automation_run_now" => engine
+                    .run_now(id, now, &executor, budget)
+                    .map(|report| json!({"report": report})),
+                "automation_tick" => engine
+                    .tick(now, &executor, budget)
+                    .map(|report| json!({"report": report})),
+                "automation_fire_event" => {
+                    let event_id = action.get("event_id").and_then(Value::as_str).unwrap_or("");
+                    let topic = action.get("topic").and_then(Value::as_str).unwrap_or("");
+                    let payload = action.get("payload").cloned().unwrap_or_else(|| json!({}));
+                    engine
+                        .fire_event(event_id, topic, payload, now, &executor, budget)
+                        .map(|report| json!({"report": report}))
+                }
+                "automation_approve" => {
+                    let occurrence_id = action
+                        .get("occurrence")
+                        .or_else(|| action.get("occurrence_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let approve = action
+                        .get("approve")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    engine
+                        .approve_occurrence(occurrence_id, approve)
+                        .map(|occurrence| json!({"occurrence": occurrence}))
+                }
+                "automation_pause" => engine.pause().map(|()| json!({"paused": true})),
+                "automation_resume" => engine.resume().map(|()| json!({"paused": false})),
+                "automation_logs" => Ok(engine.snapshot_json(now)),
+                _ => Err(automata_plugins::automation::AutomationError::Invalid(
+                    format!("unknown automation action {kind}"),
+                )),
+            };
+            result.map_err(automation_action_error)?
+        };
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["automation_command"] = json!({"type": kind});
+        snapshot["automation_result"] = detail;
+        Ok(snapshot)
+    }
+
+    fn execute_automation_action(
+        &self,
+        automation: &automata_plugins::automation::Automation,
+        context: &automata_plugins::automation::AutomationContext,
+    ) -> Result<Value, ActionError> {
+        use automata_plugins::automation::Action;
+        match &automation.action {
+            Action::PluginCommand {
+                id,
+                context: command_context,
+            } => {
+                let (plugin, effects) = self
+                    .plugins
+                    .invoke_command_any(automata_core::Surface::Web, id, command_context.clone())
+                    .map_err(|error| {
+                        ActionError::new("automation_plugin_command_failed", error.to_string())
+                    })?;
+                self.apply_plugin_effects(&effects, automata_core::Surface::Web, 0)?;
+                Ok(json!({
+                    "plugin": plugin,
+                    "command": id,
+                    "effects": effects,
+                    "occurrence": context.occurrence_id,
+                }))
+            }
+            Action::PluginAction {
+                id,
+                context: action_context,
+            } => {
+                let (plugin, effects) = self
+                    .plugins
+                    .invoke_keybinding_any(automata_core::Surface::Web, id, action_context.clone())
+                    .map_err(|error| {
+                        ActionError::new("automation_plugin_action_failed", error.to_string())
+                    })?;
+                self.apply_plugin_effects(&effects, automata_core::Surface::Web, 0)?;
+                Ok(json!({
+                    "plugin": plugin,
+                    "action": id,
+                    "effects": effects,
+                    "occurrence": context.occurrence_id,
+                }))
+            }
+            Action::Prompt {
+                text,
+                session,
+                mode,
+            } => {
+                let mut request = json!({"type": "submit", "text": text, "mode": mode});
+                if let Some(session) = session {
+                    request["session"] = json!(session);
+                }
+                let snapshot = if let Some(daemon) = &self.daemon {
+                    daemon.apply_sync(&request)?
+                } else {
+                    self.submit(&request)?
+                };
+                Ok(json!({
+                    "submitted": true,
+                    "status": snapshot["status"],
+                    "session": snapshot["session"]["id"],
+                    "occurrence": context.occurrence_id,
+                }))
+            }
+            Action::HostEffect { effect } => {
+                self.apply_plugin_effects(
+                    std::slice::from_ref(effect),
+                    automata_core::Surface::Web,
+                    0,
+                )?;
+                Ok(json!({"effect": effect, "occurrence": context.occurrence_id}))
+            }
+        }
+    }
+
     fn attach_plugin_controls(&self, snapshot: &mut Value, surface: automata_core::Surface) {
         let views = self.plugins.surface_plugins(surface);
         if let Some(pane) = views.iter().find_map(|view| view.pane.clone()) {
@@ -541,6 +741,10 @@ impl WebState {
         snapshot["plugin_event_cursor"] = json!(self.plugins.event_cursor());
         snapshot["plugin_interceptors"] = json!(self.plugins.interceptor_registry(None));
         snapshot["plugin_interceptor_metrics"] = json!(self.plugins.interceptor_metrics());
+        if let Ok(engine) = self.automations.try_lock() {
+            snapshot["automations"] =
+                engine.snapshot_json(automata_plugins::automation::current_unix_ms());
+        }
     }
 
     /// Cheap epoch and revision pair for polling clients without a snapshot.
@@ -847,6 +1051,9 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
+        if kind.starts_with("automation_") {
+            return self.apply_automation_action(action, surface, kind);
+        }
         let intercepted_action = match kind {
             "new_session" => Some(self.intercepted_new_session_action(action, surface)?),
             "set_style" => Some(self.intercepted_set_style_action(action, surface)?),
@@ -1392,7 +1599,9 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
-        if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command") {
+        if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command")
+            || kind.starts_with("automation_")
+        {
             return self.apply_sync_for(action, surface);
         }
         if kind == "provider_connect" {
@@ -2232,6 +2441,45 @@ impl State {
     }
 }
 
+struct WebAutomationExecutor {
+    web: WebState,
+}
+
+impl automata_plugins::automation::AutomationExecutor for WebAutomationExecutor {
+    fn execute(
+        &self,
+        automation: &automata_plugins::automation::Automation,
+        context: &automata_plugins::automation::AutomationContext,
+    ) -> Result<automata_plugins::automation::AttemptOutcome, String> {
+        let output = self
+            .web
+            .execute_automation_action(automation, context)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        let tokens_used = if automation.policy.max_tokens_per_run > 0 {
+            automation.policy.max_tokens_per_run
+        } else {
+            0
+        };
+        Ok(automata_plugins::automation::AttemptOutcome {
+            output,
+            tokens_used,
+        })
+    }
+}
+
+fn automation_action_error(error: automata_plugins::automation::AutomationError) -> ActionError {
+    use automata_plugins::automation::AutomationError;
+    match error {
+        AutomationError::Invalid(message) => ActionError::new("automation_invalid", message),
+        AutomationError::NotFound(id) => {
+            ActionError::new("automation_not_found", format!("unknown automation {id}"))
+        }
+        AutomationError::Refused(message) => ActionError::new("automation_refused", message),
+        AutomationError::Storage(message) => ActionError::new("automation_storage", message),
+        AutomationError::Io(error) => ActionError::new("automation_storage", error.to_string()),
+    }
+}
+
 fn default_ui_document() -> Value {
     serde_json::from_str(automata_ui::document::fixtures::RESPONSIVE_PANELS).unwrap_or(Value::Null)
 }
@@ -2670,6 +2918,23 @@ pub async fn serve_state(port: u16, web: WebState) -> std::io::Result<()> {
     } else {
         false
     };
+    if web.is_daemon() {
+        let scheduler = web.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let tick_web = scheduler.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = tick_web.apply_sync_for(
+                        &json!({"type": "automation_tick"}),
+                        automata_core::Surface::Web,
+                    );
+                })
+                .await;
+            }
+        });
+    }
     let result = axum::serve(listener, router(web))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -3809,6 +4074,213 @@ for line in sys.stdin:
             )
             .expect_err("unknown command must be refused");
         assert_eq!(refused.code, "unsupported_plugin_command");
+    }
+
+    #[test]
+    fn automations_persist_schedules_events_approvals_and_plugin_actions() {
+        let workspace = automata_testkit::TempDir::new("web-automations").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let created = web
+            .apply_sync(&json!({
+                "type": "automation_create",
+                "now_ms": 1_000_000_u64,
+                "automation": {
+                    "id": "daily",
+                    "name": "Daily review",
+                    "trigger": {"type": "interval", "seconds": 60},
+                    "action": {
+                        "type": "host_effect",
+                        "effect": {"type": "notify", "text": "daily review"}
+                    },
+                    "catch_up": "all",
+                    "created_ms": 1_000_000_u64
+                }
+            }))
+            .expect("create automation");
+        assert_eq!(created["automation_result"]["automation"]["id"], "daily");
+        let listed = created["automations"]["automations"]
+            .as_array()
+            .expect("automations list");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0]["next_run_ms"].as_u64().unwrap_or(0) > 1_000_000);
+
+        let ticked = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))
+            .expect("tick schedule");
+        assert_eq!(ticked["automation_result"]["report"]["succeeded"], 1);
+        assert_eq!(ticked["automations"]["runs"][0]["status"], "succeeded");
+        assert_eq!(ticked["automations"]["runs"][0]["automation_id"], "daily");
+        let duplicate = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))
+            .expect("duplicate tick");
+        assert_eq!(duplicate["automation_result"]["report"]["succeeded"], 0);
+        let disabled = web
+            .apply_sync(&json!({"type": "automation_disable", "id": "daily"}))
+            .expect("disable automation");
+        assert_eq!(
+            disabled["automation_result"]["automation"]["enabled"],
+            false
+        );
+        let refused = web
+            .apply_sync(&json!({
+                "type": "automation_run_now",
+                "id": "daily",
+                "now_ms": 1_100_000_u64
+            }))
+            .expect_err("disabled automation cannot fire");
+        assert_eq!(refused.code, "automation_refused");
+
+        let event_created = web
+            .apply_sync(&json!({
+                "type": "automation_create",
+                "now_ms": 2_000_000_u64,
+                "automation": {
+                    "id": "ci-failure",
+                    "name": "CI failure prompt",
+                    "trigger": {
+                        "type": "event",
+                        "topic": "tool.completed",
+                        "filters": {"status": "failed"}
+                    },
+                    "action": {
+                        "type": "plugin_command",
+                        "id": "ui-panels.status",
+                        "context": {"tab": "conversation"}
+                    }
+                }
+            }))
+            .expect("create event automation");
+        assert_eq!(
+            event_created["automation_result"]["automation"]["id"],
+            "ci-failure"
+        );
+        let fired = web
+            .apply_sync(&json!({
+                "type": "automation_fire_event",
+                "event_id": "evt-ci-1",
+                "topic": "tool.completed",
+                "payload": {"status": "failed"},
+                "now_ms": 2_100_000_u64
+            }))
+            .expect("fire event automation");
+        assert_eq!(fired["automation_result"]["report"]["succeeded"], 1);
+        assert_eq!(
+            fired["automations"]["runs"][0]["automation_id"],
+            "ci-failure"
+        );
+        let duplicate_event = web
+            .apply_sync(&json!({
+                "type": "automation_fire_event",
+                "event_id": "evt-ci-1",
+                "topic": "tool.completed",
+                "payload": {"status": "failed"},
+                "now_ms": 2_100_000_u64
+            }))
+            .expect("duplicate event");
+        assert_eq!(
+            duplicate_event["automation_result"]["report"]["succeeded"],
+            0
+        );
+
+        web.apply_sync(&json!({
+            "type": "automation_create",
+            "now_ms": 3_000_000_u64,
+            "automation": {
+                "id": "risky",
+                "name": "Risky action",
+                "trigger": {"type": "manual"},
+                "action": {
+                    "type": "host_effect",
+                    "effect": {"type": "notify", "text": "risky"}
+                },
+                "policy": {"requires_approval": true}
+            }
+        }))
+        .expect("create approval automation");
+        let awaiting = web
+            .apply_sync(&json!({
+                "type": "automation_run_now",
+                "id": "risky",
+                "now_ms": 3_100_000_u64
+            }))
+            .expect("awaiting approval");
+        assert_eq!(
+            awaiting["automation_result"]["report"]["awaiting_approval"],
+            1
+        );
+        let pending = awaiting["automations"]["pending_approvals"]
+            .as_array()
+            .expect("pending approvals");
+        assert_eq!(pending.len(), 1);
+        let denied = web
+            .apply_sync(&json!({
+                "type": "automation_approve",
+                "occurrence": pending[0]["id"],
+                "approve": true
+            }))
+            .expect("approve occurrence");
+        assert_eq!(denied["automation_result"]["occurrence"]["approved"], true);
+        let approved_run = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 3_100_000_u64}))
+            .expect("approved tick");
+        assert_eq!(approved_run["automation_result"]["report"]["succeeded"], 1);
+
+        web.apply_sync(&json!({"type": "automation_enable", "id": "daily"}))
+            .expect("enable automation");
+        web.apply_sync(&json!({"type": "automation_pause"}))
+            .expect("pause");
+        let paused = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 3_300_000_u64}))
+            .expect("paused tick");
+        assert_eq!(paused["automation_result"]["report"]["paused"], true);
+        web.apply_sync(&json!({"type": "automation_resume"}))
+            .expect("resume");
+
+        let logs = web
+            .apply_sync(&json!({"type": "automation_logs"}))
+            .expect("automation logs");
+        assert!(logs["automations"]["runs"].as_array().is_some_and(|runs| {
+            runs.iter()
+                .any(|run| run["automation_id"] == "ci-failure" && run["status"] == "succeeded")
+        }));
+        let state_path = workspace
+            .path()
+            .join(".automata/state/automations/state.json");
+        assert!(state_path.is_file(), "automation state persisted");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path)
+                .expect("state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let reopened = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = reopened.snapshot();
+        assert_eq!(
+            snapshot["automations"]["automations"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+        assert!(
+            snapshot["automations"]["runs"]
+                .as_array()
+                .is_some_and(|runs| runs.len() >= 3)
+        );
+        let replay = reopened
+            .apply_sync(&json!({
+                "type": "automation_fire_event",
+                "event_id": "evt-ci-1",
+                "topic": "tool.completed",
+                "payload": {"status": "failed"},
+                "now_ms": 4_000_000_u64
+            }))
+            .expect("replayed event after restart");
+        assert_eq!(replay["automation_result"]["report"]["succeeded"], 0);
     }
 
     #[test]

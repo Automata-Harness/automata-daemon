@@ -125,6 +125,8 @@ struct Snapshot {
     plugin_pane: Option<Value>,
     #[serde(default)]
     plugin_commands: Vec<PluginCommandInfo>,
+    #[serde(default)]
+    automations: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -708,6 +710,48 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
 fn handle_click(window: &Window, action: &str) {
     if let Some(id) = action.strip_prefix("plugin-command:") {
         post_action(json!({"type": "plugin_command", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("automation-toggle:") {
+        let enabled = with_app(|app| {
+            app.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.automations.get("automations"))
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                })
+                .and_then(|item| item.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(false)
+        });
+        let action_type = if enabled {
+            "automation_disable"
+        } else {
+            "automation_enable"
+        };
+        post_action(json!({"type": action_type, "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("automation-run:") {
+        post_action(json!({"type": "automation_run_now", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("automation-approve:") {
+        post_action(json!({"type": "automation_approve", "occurrence": id, "approve": true}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("automation-deny:") {
+        post_action(json!({"type": "automation_approve", "occurrence": id, "approve": false}));
+        return;
+    }
+    if action == "automation-pause" {
+        post_action(json!({"type": "automation_pause"}));
+        return;
+    }
+    if action == "automation-resume" {
+        post_action(json!({"type": "automation_resume"}));
         return;
     }
     if let Some(action) = action.strip_prefix("ui-action:") {
@@ -2141,6 +2185,7 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         ("repl", "REPL"),
         ("run", "Run"),
         ("plugins", "Plugins"),
+        ("automations", "Automations"),
     ];
     let tab_html = tabs.iter().map(|(id, label)| {
         let selected = if *id == tab { "active" } else { "" };
@@ -2150,6 +2195,7 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         "repl" => render_repl_panel(snapshot),
         "run" => render_run_panel(snapshot),
         "plugins" => render_plugins_panel(snapshot),
+        "automations" => render_automations_panel(snapshot),
         _ => render_context_panel(snapshot),
     };
     format!(
@@ -2240,6 +2286,110 @@ fn render_plugins_panel(snapshot: &Snapshot) -> String {
     format!(
         "<div class=\"plugins-panel\"><div class=\"panel-section-label\">Go UI plugins</div>{pane}{plugins}</div>"
     )
+}
+
+fn render_automations_panel(snapshot: &Snapshot) -> String {
+    let automations = snapshot
+        .automations
+        .get("automations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let paused = snapshot
+        .automations
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut html =
+        String::from("<div class=\"automations-panel\" data-testid=\"automations-panel\">");
+    html.push_str(&format!(
+        "<div class=\"panel-section-label\">Durable automations · {}</div>",
+        if paused { "paused" } else { "running" }
+    ));
+    html.push_str(&format!(
+        "<button class=\"mini-button\" data-act=\"{}\" data-testid=\"automation-pause-toggle\">{}</button>",
+        if paused {
+            "automation-resume"
+        } else {
+            "automation-pause"
+        },
+        if paused { "Resume" } else { "Pause" }
+    ));
+    if automations.is_empty() {
+        html.push_str("<p class=\"event-detail\">No automations configured.</p>");
+    }
+    for item in automations {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
+        let enabled = item
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next = item
+            .get("next_run_ms")
+            .and_then(Value::as_u64)
+            .map_or_else(|| String::from("-"), |ms| ms.to_string());
+        let last = item
+            .get("last_run")
+            .and_then(|run| run.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        html.push_str(&format!(
+            "<div class=\"automation-row\" data-testid=\"automation-{id}\"><div><strong>{}</strong><div class=\"event-detail\">{} · {} · next={} · last={}</div></div><div class=\"automation-actions\"><button class=\"mini-button\" data-act=\"automation-run:{}\" data-testid=\"automation-run-{id}\"{}>Run now</button><button class=\"mini-button\" data-act=\"automation-toggle:{}\" data-testid=\"automation-toggle-{id}\">{}</button></div></div>",
+            escape_html(name),
+            escape_html(id),
+            if enabled { "enabled" } else { "disabled" },
+            escape_html(&next),
+            escape_html(last),
+            escape_html(id),
+            if enabled { "" } else { " disabled" },
+            escape_html(id),
+            if enabled { "Disable" } else { "Enable" },
+        ));
+    }
+    let approvals = snapshot
+        .automations
+        .get("pending_approvals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !approvals.is_empty() {
+        html.push_str("<div class=\"panel-section-label\">Pending approvals</div>");
+        for approval in approvals {
+            let occurrence = approval.get("id").and_then(Value::as_str).unwrap_or("");
+            html.push_str(&format!(
+                "<div class=\"automation-approval\" data-testid=\"automation-approval\"><div class=\"event-detail\">{}</div><div class=\"automation-actions\"><button class=\"mini-button\" data-act=\"automation-approve:{}\">Approve</button><button class=\"mini-button\" data-act=\"automation-deny:{}\">Deny</button></div></div>",
+                escape_html(occurrence),
+                escape_html(occurrence),
+                escape_html(occurrence),
+            ));
+        }
+    }
+    let runs = snapshot
+        .automations
+        .get("runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !runs.is_empty() {
+        html.push_str("<div class=\"panel-section-label\">Recent runs</div>");
+        for run in runs.iter().take(8) {
+            let id = run
+                .get("automation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+            let attempts = run.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+            html.push_str(&format!(
+                "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong><div class=\"event-detail\">{} · attempts {}</div></div></div>",
+                escape_html(id),
+                escape_html(status),
+                attempts
+            ));
+        }
+    }
+    html.push_str("</div>");
+    html
 }
 
 fn render_palette(query: &str, index: usize) -> String {

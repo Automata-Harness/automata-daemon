@@ -38,6 +38,7 @@
 
 pub mod addons;
 mod auth;
+pub mod automations;
 pub mod board;
 mod capability;
 pub mod config;
@@ -219,6 +220,12 @@ const VERBS: &[Verb] = &[
         summary: "list, show, validate and migrate standard skills, REPL-Tools and REPL-MCP",
         later: None,
         run: Some(extensions::main),
+    },
+    Verb {
+        name: "automations",
+        summary: "list, create, enable, run and inspect durable automations",
+        later: None,
+        run: Some(automations::main),
     },
     Verb {
         name: "plugins",

@@ -262,6 +262,54 @@ await test('plugin commands run from slash, palette and keybinding with validate
   );
 });
 
+await test('automation inspector manages durable automation rows', async () => {
+  const created = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'automation_create',
+      now_ms: 5000,
+      automation: {
+        id: 'ui-auto',
+        name: 'UI automation',
+        trigger: { type: 'manual' },
+        action: { type: 'host_effect', effect: { type: 'notify', text: 'ui automation ran' } },
+        created_ms: 5000,
+      },
+    }),
+  });
+  assert(created.ok, `automation create failed: ${created.status}`);
+  await fresh('showcase');
+  await page.getByTestId('inspector-tab-automations').click();
+  await page.getByTestId('automation-ui-auto').waitFor();
+  await page.getByTestId('automation-run-ui-auto').click();
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="automation-ui-auto"]')
+        ?.textContent?.includes('last=succeeded') === true,
+  );
+  await page.getByTestId('automation-toggle-ui-auto').click();
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="automation-ui-auto"]')
+        ?.textContent?.includes('disabled') === true,
+  );
+  await page.getByTestId('automation-toggle-ui-auto').click();
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="automation-ui-auto"]')
+        ?.textContent?.includes('enabled') === true,
+  );
+  await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'automation_delete', id: 'ui-auto' }),
+  });
+});
+
 await test('no page overflow and math fits at desktop/tablet/narrow widths', async () => {
   for (const width of [1440, 1280, 1024, 768, 500, 390]) {
     await page.setViewportSize({ width, height: width <= 500 ? 844 : 800 });
