@@ -67,6 +67,7 @@ pub mod selection;
 mod serve;
 mod session;
 pub mod skills;
+pub mod spend;
 mod trust;
 pub mod vault;
 mod workflow;

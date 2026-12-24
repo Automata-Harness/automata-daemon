@@ -206,6 +206,56 @@ fn events(root: &Path, session: &str) -> Result<Vec<Event>, Box<dyn std::error::
     Ok(store.read_all()?)
 }
 
+/// Assert one allowed live run recorded both spend decisions and its grants.
+fn assert_allowed_spend_audit(
+    root: &Path,
+    port: u16,
+    output: &Output,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let log = events(root, "headless")?;
+    let asked: Vec<(String, String)> = log
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::PermissionAsked { tool, reason, .. } => Some((tool.clone(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        vec![
+            (String::from("model.call"), String::from("mock-model")),
+            (
+                String::from("net.http"),
+                format!("http://127.0.0.1:{port}/v1"),
+            ),
+        ],
+        "the allowed live call audits both spend decisions before the wire"
+    );
+    let answered: Vec<bool> = log
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::PermissionAnswered { allowed, .. } => Some(*allowed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, vec![true, true], "both spend answers were allow");
+    assert!(
+        !log.iter()
+            .any(|event| matches!(event.payload, Payload::ErrorRecorded { .. })),
+        "an allowed call records no refusal"
+    );
+    let digest = stdout(output);
+    assert!(
+        digest.contains("allow    model.call:*"),
+        "the digest names the model grant: {digest}"
+    );
+    assert!(
+        digest.contains(&format!("allow    net.http:http://127.0.0.1:{port}/v1")),
+        "the digest names the endpoint grant: {digest}"
+    );
+    Ok(())
+}
+
 /// Every regular file under `root`, recursively, in path order.
 ///
 /// Reading the whole session directory rather than only the event log is the
@@ -1233,6 +1283,90 @@ fn run_in_root_env(
     run_in_with_launcher_env(root, &all, &launcher, env)
 }
 
+/// The endpoint base URL the fixture configured for the provider.
+fn fixture_base_url(root: &Path, provider: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = root
+        .join("config-home")
+        .join(WORKSPACE_MARKER)
+        .join("config.toml");
+    let text = std::fs::read_to_string(&path)?;
+    let header = format!("[providers.catalog.{provider}]");
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line == header;
+            continue;
+        }
+        if inside && let Some(rest) = line.strip_prefix("base_url") {
+            let (_, value) = rest.split_once('=').ok_or("malformed base_url")?;
+            return Ok(value.trim().trim_matches('"').to_owned());
+        }
+    }
+    Err(format!("fixture config has no base_url for {provider}").into())
+}
+
+/// The provider named by --provider in args, defaulting to the CLI mock.
+fn provider_of<'a>(args: &[&'a str]) -> &'a str {
+    args.windows(2)
+        .find(|pair| pair[0] == "--provider")
+        .map_or("mock", |pair| pair[1])
+}
+
+/// Explicit spend grants for a live fixture endpoint.
+///
+/// The headless default denies model.call and net.http, so a test that
+/// expects a request to reach its listener grants exactly the model action and
+/// the configured endpoint. Tests that prove a refusal keep the ungranted path.
+fn live_grants(root: &Path, args: &[&str]) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let provider = provider_of(args);
+    let base_url = fixture_base_url(root, provider)?;
+    let target = automata_net::Target::parse(&base_url)?;
+    Ok((
+        String::from("model.call:*"),
+        format!("net.http:{}", target.resource()),
+    ))
+}
+
+/// Run a live fixture with the explicit spend grants it needs.
+fn run_live_in_root(root: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+    run_live_in_root_env(root, args, &[])
+}
+
+/// The same, with test-owned environment variables.
+fn run_live_in_root_env(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let (model_grant, net_grant) = live_grants(root, args)?;
+    let mut all: Vec<&str> = args.to_vec();
+    all.extend(["--allow", &model_grant, "--allow", &net_grant]);
+    run_in_root_env(root, &all, env)
+}
+
+/// Run a live fixture through a named launcher with its spend grants.
+fn run_live_in_with_launcher(
+    root: &Path,
+    args: &[&str],
+    launcher: &Path,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    run_live_in_with_launcher_env(root, args, launcher, &[])
+}
+
+/// The same, with test-owned environment variables.
+fn run_live_in_with_launcher_env(
+    root: &Path,
+    args: &[&str],
+    launcher: &Path,
+    env: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let (model_grant, net_grant) = live_grants(root, args)?;
+    let mut all: Vec<&str> = args.to_vec();
+    all.extend(["--allow", &model_grant, "--allow", &net_grant]);
+    run_in_with_launcher_env(root, &all, launcher, env)
+}
+
 #[test]
 fn the_log_a_headless_run_writes_replays_identically() -> Result<(), Box<dyn std::error::Error>> {
     let root = fixture("run-replay")?;
@@ -1382,7 +1516,7 @@ fn a_run_reaches_a_loopback_listener_through_automata_net() -> Result<(), Box<dy
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
     credential_at(&root, "llama", LIVE_KEY)?;
-    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
     assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
     assert!(
         !stderr(&output).contains(LIVE_KEY) && !stdout(&output).contains(LIVE_KEY),
@@ -1439,6 +1573,7 @@ fn a_run_reaches_a_loopback_listener_through_automata_net() -> Result<(), Box<dy
     let artifact = runs[0].join("body-0.bin");
     assert!(artifact.exists(), "{} must exist", artifact.display());
     assert_eq!(std::fs::read(&artifact)?, LISTENER_ANSWER.as_bytes());
+    assert_allowed_spend_audit(&root, port, &output)?;
     Ok(())
 }
 
@@ -1466,7 +1601,7 @@ fn a_live_run_records_the_credential_use_and_never_its_value()
         "the fixture did not plant the credential the audit is about"
     );
 
-    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
     assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
     server
         .join()
@@ -1601,7 +1736,7 @@ fn a_run_does_not_follow_a_body_link_a_cell_plants() -> Result<(), Box<dyn std::
         &["llama"],
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
-    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
     assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
     server
         .join()
@@ -1643,7 +1778,7 @@ fn two_runs_in_one_session_keep_two_artifact_sets() -> Result<(), Box<dyn std::e
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
     for task in ["the first task", "the second task"] {
-        let output = run_in_root(&root, &["run", task, "--provider", "llama"])?;
+        let output = run_live_in_root(&root, &["run", task, "--provider", "llama"])?;
         assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
     }
     server
@@ -1695,7 +1830,7 @@ fn the_next_run_collects_the_oldest_artifact_sets() -> Result<(), Box<dyn std::e
         )?;
     }
 
-    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
     assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
     server
         .join()
@@ -1754,12 +1889,12 @@ fn a_second_live_run_is_refused_and_the_first_set_survives()
     )?;
     let live_root = root.path().to_path_buf();
     let first = std::thread::spawn(move || {
-        run_in_root(&live_root, &["run", "the live run", "--provider", "llama"])
+        run_live_in_root(&live_root, &["run", "the live run", "--provider", "llama"])
             .map_err(|error| error.to_string())
     });
     request_seen.recv_timeout(Duration::from_secs(20))?;
 
-    let second = run_in_root(&root, &["run", "the refused run", "--provider", "llama"])?;
+    let second = run_live_in_root(&root, &["run", "the refused run", "--provider", "llama"])?;
     assert_eq!(code(&second)?, 2, "stdout: {}", stdout(&second));
     let message = stderr(&second);
     assert!(message.contains("the session is busy"), "{message}");
@@ -1880,7 +2015,7 @@ fn a_run_does_not_write_the_result_through_a_renamed_cell_directory()
         &["llama"],
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
-    let output = run_in_root(
+    let output = run_live_in_root(
         &root,
         &["run", "return a large value", "--provider", "llama"],
     )?;
@@ -1948,7 +2083,7 @@ fn a_cell_through_automata_run_is_refused_a_path_outside_the_grants()
     credential_at(&root, "llama", LIVE_KEY)?;
     let launcher = real_launcher()?;
     let root_text = root.to_string_lossy().into_owned();
-    let output = run_in_with_launcher(
+    let output = run_live_in_with_launcher(
         &root,
         &[
             "run",
@@ -2023,7 +2158,7 @@ fn a_trusted_global_skill_is_imported_by_a_real_cell() -> Result<(), Box<dyn std
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
     credential_at(&root, "llama", LIVE_KEY)?;
-    let output = run_in_root(&root, &["run", "use the skill", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "use the skill", "--provider", "llama"])?;
 
     let digest = stdout(&output);
     assert_eq!(
@@ -2073,7 +2208,7 @@ fn a_global_skill_named_audit_is_refused_and_the_runtime_handle_remains()
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
     credential_at(&root, "llama", LIVE_KEY)?;
-    let output = run_in_root(&root, &["run", "use audit", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "use audit", "--provider", "llama"])?;
 
     let digest = stdout(&output);
     let errors = stderr(&output);
@@ -2139,7 +2274,7 @@ handle.wait()
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
     credential_at(&root, "llama", LIVE_KEY)?;
-    let output = run_in_root(&root, &["run", "plant a module", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "plant a module", "--provider", "llama"])?;
 
     let digest = stdout(&output);
     assert_eq!(
@@ -2201,7 +2336,7 @@ handle.wait()
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
     credential_at(&root, "llama", LIVE_KEY)?;
-    let first = run_in_root_env(
+    let first = run_live_in_root_env(
         &root,
         &["run", "plant a module", "--provider", "llama"],
         &[("XDG_STATE_HOME", &state_text)],
@@ -2234,7 +2369,7 @@ handle.wait()
         &["llama"],
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
-    let second = run_in_root_env(
+    let second = run_live_in_root_env(
         &root,
         &["run", "use the plant", "--provider", "llama"],
         &[("XDG_STATE_HOME", &state_text)],
@@ -2299,7 +2434,7 @@ handle.tail()"#,
     credential_at(&root, "llama", LIVE_KEY)?;
     let launcher = real_launcher()?;
     let root_text = root.to_string_lossy().into_owned();
-    let output = run_in_with_launcher_env(
+    let output = run_live_in_with_launcher_env(
         &root,
         &[
             "run",
@@ -2409,7 +2544,7 @@ fn production_skill_a_headless_run_refuses_skill_call() -> Result<(), Box<dyn st
     let state_text = state.path().to_string_lossy().into_owned();
     let pin = state.path().join("pin");
     let pin_text = pin.to_string_lossy().into_owned();
-    let output = run_in_root_env(
+    let output = run_live_in_root_env(
         &root,
         &["run", "use the skill", "--provider", "llama"],
         &[
@@ -2540,6 +2675,102 @@ fn a_launcher_that_refuses_stops_the_run_with_its_own_reason()
 }
 
 #[test]
+fn a_live_run_without_a_spend_grant_refuses_before_the_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The default headless policy denies model.call and net.http. A live
+    // provider with no grant must stop before the adapter builds a request:
+    // the typed refusal names both actions and their remediation hints, no
+    // socket opens, and the session log records the question and answer
+    // without a credential or prompt leak.
+    let root = TempDir::new("run-spend-default-deny")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    configure_at(
+        &root,
+        "llama",
+        "local",
+        &["llama"],
+        Some(&format!("http://127.0.0.1:{port}/v1")),
+    )?;
+    credential_at(&root, "llama", LIVE_KEY)?;
+    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    assert_eq!(
+        code(&output)?,
+        2,
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let message = stderr(&output);
+    assert!(
+        message.contains("permission.denied"),
+        "the refusal carries the typed code: {message}"
+    );
+    assert!(
+        message.contains("--allow model.call:*"),
+        "the refusal names the model grant: {message}"
+    );
+    assert!(
+        message.contains("--allow net.http:http://127.0.0.1:"),
+        "the refusal names the endpoint grant: {message}"
+    );
+    assert!(
+        !message.contains(LIVE_KEY),
+        "the credential must not reach the refusal: {message}"
+    );
+    assert!(
+        !message.contains("say hi"),
+        "the task must not reach the refusal: {message}"
+    );
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => return Err(format!("a denied run opened a socket: {other:?}").into()),
+    }
+    let log = events(&root, "headless")?;
+    let kinds: Vec<&str> = log.iter().map(Event::kind).collect();
+    assert!(kinds.contains(&"permission.asked"), "{kinds:?}");
+    assert!(kinds.contains(&"permission.answered"), "{kinds:?}");
+    assert!(kinds.contains(&"error.recorded"), "{kinds:?}");
+    let asked = log
+        .iter()
+        .find_map(|event| match &event.payload {
+            Payload::PermissionAsked { tool, reason, .. } => Some((tool.as_str(), reason.as_str())),
+            _ => None,
+        })
+        .ok_or("no permission asked event")?;
+    assert_eq!(asked.0, "model.call");
+    assert_eq!(asked.1, "mock-model");
+    let recorded = log
+        .iter()
+        .find_map(|event| match &event.payload {
+            Payload::ErrorRecorded { code, .. } => Some(code.as_str()),
+            _ => None,
+        })
+        .ok_or("no error recorded event")?;
+    assert_eq!(recorded, "permission.denied");
+    for event in &log {
+        let text = format!("{event:?}");
+        assert!(
+            !text.contains(LIVE_KEY),
+            "a log event leaked the credential: {text}"
+        );
+        if matches!(
+            event.payload,
+            Payload::PermissionAsked { .. }
+                | Payload::PermissionAnswered { .. }
+                | Payload::ErrorRecorded { .. }
+        ) {
+            assert!(
+                !text.contains("say hi"),
+                "a spend audit event leaked the prompt: {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_run_refuses_a_private_address_by_name_before_the_socket()
 -> Result<(), Box<dyn std::error::Error>> {
     // An address literal on a private range: the refusal is the client's own,
@@ -2553,7 +2784,7 @@ fn a_run_refuses_a_private_address_by_name_before_the_socket()
         Some("http://10.0.0.42:8080/v1"),
     )?;
     credential_at(&root, "llama", LIVE_KEY)?;
-    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
     assert_eq!(code(&output)?, 2, "stdout: {}", stdout(&output));
     let message = stderr(&output);
     assert!(
@@ -2633,7 +2864,7 @@ fn a_local_provider_without_a_credential_runs_without_an_auth_header()
         &["llama"],
         Some(&format!("http://127.0.0.1:{port}/v1")),
     )?;
-    let output = run_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
+    let output = run_live_in_root(&root, &["run", "say hi", "--provider", "llama"])?;
     assert_eq!(code(&output)?, 0, "stderr: {}", stderr(&output));
     assert!(
         stdout(&output).contains("said     hello from the listener"),

@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use automata_config::{ConfigError, CostTier, Effective, Layers, Network, ProviderEntry, resolve};
+use automata_permissions::Action;
 use automata_provider::conformance::{self, Verdict};
 use automata_provider::discovery::{
     Fact, FactSource, ModelDeclaration, ModelProfile, ModelStore, PROBE_VERSION, ProbeOptions,
@@ -46,6 +47,7 @@ use automata_provider::discovery::{
 use automata_provider::{AdapterKind, Field, NetTransport, NetworkMode, Protocol, Quirks};
 use automata_routing::{Catalog, Criteria, RouteError};
 use automata_secrets::Broker;
+use automata_tools::fs::Workspace;
 
 use crate::options::Options;
 use crate::output;
@@ -796,6 +798,57 @@ struct DiscoveryEndpoint {
     provider_entry: ProviderEntry,
 }
 
+/// The workspace permission broker a live models verb answers against.
+///
+/// The policies are the same layered tables `permissions explain` uses, so a
+/// grant or denial in config is the answer here too. There is no interactive
+/// client: an `ask` settles to `permission.ask_timeout` rather than a silent allow.
+fn action_workspace(
+    invocation: &ActionArgs,
+    layers: &Layers,
+    resolved: &automata_config::Resolved,
+) -> Result<Workspace, String> {
+    let mut workspace = Workspace::open(&invocation.options.root)
+        .map_err(|refusal| format!("the workspace root: {refusal}"))?;
+    let policies =
+        automata_config::policies(resolved, layers).map_err(|error| error.to_string())?;
+    for policy in policies {
+        workspace = workspace.with_policy(policy);
+    }
+    workspace = workspace.with_network_allow(resolved.config().network.allow.clone());
+    Ok(workspace)
+}
+
+/// Refuse a discovery request when the endpoint is not allowed by policy.
+fn authorize_discovery_net(
+    workspace: &Workspace,
+    base_url: &str,
+    verb: &str,
+) -> Result<(), String> {
+    let target = automata_net::Target::parse(base_url).map_err(|error| error.to_string())?;
+    let resource = target.resource().to_string();
+    workspace
+        .authorize_action(Action::NetHttp, &resource)
+        .map_err(|refusal| {
+            format!(
+                "{verb}: net.http {resource} refused: {}; add a permissions allow rule for net.http:{resource}",
+                refusal.message()
+            )
+        })
+}
+
+/// Refuse a billable probe when the model is not allowed by policy.
+fn authorize_model_call(workspace: &Workspace, model: &str) -> Result<(), String> {
+    workspace
+        .authorize_action(Action::ModelCall, model)
+        .map_err(|refusal| {
+            format!(
+                "model.call {model} refused: {}; add a permissions allow rule for model.call:{model}",
+                refusal.message()
+            )
+        })
+}
+
 fn open_endpoint(
     resolved: &automata_config::Resolved,
     provider: &str,
@@ -1123,6 +1176,19 @@ pub fn discover_main(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let workspace = match action_workspace(&invocation, &layers, &resolved) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            output::err(&format!("automata models discover: {error}\n"));
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) =
+        authorize_discovery_net(&workspace, &endpoint.base_url, "automata models discover")
+    {
+        output::err(&format!("{error}\n"));
+        return ExitCode::from(1);
+    }
     let store = match action_store(&invocation) {
         Ok(store) => store,
         Err(error) => {
@@ -1140,6 +1206,12 @@ pub fn discover_main(args: &[String]) -> ExitCode {
     };
     if invocation.all {
         for declaration in &mut declarations {
+            if let Err(error) =
+                authorize_discovery_net(&workspace, &endpoint.base_url, "automata models discover")
+            {
+                output::err(&format!("{error}\n"));
+                return ExitCode::from(1);
+            }
             if let Ok(detail) = fetch_model(
                 &endpoint.transport,
                 &endpoint.base_url,
@@ -1215,6 +1287,19 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let workspace = match action_workspace(&invocation, &layers, &resolved) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            output::err(&format!("automata models probe: {error}\n"));
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) =
+        authorize_discovery_net(&workspace, &endpoint.base_url, "automata models probe")
+    {
+        output::err(&format!("{error}\n"));
+        return ExitCode::from(1);
+    }
     let store = match action_store(&invocation) {
         Ok(store) => store,
         Err(error) => {
@@ -1289,6 +1374,18 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             && profile.is_current()
         {
             output::out(&profile_report(&profile, config));
+            continue;
+        }
+        if let Err(error) = authorize_model_call(&workspace, target) {
+            output::err(&format!("automata models probe: {target}: {error}\n"));
+            failed += 1;
+            continue;
+        }
+        if let Err(error) =
+            authorize_discovery_net(&workspace, &endpoint.base_url, "automata models probe")
+        {
+            output::err(&format!("automata models probe: {target}: {error}\n"));
+            failed += 1;
             continue;
         }
         match probe_model(
@@ -1659,6 +1756,43 @@ mod tests {
             project: None,
             flags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn live_discovery_and_probe_refuse_without_a_permission_grant() -> Fallible {
+        let root = automata_testkit::TempDir::new("models-live-gate")?;
+        configure(&root, "llama", "local", &["llama"])?;
+        let args = [
+            String::from("--root"),
+            root.path().to_string_lossy().into_owned(),
+            String::from("llama"),
+        ];
+        let invocation = super::parse_action(&args, true)?;
+        let layers = super::action_layers(&invocation);
+        let resolved = automata_config::resolve(&layers)?;
+        let workspace = super::action_workspace(&invocation, &layers, &resolved)?;
+        for refused in [
+            super::authorize_discovery_net(&workspace, "https://example.test/v1", "probe"),
+            super::authorize_model_call(&workspace, "m"),
+        ] {
+            let message = refused.err().ok_or("default policy must refuse")?;
+            assert!(
+                message.contains("permission.denied") || message.contains("denied"),
+                "{message}"
+            );
+            assert!(message.contains("allow rule"), "{message}");
+        }
+        std::fs::write(
+            root.path().join(WORKSPACE_MARKER).join("permissions.toml"),
+            "[permissions]\nallow = [\"net.http:https://example.test:443/v1\", \"model.call:*\"]\n",
+        )?;
+        let layers = super::action_layers(&invocation);
+        let resolved = automata_config::resolve(&layers)?;
+        let workspace = super::action_workspace(&invocation, &layers, &resolved)?;
+        super::authorize_discovery_net(&workspace, "https://example.test/v1", "probe")
+            .map_err(std::io::Error::other)?;
+        super::authorize_model_call(&workspace, "m").map_err(std::io::Error::other)?;
+        Ok(())
     }
 
     #[test]

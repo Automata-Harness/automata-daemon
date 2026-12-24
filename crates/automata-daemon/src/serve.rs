@@ -785,12 +785,13 @@ fn served_provider(
             || admitted.capability(),
             |profile| profile.capability_over(admitted.capability()),
         );
-        return Some((
-            Arc::new(Routed::with_capability(
-                &admitted, net, base_url, model, capability,
-            )),
-            model.to_owned(),
+        let routed = Arc::new(Routed::with_capability(
+            &admitted, net, base_url, model, capability,
         ));
+        let marked: Arc<dyn Provider + Send + Sync> = Arc::new(
+            automata_cli::spend::LiveProvider::new(routed, name.to_owned(), base_url.to_owned()),
+        );
+        return Some((marked, model.to_owned()));
     }
     None
 }

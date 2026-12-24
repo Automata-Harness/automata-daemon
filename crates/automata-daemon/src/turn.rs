@@ -4078,7 +4078,8 @@ fn format_default_title(workspace: &Path, topic: &str, now_ms: u64) -> String {
 /// deterministic prompt-word topic so the placeholder never stays stuck.
 #[allow(clippy::too_many_arguments)]
 fn generate_first_prompt_title(
-    provider: Arc<dyn Provider + Send + Sync>,
+    provider: Option<Arc<dyn Provider + Send + Sync>>,
+    budget: Option<(Arc<Ledger>, Attribution)>,
     model: String,
     session: SessionId,
     prompt: String,
@@ -4091,7 +4092,21 @@ fn generate_first_prompt_title(
     let _ = thread::Builder::new()
         .name(format!("automatad-title-{session}"))
         .spawn(move || {
-            let (topic, source) = match generate_model_topic(&*provider, &model, &prompt) {
+            let generated = match (provider, budget) {
+                (Some(provider), Some((ledger, who))) => match ledger.reserve(who, ONE_TURN) {
+                    Ok(reservation) => {
+                        let result = generate_model_topic(&*provider, &model, &prompt);
+                        let _ = ledger.release(reservation);
+                        result
+                    }
+                    Err(error) => Err(format!("the budget refused: {error}")),
+                },
+                (Some(provider), None) => generate_model_topic(&*provider, &model, &prompt),
+                (None, _) => Err(String::from(
+                    "no gated provider could be built from the endpoint metadata",
+                )),
+            };
+            let (topic, source) = match generated {
                 Ok(topic) => (topic, "model"),
                 Err(error) => {
                     eprintln!("automatad: session topic generation fell back: {error}");
@@ -4514,8 +4529,38 @@ impl Backend for Registry {
             })
         };
         if title_claimed {
+            let live_topic = provider.requires_spend_gate();
+            let topic_provider: Option<Arc<dyn Provider + Send + Sync>> = if live_topic {
+                let metadata = provider
+                    .spend_endpoint()
+                    .map(|(name, url)| (name.to_owned(), url.to_owned()));
+                match (metadata, permission_workspace(&self.root, &self.layers)) {
+                    (Some((name, base_url)), Ok(workspace)) => {
+                        let sink_publisher = Arc::clone(&publisher);
+                        let sink_session = params.session;
+                        let gate = automata_cli::spend::SpendGate::new(workspace, name, base_url)
+                            .with_sink(Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
+                                let data =
+                                    serde_json::from_str(&audit.to_json()).unwrap_or(Value::Null);
+                                let _ = sink_publisher.publish(
+                                    PendingEvent::session(sink_session, "spend.checked")
+                                        .with_data(data),
+                                );
+                            }));
+                        Some(Arc::new(automata_cli::spend::GatedProvider::new(
+                            Arc::clone(&provider),
+                            gate,
+                        )))
+                    }
+                    _ => None,
+                }
+            } else {
+                Some(Arc::clone(&provider))
+            };
+            let topic_budget = live_topic.then(|| (Arc::clone(&self.ledger), who.clone()));
             generate_first_prompt_title(
-                Arc::clone(&provider),
+                topic_provider,
+                topic_budget,
                 model_name.clone(),
                 params.session,
                 params.text.clone(),
@@ -5177,7 +5222,7 @@ impl Backend for Registry {
                     round_queue: None,
                     control: Arc::new(HarnessControl::new()),
                 };
-                let Some((tools, _skills)) =
+                let Some((tools, _skills, _workspace)) =
                     start_run_tools(&interpreter, &events, &wakes, &runs, &kernel, &tooling)
                 else {
                     return;
@@ -8217,7 +8262,7 @@ fn start_run_tools(
     runs: &Shared<BTreeMap<RunId, RunRow>>,
     kernel: &Arc<Mutex<Option<CancelHandle>>>,
     tooling: &RunTooling,
-) -> Option<(RunTools, Option<PreparedOverlays>)> {
+) -> Option<(RunTools, Option<PreparedOverlays>, Workspace)> {
     let workspace = match interpreter.ensure_ready(true) {
         Ok(workspace) => workspace,
         Err(error) => {
@@ -8235,7 +8280,7 @@ fn start_run_tools(
         wakes,
         tooling,
     ) {
-        Ok(tools) => Some((tools, None)),
+        Ok((tools, workspace)) => Some((tools, None, workspace)),
         Err(error) => {
             fail_run(
                 events,
@@ -8737,7 +8782,7 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     input
         .events
         .emit("run.started", serde_json::json!({"run": run.to_string()}));
-    let Some((tools, _skills)) = start_run_tools(
+    let Some((tools, _skills, workspace)) = start_run_tools(
         &input.interpreter,
         &input.events,
         &input.wakes,
@@ -8784,8 +8829,39 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     .with_module_prompts(module_prompts);
     let counts = Mutex::new(Counts::default());
     let sink = RunSink::new(input.events.clone(), &counts);
+    let provider: Arc<dyn Provider + Send + Sync> = if input.provider.requires_spend_gate() {
+        let Some((provider_name, base_url)) = input.provider.spend_endpoint() else {
+            fail_run(
+                &input.events,
+                &input.runs,
+                &input.wakes,
+                ErrorCode::ProviderNotAdmitted,
+                "live provider has no pre-spend endpoint metadata",
+            );
+            return abandon_launch(input);
+        };
+        let events = input.events.clone();
+        let sink = Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
+            events.emit(
+                "spend.checked",
+                serde_json::from_str(&audit.to_json()).unwrap_or(serde_json::Value::Null),
+            );
+        });
+        let gate = automata_cli::spend::SpendGate::new(
+            workspace,
+            provider_name.to_owned(),
+            base_url.to_owned(),
+        )
+        .with_sink(sink);
+        Arc::new(automata_cli::spend::GatedProvider::new(
+            Arc::clone(&input.provider),
+            gate,
+        ))
+    } else {
+        Arc::clone(&input.provider)
+    };
     let agent = Agent::new(
-        &*input.provider,
+        &*provider,
         &input.ledger,
         &*input.clock,
         input.who.clone(),
@@ -9986,7 +10062,7 @@ impl RunTools {
         events: RunEvents,
         wakes: &Arc<WakeSink>,
         tooling: &RunTooling,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Workspace), String> {
         let ask_handle =
             tooling
                 .asks
@@ -10039,22 +10115,25 @@ impl RunTools {
                 }),
             );
         }
-        Ok(Self {
-            kernel,
-            bridge: RefCell::new(bridge),
-            module_prompts,
-            events,
-            wakes: Arc::clone(wakes),
-            definitions,
-            cells: RefCell::new(Vec::new()),
-            cell_timeout: tooling.cell_timeout,
-            clock: tooling.clock,
-            ask: Some(ask_handle),
-            injected: Arc::clone(&tooling.injected),
-            round_queue: tooling.round_queue.clone(),
-            control: Arc::clone(&tooling.control),
-            cancel: tooling.cancel.clone(),
-        })
+        Ok((
+            Self {
+                kernel,
+                bridge: RefCell::new(bridge),
+                module_prompts,
+                events,
+                wakes: Arc::clone(wakes),
+                definitions,
+                cells: RefCell::new(Vec::new()),
+                cell_timeout: tooling.cell_timeout,
+                clock: tooling.clock,
+                ask: Some(ask_handle),
+                injected: Arc::clone(&tooling.injected),
+                round_queue: tooling.round_queue.clone(),
+                control: Arc::clone(&tooling.control),
+                cancel: tooling.cancel.clone(),
+            },
+            workspace,
+        ))
     }
 
     /// The prompts of the REPL modules bound to this run.
@@ -19738,6 +19817,74 @@ job.wait()"#;
             refusal_code(refused)?,
             automata_proto::error::Code::ProviderNotAdmitted,
             "a daemon with no provider says so before minting a run id"
+        );
+        acceptor.join().map_err(|_| "the accept thread panicked")?;
+        cleanup(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_prompt_without_a_spend_grant_sends_nothing_and_falls_back()
+    -> Result<(), Box<dyn Error>> {
+        let directory = scratch("live-spend-default-deny")?;
+        let workspace = directory.join("workspace");
+        fs::create_dir(&workspace)?;
+        let socket = socket_in(&directory);
+        let script = scripted(vec![answer("this body must never be sent")]);
+        let transport = Arc::clone(&script.transport);
+        let live: Arc<dyn Provider + Send + Sync> =
+            Arc::new(automata_cli::spend::LiveProvider::new(
+                script.provider,
+                "live-test",
+                "https://api.example/v1",
+            ));
+        let backend = running_over(&workspace, live, default_ledger())?;
+        let acceptor = listen(&socket, backend, 2)?;
+        let mut alice = connect(&socket)?;
+        hello(&mut alice)?;
+        let mut bob = connect(&socket)?;
+        hello(&mut bob)?;
+        subscribe(&mut bob, None)?;
+        let created: SessionCreated = alice.call(
+            Method::SessionCreate,
+            &SessionCreate {
+                title: Some("New session".to_owned()),
+                agent: None,
+            },
+        )?;
+        let _accepted: PromptAccepted = alice.call(
+            Method::SessionPrompt,
+            &SessionPrompt {
+                session: created.session,
+                text: "say hi".to_owned(),
+            },
+        )?;
+        let events = read_until(&mut bob, 60, |events| {
+            events.iter().any(|event| event.kind == "run.finished")
+                && events.iter().any(|event| event.kind == "session.renamed")
+        })?;
+        assert_eq!(
+            transport.sends(),
+            0,
+            "a denied live call or title probe opened the transport"
+        );
+        let error = event(&events, "error.recorded")?;
+        assert_eq!(data(error, "code", "error.recorded")?, "permission.denied");
+        let checked = events
+            .iter()
+            .find_map(|event| (event.kind == "spend.checked").then(|| event.data.clone()))
+            .ok_or("no spend.checked audit event")?;
+        assert_eq!(checked["action"], "model.call");
+        assert_eq!(checked["decision"], "deny");
+        assert_eq!(checked["code"], "permission.denied");
+        let renamed = event(&events, "session.renamed")?;
+        assert_eq!(data(renamed, "source", "session.renamed")?, "fallback");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == "model_call.started"),
+            "a denied run started no model call: {:?}",
+            kinds(&events)
         );
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);

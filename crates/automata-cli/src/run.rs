@@ -188,17 +188,17 @@
 //! naming the host. `docs/providers.md` says the same thing about the two
 //! transports.
 //!
-//! # The permission the run does not ask
+//! # The permission every live call asks
 //!
 //! A live turn is an outbound provider request, and `docs/permissions.md`
-//! classifies that as `model.call` under the `spend` class, whose default is
-//! `deny`. This verb does not consult the permission broker before the request:
-//! the admission decision above is a provider rule, not a permission, and a run
-//! against an admitted provider sends without a `model.call` rule. That gap
-//! predates this item and closing it is a change to the permission surface
-//! rather than to the transport, so it is stated here rather than wired
-//! halfway: a reader looking for the request should not have to infer that the
-//! default was never asked.
+//! classifies that as `model.call` under the `spend` class (default `deny`)
+//! plus `net.http` for the endpoint. Every live provider is wrapped in the
+//! pre-spend gate (`crate::spend`) before the agent loop can call it: the gate
+//! asks the same workspace broker for `model.call` and `net.http` before the
+//! adapter builds a request. A missing grant, a denied rule or an `ask` with no
+//! client is a typed `Error::Denied` with remediation and an audited
+//! `permission.asked`/`permission.answered` pair; the request never leaves and
+//! the budget reservation is released. The scripted mock path is unchanged.
 //!
 //! # The capability policy the run declares
 //!
@@ -2425,13 +2425,24 @@ fn execute(
             || route.admitted.capability(),
             |profile| profile.capability_over(route.admitted.capability()),
         );
-    let provider: Arc<dyn Provider + Send + Sync> = Arc::new(Routed::with_capability(
+    // The operator's grants, from the command line only. No workspace file is
+    // read for them (see `headless_policy`): the run's own report names each
+    // one, so a grant is never silent.
+    let workspace = crate::capability::workspace_with_allow(&invocation.root, &invocation.allow)?;
+    let inner: Arc<dyn Provider + Send + Sync> = Arc::new(Routed::with_capability(
         &route.admitted,
         live.transport,
-        base_url,
+        base_url.clone(),
         start.model,
         capability,
     ));
+    let spend_gate = (route.admitted.kind != AdapterKind::Mock).then(|| {
+        crate::spend::SpendGate::new(workspace.clone(), route.admitted.name.clone(), base_url)
+    });
+    let provider: Arc<dyn Provider + Send + Sync> = match spend_gate.clone() {
+        Some(gate) => Arc::new(crate::spend::GatedProvider::new(inner, gate)),
+        None => inner,
+    };
     let ledger: Arc<Ledger> = Arc::new(Ledger::new(
         PoolConfig::new(u64::from(invocation.turns), automata_agent::ONE_TURN)
             .map_err(|error| RunError::Budget(error.to_string()))?,
@@ -2455,10 +2466,6 @@ fn execute(
     // reach are also the names a skill may not take, and a policy the broker
     // cannot read must refuse the run rather than leave an interpreter running
     // with no host behind it.
-    // The operator's grants, from the command line only. No workspace file is
-    // read for them (see `headless_policy`): the run's own report names each
-    // one, so a grant is never silent.
-    let workspace = crate::capability::workspace_with_allow(&invocation.root, &invocation.allow)?;
     // The reserved names are the bridge's own schemas, so the catalog's
     // collision check is asked of a bridge over this workspace. That bridge is
     // not the one the cells answer through: `spawn_kernel` installs the skills
@@ -2522,7 +2529,23 @@ fn execute(
 
     let outcome = agent.run(&mut conversation);
     tools.shutdown();
-    let run = outcome.map_err(|error| RunError::Turn(error.to_string()))?;
+    let spend = spend_gate
+        .as_ref()
+        .map_or_else(Vec::new, crate::spend::SpendGate::audit);
+    let run = match outcome {
+        Ok(run) => run,
+        Err(error) => {
+            if matches!(
+                &error,
+                automata_agent::TurnError::Provider {
+                    error: Error::Denied { .. },
+                }
+            ) {
+                record_spend_refusal(invocation, &session_dir, &session, run_id, &spend)?;
+            }
+            return Err(RunError::Turn(error.to_string()));
+        }
+    };
 
     let calls = tools.calls();
     let failed = failed_calls(&calls);
@@ -2551,6 +2574,7 @@ fn execute(
             record: &run,
             calls: &report.calls,
             audit: audit.as_ref(),
+            spend: &spend,
         },
     )?;
     // A `skills.test` that ran before the log had a root waited in the sink;
@@ -3499,6 +3523,51 @@ struct RunFacts<'a> {
     calls: &'a [CallDigest],
     /// The credential the run resolved, when it resolved one.
     audit: Option<&'a AuditRecord>,
+    /// Pre-spend permission/network decisions for this run.
+    spend: &'a [crate::spend::SpendAudit],
+}
+
+/// Add the permission questions and typed refusals of one pre-spend gate.
+fn spend_drafts(
+    drafts: &mut Vec<(Actor, Payload)>,
+    spend: &[crate::spend::SpendAudit],
+    session: &SessionId,
+    run: RunId,
+) {
+    for decision in spend {
+        drafts.push((
+            Actor::System,
+            Payload::PermissionAsked {
+                session: *session,
+                run,
+                tool: decision.action.clone(),
+                reason: decision.resource.clone(),
+            },
+        ));
+        drafts.push((
+            Actor::System,
+            Payload::PermissionAnswered {
+                session: *session,
+                run,
+                tool: decision.action.clone(),
+                allowed: decision.decision == "allow",
+            },
+        ));
+        if let Some(code) = &decision.code {
+            drafts.push((
+                Actor::System,
+                Payload::ErrorRecorded {
+                    session: *session,
+                    run: Some(run),
+                    code: code.clone(),
+                    message: format!(
+                        "{} {} refused before send",
+                        decision.action, decision.resource
+                    ),
+                },
+            ));
+        }
+    }
 }
 
 /// Append the run's facts to the session's log, and answer how many were written.
@@ -3513,6 +3582,7 @@ fn record(
     let run_record = facts.record;
     let calls = facts.calls;
     let audit = facts.audit;
+    let spend = facts.spend;
     // The cell has stopped by now, but its background commands and the run's
     // own writers did not create this directory: a cell can rename it and
     // leave a link at the name. The write below goes through the pinned
@@ -3568,6 +3638,7 @@ fn record(
     if let Some(audit) = audit {
         drafts.push((Actor::System, credential_used(audit, run)));
     }
+    spend_drafts(&mut drafts, spend, session, run);
     // A compaction comes before the model call it made possible, because that
     // is when it happened: the repair ran, then the turn it repaired was sent.
     append_turn_drafts(&mut drafts, invocation, session, run, model, run_record);
@@ -3595,6 +3666,68 @@ fn record(
         ));
     }
 
+    for (actor, payload) in drafts {
+        let mut draft = EventDraft::new(started, actor, payload);
+        if let Some(seq) = cause {
+            draft = draft.caused_by(seq);
+        }
+        let receipt = store
+            .append(&draft)
+            .map_err(|error| RunError::Log(error.to_string()))?;
+        cause = Some(receipt.seq);
+        written = written.saturating_add(1);
+    }
+    Ok(written)
+}
+
+/// Record a pre-spend refusal even though the run never produced a Run record.
+///
+/// A refusal is a fact the session log carries for the same reason an allowed
+/// call is: what was asked, what was answered and the closed-set code. It
+/// writes the session prefix and the gate drafts only; no credentials or
+/// provider payloads are added.
+fn record_spend_refusal(
+    invocation: &Invocation,
+    session_dir: &SessionDir,
+    session: &SessionId,
+    run: RunId,
+    spend: &[crate::spend::SpendAudit],
+) -> Result<u64, RunError> {
+    if spend.is_empty() {
+        return Ok(0);
+    }
+    session_dir
+        .check()
+        .map_err(|error| RunError::Log(format!("{}: {error}", session_dir.path().display())))?;
+    let mut store = open_log(session_dir)?;
+    let empty = store
+        .is_empty()
+        .map_err(|error| RunError::Log(error.to_string()))?;
+    let now = i64::try_from(SystemClock.now().as_millis()).unwrap_or(0);
+    let started = Timestamp::from_millis(now);
+    let mut cause = store
+        .head()
+        .map_err(|error| RunError::Log(error.to_string()))?;
+    let mut drafts: Vec<(Actor, Payload)> = Vec::new();
+    if empty {
+        drafts.push((
+            Actor::User,
+            Payload::SessionCreated {
+                session: *session,
+                title: title_of(&invocation.task),
+            },
+        ));
+    }
+    drafts.push((
+        Actor::User,
+        Payload::PromptSubmitted {
+            session: *session,
+            run,
+            text: invocation.task.clone(),
+        },
+    ));
+    spend_drafts(&mut drafts, spend, session, run);
+    let mut written = 0_u64;
     for (actor, payload) in drafts {
         let mut draft = EventDraft::new(started, actor, payload);
         if let Some(seq) = cause {
@@ -6122,6 +6255,7 @@ sys.stdin.read()\n";
                 record: &run,
                 calls: &[],
                 audit: None,
+                spend: &[],
             },
         )?;
         assert!(written >= 4, "the session, prompt and two calls at least");
@@ -6375,6 +6509,7 @@ sys.stdin.read()\n";
                 record: &run,
                 calls: &[],
                 audit: None,
+                spend: &[],
             },
         )?;
         assert_eq!(
@@ -6423,6 +6558,7 @@ sys.stdin.read()\n";
                 record: &run,
                 calls: &[],
                 audit: Some(&audit),
+                spend: &[],
             },
         )?;
         assert_eq!(
@@ -6522,6 +6658,7 @@ sys.stdin.read()\n";
                 record: &run,
                 calls: &[],
                 audit: None,
+                spend: &[],
             },
         );
         let Err(RunError::Log(message)) = refused else {
