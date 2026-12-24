@@ -2612,6 +2612,31 @@ mod tests {
             error.contains(r#"data-error-code="document.invalid_intrinsic""#),
             "{error}"
         );
+        for fixture in [
+            r#"{"schema_version":1,"root":{"id":"permission.approval","kind":"modal","text":"Approve"}}"#,
+            r#"{"schema_version":1,"root":{"id":"ordinary.button","kind":"button","action":"trust_decision"}}"#,
+            r#"{"schema_version":1,"root":{"id":"ordinary.card","kind":"card","text":"safe\u200btext"}}"#,
+        ] {
+            let document: serde_json::Value = serde_json::from_str(fixture).expect("json");
+            let hostile = document_snapshot(Some(document));
+            let rendered = render_ui_document(&hostile);
+            assert!(
+                rendered.contains(r#"data-testid="ui-document-error""#)
+                    && rendered.contains(r#"data-error-code="document."#),
+                "hostile document failed closed: {rendered}"
+            );
+        }
+        let attribute = document_snapshot(Some(json!({
+            "schema_version": 1,
+            "root": {
+                "id": "ordinary.text",
+                "kind": "text",
+                "text": "\" onmouseover=\"alert(1)"
+            }
+        })));
+        let html = render_ui_document(&attribute);
+        assert!(!html.contains(r#"onmouseover="alert"#), "{html}");
+        assert!(html.contains("&quot; onmouseover=&quot;alert(1)"), "{html}");
     }
 
     #[test]

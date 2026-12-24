@@ -310,6 +310,26 @@ await test('automation inspector manages durable automation rows', async () => {
   });
 });
 
+await test('hostile plugin document fails closed while host permission controls stay operable', async () => {
+  await fresh('hostile_document');
+  const error = page.getByTestId('ui-document-error');
+  await error.waitFor();
+  assert(
+    (await error.getAttribute('data-error-code')) === 'document.protected_region',
+    'protected region diagnostic: ' + (await error.innerText()),
+  );
+  await page.getByTestId('permission-approve-perm_demo').click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="permission-perm_demo"]')
+      ?.textContent?.includes('Permission approved'),
+  );
+  assert(
+    (await page.getByTestId('status-pill').innerText()).toLowerCase().includes('complete'),
+    'host permission approval applied under hostile document',
+  );
+});
+
 await test('no page overflow and math fits at desktop/tablet/narrow widths', async () => {
   for (const width of [1440, 1280, 1024, 768, 500, 390]) {
     await page.setViewportSize({ width, height: width <= 500 ? 844 : 800 });

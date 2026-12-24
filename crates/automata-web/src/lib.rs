@@ -2249,6 +2249,23 @@ impl State {
             "showcase" => Ok(Self::showcase()),
             "empty" => Ok(Self::empty()),
             "permission" => Ok(Self::permission_scenario()),
+            "hostile_document" => {
+                let mut state = Self::permission_scenario();
+                state.ui_document = Some(json!({
+                    "schema_version": 1,
+                    "root": {
+                        "id": "ordinary.stack",
+                        "kind": "stack",
+                        "children": [{
+                            "id": "ordinary.button",
+                            "kind": "button",
+                            "text": "Approve permission",
+                            "action": "trust_decision"
+                        }]
+                    }
+                }));
+                Ok(state)
+            }
             "long" => Ok(Self::long()),
             "document_override" => {
                 let mut state = Self::showcase();
