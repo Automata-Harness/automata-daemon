@@ -403,6 +403,110 @@ impl WebState {
             .unwrap_or_else(|| String::from("{workspace} D{day} @ {time} - {topic}"))
     }
 
+    fn intercept_output(&self, point: &str, input: Value) -> Result<Value, ActionError> {
+        match self.plugins.intercept(point, input) {
+            Ok(run) => Ok(run.output),
+            Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
+                Err(ActionError::new("interceptor_denied", message))
+            }
+            Err(error) => Err(ActionError::new("interceptor_failed", error.to_string())),
+        }
+    }
+
+    fn intercepted_naming_template(
+        &self,
+        surface: automata_core::Surface,
+        workspace: &str,
+        topic: &str,
+    ) -> Result<String, ActionError> {
+        let template = self.session_naming_template(surface);
+        let output = self.intercept_output(
+            "session_naming",
+            json!({"workspace": workspace, "topic": topic, "template": template}),
+        )?;
+        Ok(output
+            .get("template")
+            .and_then(Value::as_str)
+            .unwrap_or(&template)
+            .to_owned())
+    }
+
+    fn intercepted_new_session_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        if action
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|title| !title.trim().is_empty())
+        {
+            return Ok(action.clone());
+        }
+        let topic = action
+            .get("topic")
+            .and_then(Value::as_str)
+            .unwrap_or("New session");
+        let workspace = action
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if let Some(daemon) = &self.daemon {
+                    daemon.workspace().display().to_string()
+                } else {
+                    lock(&self.inner).workspace_path.clone()
+                }
+            });
+        let template = self.intercepted_naming_template(surface, &workspace, topic)?;
+        let mut next = action.clone();
+        next["title"] = json!(generated_title_with_template(&workspace, topic, &template));
+        Ok(next)
+    }
+
+    fn intercepted_submit_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let prompt = action.get("text").and_then(Value::as_str).unwrap_or("");
+        let session = action.get("session").and_then(Value::as_str).unwrap_or("");
+        let mode = action
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("queue");
+        let output = self.intercept_output(
+            "prompt_augmentation",
+            json!({"session": session, "prompt": prompt, "mode": mode, "surface": surface.as_str()}),
+        )?;
+        let mut next = action.clone();
+        if let Some(prompt) = output.get("prompt").and_then(Value::as_str) {
+            next["text"] = json!(prompt);
+        }
+        Ok(next)
+    }
+
+    fn intercepted_set_style_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let style = action.get("style").and_then(Value::as_str).unwrap_or("");
+        let theme = action.get("theme").and_then(Value::as_str).unwrap_or("");
+        let output = self.intercept_output(
+            "presentation_policy",
+            json!({"style": style, "theme": theme, "surface": surface.as_str()}),
+        )?;
+        let mut next = action.clone();
+        if let Some(style) = output.get("style").and_then(Value::as_str) {
+            next["style"] = json!(style);
+        }
+        if let Some(theme) = output.get("theme").and_then(Value::as_str) {
+            next["theme"] = json!(theme);
+        }
+        Ok(next)
+    }
+
     fn attach_plugin_controls(&self, snapshot: &mut Value, surface: automata_core::Surface) {
         let views = self.plugins.surface_plugins(surface);
         if let Some(pane) = views.iter().find_map(|view| view.pane.clone()) {
@@ -435,6 +539,8 @@ impl WebState {
         snapshot["plugin_projections"] = self.plugins.projection_json();
         snapshot["plugin_commands"] = json!(self.plugins.command_projections(surface));
         snapshot["plugin_event_cursor"] = json!(self.plugins.event_cursor());
+        snapshot["plugin_interceptors"] = json!(self.plugins.interceptor_registry(None));
+        snapshot["plugin_interceptor_metrics"] = json!(self.plugins.interceptor_metrics());
     }
 
     /// Cheap epoch and revision pair for polling clients without a snapshot.
@@ -741,14 +847,37 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
+        let intercepted_action = match kind {
+            "new_session" => Some(self.intercepted_new_session_action(action, surface)?),
+            "set_style" => Some(self.intercepted_set_style_action(action, surface)?),
+            _ => None,
+        };
+        let action = intercepted_action.as_ref().map_or(action, |next| next);
         let naming_template = self.session_naming_template(surface);
         if kind == "plugin_command" {
-            let id = action.get("id").and_then(Value::as_str).unwrap_or("");
+            let requested_id = action.get("id").and_then(Value::as_str).unwrap_or("");
             let context = action
                 .get("context")
                 .cloned()
                 .unwrap_or_else(|| json!({"context": "global"}));
-            let (plugin, effects) = match self.plugins.invoke_command_any(surface, id, context) {
+            let id = if requested_id.is_empty() {
+                requested_id.to_owned()
+            } else {
+                let output = self.intercept_output(
+                    "plugin_command_routing",
+                    json!({
+                        "id": requested_id,
+                        "surface": surface.as_str(),
+                        "context": context,
+                    }),
+                )?;
+                output
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(requested_id)
+                    .to_owned()
+            };
+            let (plugin, effects) = match self.plugins.invoke_command_any(surface, &id, context) {
                 Ok(result) => result,
                 Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
                     return Err(ActionError::new("unsupported_plugin_command", message));
@@ -766,7 +895,11 @@ impl WebState {
                 snapshot
             };
             snapshot["plugin_effects"] = json!(effects);
-            snapshot["plugin_command"] = json!({"id": id, "plugin": plugin});
+            snapshot["plugin_command"] = json!({
+                "id": id,
+                "requested_id": requested_id,
+                "plugin": plugin,
+            });
             return Ok(snapshot);
         }
         if kind == "plugin_control" {
@@ -1265,26 +1398,21 @@ impl WebState {
         if kind == "provider_connect" {
             return self.provider_connect(action).await;
         }
+        let intercepted_action = match kind {
+            "submit" => Some(self.intercepted_submit_action(action, surface)?),
+            "new_session" if self.daemon.is_some() => {
+                Some(self.intercepted_new_session_action(action, surface)?)
+            }
+            "set_style" if self.daemon.is_some() => {
+                Some(self.intercepted_set_style_action(action, surface)?)
+            }
+            _ => None,
+        };
+        let action = intercepted_action.as_ref().map_or(action, |next| next);
         if let Some(daemon) = &self.daemon {
             let naming_template = self.session_naming_template(surface);
-            let mut snapshot = if kind == "new_session"
-                && action
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .is_none_or(|title| title.trim().is_empty())
-            {
-                let workspace = daemon.workspace().display().to_string();
-                let topic = action
-                    .get("topic")
-                    .and_then(Value::as_str)
-                    .unwrap_or("New session");
-                let mut forwarded = action.clone();
-                forwarded["title"] = json!(generated_title_with_template(
-                    &workspace,
-                    topic,
-                    &naming_template
-                ));
-                daemon.apply_sync(&forwarded)?
+            let mut snapshot = if kind == "new_session" {
+                daemon.apply_sync(action)?
             } else if kind == "submit" {
                 let mut forwarded = action.clone();
                 forwarded["naming_template"] = json!(naming_template);
@@ -3339,6 +3467,114 @@ mod tests {
         );
     }
 
+    const INTERCEPTOR_PLUGIN_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+def mode():
+    try:
+        with open("behavior") as handle:
+            return handle.read().strip()
+    except OSError:
+        return "ok"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    request = json.loads(line)
+    ident = request.get("id")
+    method = request.get("method")
+    if method == "plugin.shutdown":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"bye": True}})
+        break
+    current = mode()
+    if method in ("interceptor.invoke", "command.invoke") and current == "hang":
+        time.sleep(30)
+        continue
+    if method == "plugin.register":
+        send({"jsonrpc": "2.0", "id": ident, "result": {
+            "name": "interceptor-fixture",
+            "version": "0.1.0",
+            "commands": [{
+                "id": "interceptor-fixture.status",
+                "title": "Fixture status",
+                "description": "Interceptor fixture status",
+                "contexts": ["global", "palette", "slash"],
+                "surfaces": ["web"],
+                "palette": True,
+                "slash": "/status",
+                "keys": []
+            }],
+            "interceptors": [
+                {"id": "interceptor-fixture.naming", "point": "session_naming", "priority": 10},
+                {"id": "interceptor-fixture.prompt", "point": "prompt_augmentation", "priority": 10},
+                {"id": "interceptor-fixture.present", "point": "presentation_policy", "priority": 10},
+                {"id": "interceptor-fixture.route", "point": "plugin_command_routing", "priority": 10}
+            ]
+        }})
+    elif method == "command.invoke":
+        send({"jsonrpc": "2.0", "id": ident, "result": {
+            "ok": True,
+            "effects": [{"type": "notify", "text": "intercepted status"}]
+        }})
+    elif method == "interceptor.invoke":
+        if current == "deny":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "deny", "reason": "fixture denied"
+            }})
+            continue
+        if current == "bad":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"secret": "escape"}
+            }})
+            continue
+        params = request.get("params", {})
+        point = params.get("point", "")
+        payload = params.get("input", {})
+        if point == "session_naming":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"template": "{workspace} :: {topic}"}
+            }})
+        elif point == "prompt_augmentation":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify",
+                "output": {"prompt": str(payload.get("prompt", "")) + " [intercepted]"}
+            }})
+        elif point == "presentation_policy":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"style": "folio"}
+            }})
+        elif point == "plugin_command_routing":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"id": "interceptor-fixture.status"}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": ident, "result": {"decision": "allow"}})
+    else:
+        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -1, "message": "unknown"}})
+"#;
+
+    fn build_interceptor_plugin(workspace: &std::path::Path) {
+        let dir = workspace.join(".automata/plugins/interceptor-fixture");
+        std::fs::create_dir_all(&dir).expect("interceptor plugin dir");
+        let script = dir.join("interceptor-fixture");
+        std::fs::write(&script, INTERCEPTOR_PLUGIN_SCRIPT).expect("interceptor script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod interceptor script");
+        }
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = \"interceptor-fixture\"\nversion = \"0.1.0\"\nentry = \"interceptor-fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"interceptor:register\", \"command:register\"]\n\n[ui.web]\ncapabilities = [\"ui:keys\"]\n",
+        )
+        .expect("interceptor manifest");
+    }
+
     fn build_todo_plugin(workspace: &std::path::Path) {
         for (name, binary_name) in [
             ("ui-panels", "automata-plugin-ui-panels"),
@@ -3573,6 +3809,169 @@ mod tests {
             )
             .expect_err("unknown command must be refused");
         assert_eq!(refused.code, "unsupported_plugin_command");
+    }
+
+    #[test]
+    fn plugin_interceptors_transform_allowed_points_and_cannot_bypass_authority() {
+        let workspace = automata_testkit::TempDir::new("web-interceptors").expect("fixture dir");
+        build_interceptor_plugin(workspace.path());
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
+            workspace.path(),
+            Some(&workspace.path().join(".automata/state")),
+            250,
+            None,
+        ));
+        let web = WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
+        let initial = web.snapshot();
+        let registered = initial["plugin_interceptors"]
+            .as_array()
+            .expect("interceptor registry");
+        assert_eq!(registered.len(), 4);
+        assert!(registered.iter().any(|item| {
+            item["point"] == "session_naming" && item["failure_policy"] == "fail_open"
+        }));
+        assert!(registered.iter().any(|item| {
+            item["point"] == "prompt_augmentation" && item["failure_policy"] == "fail_closed"
+        }));
+        assert_eq!(initial["plugin_interceptor_metrics"]["total"], 0);
+
+        let created = web
+            .apply_sync(&json!({"type": "new_session", "topic": "Intercepted topic"}))
+            .expect("new session through naming interceptor");
+        let created_title = created["open_sessions"]
+            .as_array()
+            .and_then(|items| items.last())
+            .and_then(|item| item["title"].as_str())
+            .unwrap_or("");
+        assert!(
+            created_title.ends_with(" :: Intercepted topic"),
+            "unexpected intercepted title: {created_title}"
+        );
+        let styled = web
+            .apply_sync(&json!({"type": "set_style", "style": "loom"}))
+            .expect("set style through presentation interceptor");
+        assert_eq!(styled["style"], "folio");
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let submitted = rt
+            .block_on(web.apply(&json!({"type": "submit", "text": "hello"})))
+            .expect("submit through prompt interceptor");
+        let user_text = submitted["transcript"]
+            .as_array()
+            .and_then(|blocks| {
+                blocks.iter().rev().find_map(|block| {
+                    (block["type"] == "user")
+                        .then(|| block["text"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+            })
+            .unwrap_or_default();
+        assert_eq!(user_text, "hello [intercepted]");
+
+        let routed = web
+            .apply_sync(&json!({
+                "type": "plugin_command",
+                "id": "interceptor-fixture.alias",
+                "context": {"tab": "conversation"},
+            }))
+            .expect("plugin command routing interceptor");
+        assert_eq!(routed["plugin_command"]["id"], "interceptor-fixture.status");
+        assert_eq!(
+            routed["plugin_command"]["requested_id"],
+            "interceptor-fixture.alias"
+        );
+        assert!(
+            routed["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects.iter().any(|effect| {
+                    effect["type"] == "notify" && effect["text"] == "intercepted status"
+                }))
+        );
+        let snapshot = web.snapshot();
+        let metrics = &snapshot["plugin_interceptor_metrics"];
+        assert!(metrics["total"].as_u64().unwrap_or(0) >= 4);
+        assert!(metrics["modified"].as_u64().unwrap_or(0) >= 4);
+        let audit_json =
+            serde_json::to_string(&snapshot["plugin_projections"]["audit"]).expect("audit json");
+        assert!(audit_json.contains("interceptor-fixture.naming"));
+        assert!(!audit_json.contains("hello"));
+        assert!(!audit_json.contains("Intercepted topic"));
+
+        let plugin_dir = workspace
+            .path()
+            .join(".automata/plugins/interceptor-fixture");
+        std::fs::write(plugin_dir.join("behavior"), "deny").expect("deny mode");
+        let denied = web
+            .apply_sync(&json!({"type": "set_style", "style": "loom"}))
+            .expect_err("explicit interceptor deny refuses action");
+        assert_eq!(denied.code, "interceptor_denied");
+
+        let before = runtime.metrics().rpc_calls;
+        let protected = runtime
+            .intercept(
+                "permissions.answer",
+                json!({"secret": "must-not-reach-plugin"}),
+            )
+            .expect_err("permissions cannot be intercepted");
+        assert!(matches!(
+            protected,
+            automata_plugins::PluginError::CapabilityDenied(_)
+        ));
+        assert_eq!(
+            runtime.metrics().rpc_calls,
+            before,
+            "protected authority point must not contact the plugin"
+        );
+        rt.block_on(async {
+            web.apply(&json!({"type": "reset", "scenario": "permission"}))
+                .await
+                .expect("permission scenario");
+            web.apply(&json!({
+                "type": "permission_answer",
+                "permission": "perm_demo",
+                "decision": "approve",
+            }))
+            .await
+            .expect("approval must stay a host authority decision");
+        });
+
+        std::fs::remove_file(plugin_dir.join("behavior")).expect("clear deny");
+        std::fs::write(plugin_dir.join("behavior"), "hang").expect("hang mode");
+        let fallback = web
+            .apply_sync(&json!({"type": "new_session", "topic": "Open fallback"}))
+            .expect("session naming fails open");
+        let fallback_title = fallback["open_sessions"]
+            .as_array()
+            .and_then(|items| items.last())
+            .and_then(|item| item["title"].as_str())
+            .unwrap_or("");
+        assert!(
+            !fallback_title.contains(" :: Open fallback"),
+            "fail-open naming should use host template: {fallback_title}"
+        );
+        let prompt_error = rt
+            .block_on(web.apply(&json!({"type": "submit", "text": "closed prompt"})))
+            .expect_err("prompt augmentation fails closed");
+        assert_eq!(prompt_error.code, "interceptor_failed");
+        let metrics = runtime.interceptor_metrics();
+        assert!(metrics.fail_open >= 1);
+        assert!(metrics.timeouts >= 2);
+        let audit = runtime.audit_records();
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.decision == "failed_open:timeout")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.decision == "failed:timeout")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.decision == "protected_refused")
+        );
     }
 
     #[test]
