@@ -68,7 +68,9 @@ mod serve;
 mod session;
 pub mod skills;
 pub mod spend;
+mod support;
 mod trust;
+pub mod update;
 pub mod vault;
 mod workflow;
 
@@ -174,6 +176,18 @@ const VERBS: &[Verb] = &[
         summary: "create a workspace",
         later: None,
         run: Some(init_verb),
+    },
+    Verb {
+        name: "update",
+        summary: "report the version and run an opt-in update check",
+        later: None,
+        run: Some(update_verb),
+    },
+    Verb {
+        name: "support",
+        summary: "write a redacted diagnostics support bundle",
+        later: None,
+        run: Some(support_verb),
     },
     Verb {
         name: "serve",
@@ -337,6 +351,8 @@ adapters! {
     models_verb => models::main,
     records_verb => records::main,
     init_verb => init::main,
+    update_verb => update::main,
+    support_verb => support::main,
     auth_verb => auth::main,
     skills_verb => skills::main,
     trust_verb => trust::main,
