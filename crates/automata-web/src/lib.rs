@@ -186,21 +186,12 @@ pub const DEFAULT_PORT: u16 = 8787;
 
 /// One web backend state shared by all handlers and stream tasks.
 #[derive(Clone)]
-struct LoadedPlugin {
-    name: String,
-    targets: Vec<automata_plugins::PluginTarget>,
-    host: Arc<Mutex<automata_plugins::PluginHost>>,
-    control: Arc<Mutex<Option<Value>>>,
-    pane: Option<Value>,
-}
-
-#[derive(Clone)]
 pub struct WebState {
     inner: Arc<Mutex<State>>,
     updates: broadcast::Sender<Value>,
     step_ms: u64,
     daemon: Option<Arc<DaemonRuntime>>,
-    plugins: Vec<LoadedPlugin>,
+    plugins: Arc<automata_plugins::PluginRuntime>,
     todo_control: Arc<Mutex<Option<(String, Value)>>>,
     goal_control: Arc<Mutex<Option<(String, Value)>>>,
     url: Arc<Mutex<Option<String>>>,
@@ -224,17 +215,34 @@ impl WebState {
     }
 
     fn new_with_workspace(workspace: &std::path::Path, step_ms: u64) -> Self {
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load(workspace));
+        Self::new_with_workspace_runtime(workspace, step_ms, runtime)
+    }
+
+    /// Build a fixture backend with an explicitly shared plugin runtime.
+    #[must_use]
+    pub fn new_with_workspace_runtime(
+        _workspace: &std::path::Path,
+        step_ms: u64,
+        plugins: Arc<automata_plugins::PluginRuntime>,
+    ) -> Self {
         let (updates, _) = broadcast::channel(128);
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
             step_ms,
             daemon: None,
-            plugins: load_plugins(workspace),
+            plugins,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Shared workspace plugin runtime owned by the daemon or fixture backend.
+    #[must_use]
+    pub fn plugin_runtime(&self) -> Arc<automata_plugins::PluginRuntime> {
+        Arc::clone(&self.plugins)
     }
 
     /// Build a backend connected to a real `automatad` daemon for `workspace`.
@@ -260,7 +268,7 @@ impl WebState {
             updates,
             step_ms: 0,
             daemon: Some(runtime),
-            plugins: load_plugins(&workspace),
+            plugins: Arc::new(automata_plugins::PluginRuntime::load(&workspace)),
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
@@ -273,15 +281,28 @@ impl WebState {
     ///
     /// Returns a message when the daemon socket cannot be reached or bootstrapped.
     pub fn new_attached(workspace: PathBuf, socket: PathBuf) -> Result<Self, String> {
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
+        Self::new_attached_with_runtime(workspace, socket, runtime)
+    }
+
+    /// Attach to a daemon with a daemon-owned plugin runtime already loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the daemon socket cannot be reached or bootstrapped.
+    pub fn new_attached_with_runtime(
+        workspace: PathBuf,
+        socket: PathBuf,
+        plugins: Arc<automata_plugins::PluginRuntime>,
+    ) -> Result<Self, String> {
         let (updates, _) = broadcast::channel(128);
         let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
-        let workspace = runtime.workspace().to_path_buf();
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
             step_ms: 0,
             daemon: Some(runtime),
-            plugins: load_plugins(&workspace),
+            plugins,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
@@ -361,27 +382,11 @@ impl WebState {
         snapshot
     }
 
-    fn active_plugins(&self, surface: automata_core::Surface) -> Vec<&LoadedPlugin> {
-        let mut active: Vec<&LoadedPlugin> = self
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.targets.contains(&surface))
-            .collect();
-        active.sort_by_key(|plugin| plugin.name != "ui-panels");
-        active
-    }
-
-    fn plugin_active_on(&self, name: &str, surface: automata_core::Surface) -> bool {
-        self.plugins
-            .iter()
-            .any(|plugin| plugin.name == name && plugin.targets.contains(&surface))
-    }
-
     fn merged_control_for(&self, surface: automata_core::Surface) -> Option<Value> {
-        let active = self.active_plugins(surface);
-        let documents: Vec<Value> = active
+        let views = self.plugins.surface_plugins(surface);
+        let documents: Vec<Value> = views
             .iter()
-            .filter_map(|plugin| lock(&plugin.control).clone())
+            .filter_map(|view| view.control.clone())
             .collect();
         merge_control_documents(&documents)
     }
@@ -399,13 +404,13 @@ impl WebState {
     }
 
     fn attach_plugin_controls(&self, snapshot: &mut Value, surface: automata_core::Surface) {
-        let active = self.active_plugins(surface);
-        if let Some(pane) = active.iter().find_map(|plugin| plugin.pane.as_ref()) {
-            snapshot["plugin_pane"] = pane.clone();
+        let views = self.plugins.surface_plugins(surface);
+        if let Some(pane) = views.iter().find_map(|view| view.pane.clone()) {
+            snapshot["plugin_pane"] = pane;
         }
-        let mut documents: Vec<Value> = active
+        let mut documents: Vec<Value> = views
             .iter()
-            .filter_map(|plugin| lock(&plugin.control).clone())
+            .filter_map(|view| view.control.clone())
             .collect();
         for extra in [
             self.todo_control(snapshot, surface),
@@ -418,14 +423,15 @@ impl WebState {
         }
         if let Some(mut control) = merge_control_documents(&documents) {
             let mut bindings = Vec::new();
-            for plugin in &active {
-                bindings.extend(lock(&plugin.host).registration().keybindings.clone());
+            for view in &views {
+                bindings.extend(view.keybindings.clone());
             }
             if !bindings.is_empty() {
                 control["keybindings"] = json!(bindings);
             }
             snapshot["plugin_control"] = control;
         }
+        snapshot["plugin_projections"] = self.plugins.projection_json();
     }
 
     /// Cheap epoch and revision pair for polling clients without a snapshot.
@@ -475,18 +481,9 @@ impl WebState {
     /// The loaded Go UI plugin host, when `plugins/ui-panels` is built.
     #[must_use]
     pub fn plugin_host(&self) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugin_host_named("ui-panels")
-            .or_else(|| self.plugins.first().map(|plugin| Arc::clone(&plugin.host)))
-    }
-
-    fn plugin_host_named(&self, name: &str) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugins.iter().find_map(|plugin| {
-            if plugin.name == name {
-                Some(Arc::clone(&plugin.host))
-            } else {
-                None
-            }
-        })
+        self.plugins
+            .host_named("ui-panels")
+            .or_else(|| self.plugins.first_host())
     }
 
     fn plugin_host_named_on(
@@ -494,37 +491,20 @@ impl WebState {
         name: &str,
         surface: automata_core::Surface,
     ) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugins.iter().find_map(|plugin| {
-            if plugin.name == name && plugin.targets.contains(&surface) {
-                Some(Arc::clone(&plugin.host))
-            } else {
-                None
-            }
-        })
+        self.plugins.host_named_on(name, surface)
     }
 
     fn plugin_host_on(
         &self,
         surface: automata_core::Surface,
     ) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.name == "ui-panels" && plugin.targets.contains(&surface))
-            .or_else(|| {
-                self.plugins
-                    .iter()
-                    .find(|plugin| plugin.targets.contains(&surface))
-            })
-            .map(|plugin| Arc::clone(&plugin.host))
+        self.plugins.host_on(surface)
     }
 
-    /// Live todo sidebar control for the snapshot's active workspace/session.
-    /// Cached by the todo file's length and mtime so a poll without a todo
-    /// change does not call the plugin process again.
-    /// Live goal sidebar control, cached by the goal JSON so a poll without a
+    /// Live goal sidebar control cached by the goal JSON so a poll without a
     /// goal change does not call the Go plugin process again.
     fn goal_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
-        let goal_host = self.plugin_host_named_on("goal", surface)?;
+        self.plugin_host_named_on("goal", surface)?;
         let goal = snapshot.get("goal").cloned().unwrap_or(Value::Null);
         let session = snapshot
             .get("session")
@@ -543,23 +523,27 @@ impl WebState {
         {
             return Some(cached_doc.clone());
         }
-        let mut host = lock(&goal_host);
-        let doc = host
-            .ui_control(json!({
-                "type": "describe",
-                "context": {
-                    "goal": goal,
-                    "session": session,
-                    "workspace": workspace,
-                },
-            }))
+        let doc = self
+            .plugins
+            .ui_control_transient(
+                "goal",
+                surface,
+                json!({
+                    "type": "describe",
+                    "context": {
+                        "goal": goal,
+                        "session": session,
+                        "workspace": workspace,
+                    },
+                }),
+            )
             .ok()?;
         *cache = Some((key, doc.clone()));
         Some(doc)
     }
 
     fn todo_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
-        let todo_host = self.plugin_host_named_on("todo", surface)?;
+        self.plugin_host_named_on("todo", surface)?;
         let workspace = snapshot
             .get("workspace")
             .and_then(|value| value.get("path"))
@@ -599,9 +583,10 @@ impl WebState {
             "type": "describe",
             "context": {"workspace": workspace, "session": session},
         });
-        let mut host = lock(&todo_host);
-        let document = host.ui_control(request).ok()?;
-        drop(host);
+        let document = self
+            .plugins
+            .ui_control_transient("todo", surface, request)
+            .ok()?;
         *cache = Some((key, document.clone()));
         Some(document)
     }
@@ -653,11 +638,7 @@ impl WebState {
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
         let naming_template = self.session_naming_template(surface);
         if kind == "plugin_control" {
-            if !self
-                .plugins
-                .iter()
-                .any(|plugin| plugin.targets.contains(&surface))
-            {
+            if self.plugins.control_target_on(surface, None).is_none() {
                 return Err(ActionError::new(
                     "unsupported_plugin_control",
                     "no UI plugin with controls is loaded for this surface",
@@ -674,30 +655,18 @@ impl WebState {
             if let Some(object) = request.as_object_mut() {
                 object.remove("plugin");
             }
-            let host = target_name
-                .as_deref()
-                .and_then(|name| self.plugin_host_named_on(name, surface))
-                .or_else(|| self.plugin_host_on(surface))
-                .ok_or_else(|| {
-                    ActionError::new(
-                        "unsupported_plugin_control",
-                        "no UI plugin with controls is loaded for this surface",
-                    )
-                })?;
-            let control = {
-                let mut host_guard = lock(&host);
-                host_guard
-                    .ui_control(request)
-                    .map_err(|error| ActionError::new("plugin_control_failed", error.to_string()))?
-            };
-            if let Some(plugin) = self
+            let Some(name) = self
                 .plugins
-                .iter()
-                .find(|plugin| Arc::ptr_eq(&plugin.host, &host))
-                && plugin.name == "ui-panels"
-            {
-                *lock(&plugin.control) = Some(control);
-            }
+                .control_target_on(surface, target_name.as_deref())
+            else {
+                return Err(ActionError::new(
+                    "unsupported_plugin_control",
+                    "no UI plugin with controls is loaded for this surface",
+                ));
+            };
+            self.plugins
+                .ui_control(&name, surface, request)
+                .map_err(|error| ActionError::new("plugin_control_failed", error.to_string()))?;
             return Ok(self.snapshot_for_surface(surface));
         }
         if kind == "plugin_action" {
@@ -706,69 +675,35 @@ impl WebState {
                 .get("context")
                 .cloned()
                 .unwrap_or_else(|| json!({"context": "global"}));
-            let target = self
-                .plugins
-                .iter()
-                .filter(|plugin| plugin.targets.contains(&surface))
-                .map(|plugin| Arc::clone(&plugin.host))
-                .find(|host| {
-                    lock(host)
-                        .registration()
-                        .keybindings
-                        .iter()
-                        .any(|binding| binding.id == id)
-                })
-                .ok_or_else(|| {
-                    ActionError::new(
-                        "unsupported_plugin_action",
-                        "no UI plugin with keybindings is loaded for this surface",
-                    )
-                })?;
-            let effects = {
-                let mut host_guard = lock(&target);
-                host_guard
-                    .invoke_keybinding(id, context)
-                    .map_err(|error| ActionError::new("plugin_action_failed", error.to_string()))?
+            let (_plugin, effects) = match self.plugins.invoke_keybinding_any(surface, id, context)
+            {
+                Ok(result) => result,
+                Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
+                    return Err(ActionError::new("unsupported_plugin_action", message));
+                }
+                Err(error) => {
+                    return Err(ActionError::new("plugin_action_failed", error.to_string()));
+                }
             };
             let mut goal_error = None;
             for effect in &effects {
                 match effect {
                     automata_plugins::HostEffect::ApplyStyle { style } => {
-                        if let Some(base) = self.plugin_host_named_on("ui-panels", surface) {
-                            let mut base_guard = lock(&base);
-                            let _ = base_guard.ui_control(json!({"type": "apply", "style": style}));
-                            if let Ok(control) = base_guard.ui_control(json!({"type": "describe"}))
-                            {
-                                drop(base_guard);
-                                if let Some(plugin) = self
-                                    .plugins
-                                    .iter()
-                                    .find(|plugin| Arc::ptr_eq(&plugin.host, &base))
-                                {
-                                    *lock(&plugin.control) = Some(control);
-                                }
-                            }
-                        }
+                        let _ = self.plugins.ui_control(
+                            "ui-panels",
+                            surface,
+                            json!({"type": "apply", "style": style}),
+                        );
                         if self.daemon.is_none() {
                             lock(&self.inner).style = style.clone();
                         }
                     }
                     automata_plugins::HostEffect::ApplyTheme { theme } => {
-                        if let Some(base) = self.plugin_host_named_on("ui-panels", surface) {
-                            let mut base_guard = lock(&base);
-                            let _ = base_guard.ui_control(json!({"type": "apply", "theme": theme}));
-                            if let Ok(control) = base_guard.ui_control(json!({"type": "describe"}))
-                            {
-                                drop(base_guard);
-                                if let Some(plugin) = self
-                                    .plugins
-                                    .iter()
-                                    .find(|plugin| Arc::ptr_eq(&plugin.host, &base))
-                                {
-                                    *lock(&plugin.control) = Some(control);
-                                }
-                            }
-                        }
+                        let _ = self.plugins.ui_control(
+                            "ui-panels",
+                            surface,
+                            json!({"type": "apply", "theme": theme}),
+                        );
                         if self.daemon.is_none() {
                             lock(&self.inner).theme = theme.clone();
                         }
@@ -2474,168 +2409,6 @@ fn merge_control_documents(documents: &[Value]) -> Option<Value> {
     }
 }
 
-fn plugin_overrides_and_policies(
-    workspace: &std::path::Path,
-) -> (
-    std::collections::BTreeMap<String, automata_plugins::PluginOverride>,
-    std::collections::BTreeMap<String, automata_plugins::BuildPolicy>,
-    std::path::PathBuf,
-) {
-    let layers = automata_config::Layers::discover(workspace, None);
-    let resolved = automata_config::resolve(&layers).ok();
-    let mut overrides = std::collections::BTreeMap::new();
-    let mut policies = std::collections::BTreeMap::new();
-    if let Some(resolved) = &resolved {
-        for (name, settings) in &resolved.config().extensions.plugins {
-            overrides.insert(
-                name.clone(),
-                automata_plugins::PluginOverride {
-                    enabled: settings.enabled,
-                    targets: settings.targets.clone(),
-                },
-            );
-            let policy = match settings.build {
-                automata_config::PluginBuildPolicy::Auto => automata_plugins::BuildPolicy::Auto,
-                automata_config::PluginBuildPolicy::Always => automata_plugins::BuildPolicy::Always,
-                automata_config::PluginBuildPolicy::Never => automata_plugins::BuildPolicy::Never,
-            };
-            policies.insert(name.clone(), policy);
-        }
-    }
-    let cache_root = std::env::var_os("AUTOMATA_CACHE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            resolved.as_ref().and_then(|resolved| {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                automata_config::expand_tilde(
-                    std::path::Path::new(&resolved.config().workspace.cache_dir),
-                    home.as_deref(),
-                )
-            })
-        })
-        .unwrap_or_else(|| workspace.join(".automata").join("cache"));
-    (overrides, policies, cache_root.join("plugins"))
-}
-
-fn load_plugins(workspace: &std::path::Path) -> Vec<LoadedPlugin> {
-    let discovery = automata_plugins::Discovery::for_workspace(workspace);
-    let (overrides, policies, cache_root) = plugin_overrides_and_policies(workspace);
-    let cache = automata_plugins::PluginBuildCache::new(cache_root);
-    let mut seen = std::collections::BTreeSet::new();
-    let mut plugins = Vec::new();
-    let trust_gate = automata_config::default_trust_path()
-        .and_then(|path| automata_config::TrustGate::new(workspace, &path).ok());
-    for (scope, root) in discovery.roots() {
-        if !root.is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        let mut directories: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        directories.sort();
-        for directory in directories {
-            let Some(directory_name) = directory.file_name().map(|name| name.to_string_lossy())
-            else {
-                continue;
-            };
-            if directory_name.starts_with('.') {
-                continue;
-            }
-            let manifest_path = directory.join("plugin.toml");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let Ok(manifest) = automata_plugins::PluginManifest::load_source(&manifest_path) else {
-                continue;
-            };
-            if manifest.name != directory_name || !seen.insert(manifest.name.clone()) {
-                continue;
-            }
-            if let Some(over) = overrides.get(&manifest.name)
-                && !over.enabled
-            {
-                continue;
-            }
-            let targets = match overrides
-                .get(&manifest.name)
-                .and_then(|over| over.targets.as_ref())
-            {
-                Some(narrow) => manifest.effective_targets(Some(narrow)).unwrap_or_default(),
-                None => manifest.ui_targets(),
-            };
-            if targets.is_empty() && manifest.runtime_capabilities().is_empty() {
-                continue;
-            }
-            let policy = policies
-                .get(&manifest.name)
-                .copied()
-                .unwrap_or(automata_plugins::BuildPolicy::Auto);
-            let Ok(outcome) = automata_plugins::build_source_plugin(&directory, &cache, policy)
-            else {
-                continue;
-            };
-            let needs_trust = !matches!(outcome, automata_plugins::BuildOutcome::Prebuilt(_))
-                || std::path::Path::new(&manifest.entry).is_absolute();
-            if needs_trust
-                && matches!(
-                    scope,
-                    automata_plugins::PluginScope::Project
-                        | automata_plugins::PluginScope::Ancestor
-                        | automata_plugins::PluginScope::Custom
-                )
-            {
-                let accepted = trust_gate.as_ref().is_some_and(|gate| {
-                    std::fs::read(&manifest_path)
-                        .ok()
-                        .and_then(|bytes| {
-                            gate.artifact_for_file(
-                                automata_config::ArtifactKind::Plugin,
-                                &manifest.name,
-                                &manifest_path,
-                                &bytes,
-                            )
-                            .ok()
-                        })
-                        .is_some_and(|artifact| {
-                            gate.check(&artifact) == automata_config::Verdict::Accepted
-                        })
-                });
-                if !accepted {
-                    continue;
-                }
-            }
-            let Ok(mut host) = automata_plugins::PluginHost::spawn_with_executable(
-                &manifest_path,
-                outcome.executable(),
-                5_000,
-            ) else {
-                continue;
-            };
-            let control = host.ui_control(json!({"type": "describe"})).ok();
-            let pane = if manifest.name == "ui-panels" {
-                host.pane_scene("ui-panels").ok()
-            } else {
-                None
-            };
-            plugins.push(LoadedPlugin {
-                name: manifest.name.clone(),
-                targets,
-                host: Arc::new(Mutex::new(host)),
-                control: Arc::new(Mutex::new(control)),
-                pane,
-            });
-        }
-    }
-    plugins
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -2726,7 +2499,22 @@ pub async fn serve_state(port: u16, web: WebState) -> std::io::Result<()> {
 ///
 /// Returns a message when the daemon socket or HTTP listener cannot be served.
 pub fn serve_attached(workspace: PathBuf, socket: PathBuf, port: u16) -> Result<(), String> {
-    let state = WebState::new_attached(workspace, socket)?;
+    let plugins = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
+    serve_attached_with_runtime(workspace, socket, port, plugins)
+}
+
+/// Serve a web surface with a daemon-owned plugin runtime instance.
+///
+/// # Errors
+///
+/// Returns a message when the daemon socket or HTTP listener cannot be served.
+pub fn serve_attached_with_runtime(
+    workspace: PathBuf,
+    socket: PathBuf,
+    port: u16,
+    plugins: Arc<automata_plugins::PluginRuntime>,
+) -> Result<(), String> {
+    let state = WebState::new_attached_with_runtime(workspace, socket, plugins)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -3825,5 +3613,80 @@ capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
             )
             .expect_err("tui surface has no ui-panels UI contribution");
         assert_eq!(refused.code, "unsupported_plugin_action");
+    }
+
+    #[test]
+    fn shared_plugin_runtime_is_consistent_and_cached_across_clients() {
+        let workspace = automata_testkit::TempDir::new("web-shared-runtime").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load(workspace.path()));
+        let first = WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
+        let second =
+            WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
+        assert!(Arc::ptr_eq(
+            &first.plugin_runtime(),
+            &second.plugin_runtime()
+        ));
+        let before = first.snapshot_for_surface(automata_core::Surface::Web);
+        let projections = &before["plugin_projections"];
+        assert_eq!(projections["revision"], runtime.revision());
+        assert!(
+            projections["plugins"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "ui-panels"))
+        );
+        assert!(
+            serde_json::to_string(projections)
+                .map(|text| text.len() <= automata_plugins::runtime::MAX_PROJECTION_BYTES)
+                .unwrap_or(false)
+        );
+        let warmed_rpc_calls = runtime.metrics().rpc_calls;
+        for _ in 0..20 {
+            let snapshot = first.snapshot_for_surface(automata_core::Surface::Web);
+            assert_eq!(
+                snapshot["plugin_projections"]["revision"],
+                projections["revision"]
+            );
+        }
+        assert_eq!(
+            runtime.metrics().rpc_calls,
+            warmed_rpc_calls,
+            "cached snapshots perform no plugin RPC"
+        );
+        let action = first
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action",
+                    "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Web,
+            )
+            .expect("web client plugin action");
+        assert!(
+            action["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+        let after_first = first.snapshot_for_surface(automata_core::Surface::Web);
+        let after_second = second.snapshot_for_surface(automata_core::Surface::Tui);
+        assert_eq!(
+            after_first["plugin_projections"]["revision"],
+            after_second["plugin_projections"]["revision"]
+        );
+        assert!(
+            after_first["plugin_projections"]["revision"]
+                .as_u64()
+                .unwrap_or(0)
+                > projections["revision"].as_u64().unwrap_or(u64::MAX)
+        );
+        assert!(
+            after_second["plugin_projections"]["metrics"]["rpc_calls"]
+                .as_u64()
+                .unwrap_or(0)
+                >= warmed_rpc_calls
+        );
     }
 }

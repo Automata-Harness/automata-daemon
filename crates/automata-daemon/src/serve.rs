@@ -118,6 +118,8 @@ pub struct ServeConfig {
     pub layers: Layers,
     /// Shared last-known-good effective configuration cache.
     pub config_cache: Arc<Mutex<Option<Resolved>>>,
+    /// Workspace-owned plugin runtime shared by the daemon and hosted clients.
+    pub plugin_runtime: Arc<automata_plugins::PluginRuntime>,
 }
 
 /// What the command line asked for.
@@ -560,6 +562,12 @@ fn start_with_trust(
         .or_else(|| std::env::var("AUTOMATA_PORT").ok()?.parse().ok())
         .unwrap_or(DEFAULT_WEB_PORT);
     let config_cache = Arc::new(Mutex::new(Some(resolved.clone())));
+    let plugin_runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
+        root,
+        Some(&state_dir),
+        5_000,
+        trust_path,
+    ));
     let config = ServeConfig {
         socket,
         root: root.to_path_buf(),
@@ -568,6 +576,7 @@ fn start_with_trust(
         limits: Limits::default(),
         layers: layers.clone(),
         config_cache: Arc::clone(&config_cache),
+        plugin_runtime,
     };
     // The production launcher starts `python3 -m automata_runtime` in the workspace
     // root behind `automata-sandbox-exec`, through the same profile and the same
@@ -922,10 +931,16 @@ pub fn serve(config: &ServeConfig, backend: Arc<dyn Backend>) -> Result<(), Serv
         let workspace = config.root.clone();
         let socket = config.socket.clone();
         let port = config.web_port;
+        let plugin_runtime = Arc::clone(&config.plugin_runtime);
         let _ = std::thread::Builder::new()
             .name(String::from("automata-web"))
             .spawn(move || {
-                if let Err(error) = automata_web::serve_attached(workspace, socket, port) {
+                if let Err(error) = automata_web::serve_attached_with_runtime(
+                    workspace,
+                    socket,
+                    port,
+                    plugin_runtime,
+                ) {
                     eprintln!("automatad: embedded web server stopped: {error}");
                 }
             });
