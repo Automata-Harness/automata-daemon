@@ -158,6 +158,8 @@ struct Snapshot {
     notifications: Value,
     #[serde(default)]
     background: Value,
+    #[serde(default)]
+    delegation: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -4211,13 +4213,73 @@ fn render_subagents_panel(snapshot: &Snapshot) -> String {
         let model = item.get("model").and_then(Value::as_str).unwrap_or("");
         let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
         let finding = item.get("finding").and_then(Value::as_str).unwrap_or("");
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let trace = item
+            .get("trace")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let trace_html = if trace.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<details class=\"subagent-trace\" open><summary>Trace</summary><pre data-testid=\"subagent-trace-{}\">{}</pre></details>",
+                escape_html(id),
+                escape_html(&trace)
+            )
+        };
         html.push_str(&format!(
-            r#"<div class="subagent-row"><strong>{task}</strong><span class="graph-kind">{status}</span><div class="event-detail">{model} &middot; {tokens} tokens</div><p>{finding}</p></div>"#,
+            r#"<div class="subagent-row" data-testid="subagent-row-{id}"><strong>{task}</strong><span class="graph-kind">{status}</span><div class="event-detail">{role} &middot; {model} &middot; {tokens} tokens</div><p>{finding}</p>{trace_html}</div>"#,
+            id = escape_html(id),
             task = escape_html(task),
             status = escape_html(status),
+            role = escape_html(role),
             model = escape_html(model),
+            tokens = tokens,
             finding = escape_html(finding),
+            trace_html = trace_html,
         ));
+    }
+    if let Some(workflows) = snapshot
+        .delegation
+        .get("workflows")
+        .and_then(Value::as_array)
+    {
+        for run in workflows.iter().rev().take(6) {
+            let id = run.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = run.get("template").and_then(Value::as_str).unwrap_or("");
+            let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+            let verified = run
+                .get("verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let artifacts = run
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("path").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            html.push_str(&format!(
+                "<div class=\"workflow-row\" data-testid=\"workflow-run-{id}\"><strong>Workflow {}</strong><span class=\"graph-kind\">{}</span><div class=\"event-detail\">{} &middot; verified {} &middot; {}</div></div>",
+                escape_html(name),
+                escape_html(status),
+                escape_html(id),
+                if verified { "yes" } else { "no" },
+                escape_html(&artifacts),
+            ));
+        }
     }
     html.push_str("</div>");
     html

@@ -1653,6 +1653,174 @@ await test('background task panel starts work, shows status and reviews then cle
   await page.screenshot({ path: path.join(artifacts, 'background-panel.png') });
   await reset('showcase');
 });
+await test('subagent trace, cross-session messaging and workflow artifact show in UI and API', async () => {
+  await fresh('showcase');
+  const start = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'delegation_start',
+      task: 'web trace child',
+      title: 'web trace child',
+      role: 'reviewer',
+      model: 'deepseek-flash',
+      effort: 'low',
+      parent_session: 'sess_parser',
+      program: '/bin/sh',
+      args: [
+        '-c',
+        'printf "web child sk-canary-shared-0123456789" > "$AUTOMATA_SUBAGENT_SUMMARY"; printf 77 > "$AUTOMATA_SUBAGENT_TOKENS"',
+      ],
+      max_tokens: 1000,
+    }),
+  });
+  assert(start.ok, `delegation_start failed ${start.status}`);
+  const started = await start.json();
+  const runId = started.delegation_run.id;
+  let state = null;
+  for (let i = 0; i < 100; i++) {
+    state = await (await fetch(`${base}/api/state`)).json();
+    const run = (state.delegation?.runs || []).find((item) => item.id === runId);
+    if (run && run.status === 'done') break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert(
+    state.delegation.runs.some((item) => item.id === runId && item.status === 'done'),
+    'subagent completed',
+  );
+  const run = state.delegation.runs.find((item) => item.id === runId);
+  assert(run.permissions.join(',') === 'read,message', 'reviewer permissions narrowed');
+  assert(!run.summary.includes('canary'), 'subagent summary redacted');
+  const refreshed = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'delegation_list' }),
+  });
+  assert(refreshed.ok, 'delegation refresh');
+  await page.getByTestId('inspector-tab-subagents').click();
+  await page.locator(`[data-testid="subagent-row-${runId}"]`).waitFor();
+  const rowText = await page.locator(`[data-testid="subagent-row-${runId}"]`).innerText();
+  assert(rowText.includes('web trace child') && rowText.includes('done'), rowText);
+  const traceText = await page.locator(`[data-testid="subagent-trace-${runId}"]`).innerText();
+  assert(traceText.includes('spawned') && traceText.includes('completed'), traceText);
+
+  const sessionSuffix = Date.now();
+  const senderSession = `sess_a_${sessionSuffix}`;
+  const recipientSession = `sess_b_${sessionSuffix}`;
+  await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'message_policy',
+      allow_cross_session: false,
+      allowed_sessions: [],
+      max_messages_per_minute: 5,
+      max_body_chars: 200,
+    }),
+  });
+  const denied = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'message_send',
+      from: senderSession,
+      to: recipientSession,
+      body: 'hello',
+    }),
+  });
+  assert(!denied.ok, 'cross-session messaging defaults to opt-in refusal');
+  const policy = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'message_policy',
+      allow_cross_session: true,
+      allowed_sessions: [senderSession, recipientSession],
+      max_messages_per_minute: 5,
+      max_body_chars: 200,
+    }),
+  });
+  assert(policy.ok, 'message policy update');
+  const sent = await (
+    await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      body: JSON.stringify({
+        type: 'message_send',
+        from: senderSession,
+        to: recipientSession,
+        body: 'review sk-canary-0123456789 now',
+      }),
+    })
+  ).json();
+  assert(!sent.message.body.includes('canary'), 'message body redacted');
+  const inbox = await (
+    await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      body: JSON.stringify({ type: 'message_inbox', session: recipientSession }),
+    })
+  ).json();
+  assert(inbox.messages.length === 1, 'message inbox delivery');
+  const audit = await (await fetch(`${base}/api/state`)).json();
+  assert(
+    JSON.stringify(audit.delegation.message_audit).includes('cross_session_disabled'),
+    'message refusal audited',
+  );
+  assert(
+    !JSON.stringify(audit.delegation.message_audit).includes('sk-canary-0123456789'),
+    'message audit excludes body',
+  );
+
+  const workflow = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'workflow_run',
+      template: {
+        schema_version: 1,
+        name: 'ui-artifact-check',
+        phases: [
+          {
+            id: 'build',
+            title: 'Build',
+            program: '/bin/sh',
+            args: ['-c', 'printf "ui workflow artifact\\n" > artifact.txt'],
+            artifact: 'artifact.txt',
+          },
+          {
+            id: 'review',
+            title: 'Review',
+            program: '/bin/sh',
+            args: ['-c', 'test -s artifact.txt'],
+            review: true,
+          },
+          {
+            id: 'verify',
+            title: 'Verify',
+            program: '/bin/sh',
+            args: ['-c', 'grep -q "ui workflow artifact" artifact.txt'],
+            verify: true,
+            artifact: 'artifact.txt',
+          },
+        ],
+      },
+    }),
+  });
+  assert(workflow.ok, `workflow_run failed ${workflow.status}`);
+  const workflowBody = await workflow.json();
+  const workflowId = workflowBody.workflow_run.id;
+  assert(workflowBody.workflow_run.verified === true, 'workflow verified');
+  await page.locator(`[data-testid="workflow-run-${workflowId}"]`).waitFor();
+  const workflowText = await page.locator(`[data-testid="workflow-run-${workflowId}"]`).innerText();
+  assert(
+    workflowText.includes('verified yes') && workflowText.includes('artifact.txt'),
+    workflowText,
+  );
+  await page.screenshot({ path: path.join(artifacts, 'subagents-workflow.png') });
+  await reset('showcase');
+});
+
 await test('web E2E matrix recorded no unexpected console or page errors', async () => {
   assert(consoleErrors.length === 0, 'console errors: ' + consoleErrors.join('; '));
 });

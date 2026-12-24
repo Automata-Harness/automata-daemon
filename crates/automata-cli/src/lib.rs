@@ -45,6 +45,7 @@ pub mod board;
 mod capability;
 pub mod config;
 mod cost;
+pub mod delegation;
 pub mod doctor;
 pub mod extensions;
 pub mod finish;
@@ -263,6 +264,12 @@ const VERBS: &[Verb] = &[
         run: Some(bg_verb),
     },
     Verb {
+        name: "delegate",
+        summary: "run subagents, route messages and execute review workflows",
+        later: None,
+        run: Some(delegate_verb),
+    },
+    Verb {
         name: "trust",
         summary: "list, accept and decline the checkout's executable artifacts",
         later: None,
@@ -412,6 +419,7 @@ adapters! {
     session_archive_verb => session_archive::main,
     notify_verb => notify::main,
     bg_verb => background::main,
+    delegate_verb => delegation::main,
     cost_verb => cost::main,
 }
 

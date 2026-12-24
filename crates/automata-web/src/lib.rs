@@ -79,6 +79,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use automata_cli::background::{BackgroundManager, TaskSpec as BackgroundTaskSpec};
+use automata_cli::delegation::{DelegationManager, SubagentSpec, WorkflowTemplate};
 use automata_net::notify::{
     DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
     now_ms as notify_now_ms,
@@ -217,6 +218,7 @@ pub struct WebState {
     shares: Arc<Mutex<BTreeMap<String, ShareRecord>>>,
     notifications: Arc<Mutex<notifications::NotificationCenter>>,
     background: Arc<Mutex<BackgroundManager>>,
+    delegation: Arc<Mutex<DelegationManager>>,
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +344,7 @@ impl WebState {
             workspace,
         )));
         let background = Arc::new(Mutex::new(open_background_manager(workspace)));
+        let delegation = Arc::new(Mutex::new(open_delegation_manager(workspace)));
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
@@ -362,6 +365,7 @@ impl WebState {
             shares: Arc::new(Mutex::new(BTreeMap::new())),
             notifications,
             background,
+            delegation,
         }
     }
 
@@ -403,6 +407,7 @@ impl WebState {
             &workspace,
         )));
         let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
+        let delegation = Arc::new(Mutex::new(open_delegation_manager(&workspace)));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
@@ -423,6 +428,7 @@ impl WebState {
             shares: Arc::new(Mutex::new(BTreeMap::new())),
             notifications,
             background,
+            delegation,
         })
     }
 
@@ -451,6 +457,7 @@ impl WebState {
             &workspace,
         )));
         let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
+        let delegation = Arc::new(Mutex::new(open_delegation_manager(&workspace)));
         let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
@@ -475,6 +482,7 @@ impl WebState {
             shares: Arc::new(Mutex::new(BTreeMap::new())),
             notifications,
             background,
+            delegation,
         })
     }
 
@@ -535,6 +543,7 @@ impl WebState {
         self.attach_presence(&mut snapshot);
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
         snapshot
     }
 
@@ -554,6 +563,7 @@ impl WebState {
         self.attach_presence(&mut snapshot);
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
         snapshot
     }
 
@@ -1169,6 +1179,7 @@ impl WebState {
         };
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -1191,6 +1202,7 @@ impl WebState {
         drop(state);
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -2234,6 +2246,13 @@ impl WebState {
         }
         if kind.starts_with("background_") {
             return self.apply_background_action(action, surface);
+        }
+        if kind.starts_with("delegation_")
+            || kind.starts_with("message_")
+            || kind.starts_with("workflow_")
+            || kind == "stop_subagent"
+        {
+            return self.apply_delegation_action(action, surface);
         }
         if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command")
             || kind.starts_with("automation_")
@@ -4102,6 +4121,20 @@ pub const UI_ACTIONS: &[&str] = &[
     "background_diff",
     "background_cleanup",
     "background_recover",
+    "delegation_limits",
+    "delegation_start",
+    "delegation_list",
+    "delegation_status",
+    "delegation_trace",
+    "delegation_cancel",
+    "stop_subagent",
+    "message_policy",
+    "message_send",
+    "message_inbox",
+    "message_audit",
+    "workflow_run",
+    "workflow_list",
+    "workflow_status",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4224,6 +4257,7 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                     web.attach_presence(&mut snapshot);
                     web.attach_notifications(&mut snapshot);
                     web.attach_background(&mut snapshot);
+                    web.attach_delegation(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
@@ -5280,6 +5314,290 @@ impl WebState {
             _ => Err(ActionError::new(
                 "unknown_action",
                 format!("unknown background action `{kind}`"),
+            )),
+        }
+    }
+}
+
+fn open_delegation_manager(workspace: &Path) -> DelegationManager {
+    DelegationManager::open(workspace).unwrap_or_else(|_| {
+        DelegationManager::open(std::env::temp_dir())
+            .unwrap_or_else(|_| unreachable!("temporary delegation state opens"))
+    })
+}
+
+impl WebState {
+    fn attach_delegation(&self, snapshot: &mut Value) {
+        let mut manager = self
+            .delegation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut delegation = manager.snapshot().unwrap_or_else(|_| {
+            json!({
+                "limits": manager.limits(),
+                "runs": [],
+                "subagents": [],
+            })
+        });
+        delegation["workflows"] = json!(manager.workflow_runs().unwrap_or_default());
+        delegation["message_policy"] = json!(manager.message_policy().unwrap_or_default());
+        delegation["message_audit"] = json!(manager.message_audit(20).unwrap_or_default());
+        let rows = delegation
+            .get("subagents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(existing) = snapshot.get_mut("subagents").and_then(Value::as_array_mut) {
+            for row in rows {
+                let id = row.get("id").cloned();
+                let present = id
+                    .as_ref()
+                    .is_some_and(|id| existing.iter().any(|item| item.get("id") == Some(id)));
+                if !present {
+                    existing.push(row);
+                }
+            }
+        } else {
+            snapshot["subagents"] = json!(rows);
+        }
+        snapshot["delegation"] = delegation;
+    }
+
+    fn delegation_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_delegation_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = || -> Result<String, ActionError> {
+            action
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ActionError::new("invalid_request", "id is required"))
+        };
+        let mut manager = self
+            .delegation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kind {
+            "delegation_limits" => {
+                let mut limits = manager.limits().clone();
+                let read_u64 = |key: &str, current: u64| -> Result<u64, ActionError> {
+                    match action.get(key) {
+                        Some(value) => value.as_u64().ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("{key} must be a non-negative integer"),
+                            )
+                        }),
+                        None => Ok(current),
+                    }
+                };
+                limits.max_concurrent = u32::try_from(read_u64(
+                    "max_concurrent",
+                    u64::from(limits.max_concurrent),
+                )?)
+                .map_err(|_| {
+                    ActionError::new("invalid_request", "max_concurrent is out of range")
+                })?;
+                limits.max_depth =
+                    u32::try_from(read_u64("max_depth", u64::from(limits.max_depth))?).map_err(
+                        |_| ActionError::new("invalid_request", "max_depth is out of range"),
+                    )?;
+                limits.max_children_per_parent = u32::try_from(read_u64(
+                    "max_children_per_parent",
+                    u64::from(limits.max_children_per_parent),
+                )?)
+                .map_err(|_| {
+                    ActionError::new("invalid_request", "max_children_per_parent is out of range")
+                })?;
+                limits.budget_tokens_total =
+                    read_u64("budget_tokens_total", limits.budget_tokens_total)?;
+                limits.budget_tokens_per_run =
+                    read_u64("budget_tokens_per_run", limits.budget_tokens_per_run)?;
+                limits.max_duration_ms = read_u64("max_duration_ms", limits.max_duration_ms)?;
+                manager
+                    .set_limits(limits)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, None)
+            }
+            "delegation_start" => {
+                let spec: SubagentSpec =
+                    serde_json::from_value(action.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("subagent: {error}"))
+                    })?;
+                let run = manager
+                    .start(spec)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_run", json!(run))))
+            }
+            "delegation_list" => {
+                drop(manager);
+                self.delegation_response(surface, None)
+            }
+            "delegation_status" => {
+                let run = manager
+                    .task(&id()?)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_run", json!(run))))
+            }
+            "delegation_trace" => {
+                let trace = manager
+                    .trace(&id()?)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_trace", json!(trace))))
+            }
+            "delegation_cancel" | "stop_subagent" => {
+                let run = manager
+                    .cancel(&id()?)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_run", json!(run))))
+            }
+            "message_policy" => {
+                let mut policy = manager
+                    .message_policy()
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                if let Some(value) = action.get("allow_cross_session") {
+                    policy.allow_cross_session = value.as_bool().ok_or_else(|| {
+                        ActionError::new("invalid_request", "allow_cross_session must be boolean")
+                    })?;
+                }
+                if let Some(value) = action.get("allowed_sessions") {
+                    let sessions: Vec<String> =
+                        serde_json::from_value(value.clone()).map_err(|error| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("allowed_sessions: {error}"),
+                            )
+                        })?;
+                    policy.allowed_sessions = sessions;
+                }
+                if let Some(value) = action.get("max_messages_per_minute") {
+                    policy.max_messages_per_minute =
+                        u32::try_from(value.as_u64().ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                "max_messages_per_minute must be a non-negative integer",
+                            )
+                        })?)
+                        .map_err(|_| {
+                            ActionError::new(
+                                "invalid_request",
+                                "max_messages_per_minute is out of range",
+                            )
+                        })?;
+                }
+                if let Some(value) = action.get("max_body_chars") {
+                    policy.max_body_chars = u32::try_from(value.as_u64().ok_or_else(|| {
+                        ActionError::new(
+                            "invalid_request",
+                            "max_body_chars must be a non-negative integer",
+                        )
+                    })?)
+                    .map_err(|_| {
+                        ActionError::new("invalid_request", "max_body_chars is out of range")
+                    })?;
+                }
+                let policy = manager
+                    .set_message_policy(policy)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("message_policy", json!(policy))))
+            }
+            "message_send" => {
+                let from = action
+                    .get("from")
+                    .or_else(|| action.get("from_session"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let to = action
+                    .get("to")
+                    .or_else(|| action.get("to_session"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let body = action.get("body").and_then(Value::as_str).unwrap_or("");
+                let message = manager
+                    .send_message(from, to, body)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("message", json!(message))))
+            }
+            "message_inbox" => {
+                let session = action.get("session").and_then(Value::as_str).unwrap_or("");
+                let messages = manager
+                    .inbox(session)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("messages", json!(messages))))
+            }
+            "message_audit" => {
+                let limit = action
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(50);
+                let audit = manager
+                    .message_audit(limit)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("message_audit", json!(audit))))
+            }
+            "workflow_run" => {
+                let value = action.get("template").cloned().ok_or_else(|| {
+                    ActionError::new("invalid_request", "template object is required")
+                })?;
+                let template: WorkflowTemplate =
+                    serde_json::from_value(value).map_err(|error| {
+                        ActionError::new("invalid_request", format!("workflow template: {error}"))
+                    })?;
+                let run = manager
+                    .run_workflow(template)
+                    .map_err(|error| ActionError::new("workflow_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("workflow_run", json!(run))))
+            }
+            "workflow_list" => {
+                drop(manager);
+                self.delegation_response(surface, None)
+            }
+            "workflow_status" => {
+                let run = manager
+                    .workflow_run(&id()?)
+                    .map_err(|error| ActionError::new("workflow_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("workflow_run", json!(run))))
+            }
+            _ => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown delegation action `{kind}`"),
             )),
         }
     }
@@ -7324,6 +7642,243 @@ capabilities = ["ui:block"]
             ))
             .map_err(|error| error.message().to_owned())?;
         assert!(recovered["background_recovery"]["orphaned"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_web_actions_narrow_permissions_track_trace_messages_and_workflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-delegation")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let rt = tokio::runtime::Runtime::new()?;
+        let before = web.snapshot_for_surface(automata_core::Surface::Web);
+        let sessions_before = before["sessions"].clone();
+        let open_before = before["open_sessions"].clone();
+        let limits = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "delegation_limits",
+                    "max_concurrent": 2,
+                    "max_depth": 2,
+                    "max_children_per_parent": 2,
+                    "budget_tokens_total": 5000,
+                    "budget_tokens_per_run": 2000,
+                    "max_duration_ms": 5000
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(limits["delegation"]["limits"]["max_concurrent"], 2);
+        let started = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "delegation_start",
+                    "task": "trace child",
+                    "title": "trace child",
+                    "role": "reviewer",
+                    "model": "deepseek-flash",
+                    "effort": "low",
+                    "parent_session": "sess_demo",
+                    "program": "/bin/sh",
+                    "args": ["-c", "printf 'child summary sk-canary-1234567890' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 42 > \"$AUTOMATA_SUBAGENT_TOKENS\""],
+                    "max_tokens": 1000
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let id = started["delegation_run"]["id"]
+            .as_str()
+            .ok_or("delegation id")?
+            .to_owned();
+        let mut finished = false;
+        for _ in 0..1_000 {
+            let snapshot = web.snapshot_for_surface(automata_core::Surface::Web);
+            if snapshot["delegation"]["runs"]
+                .as_array()
+                .is_some_and(|runs| {
+                    runs.iter()
+                        .any(|run| run["id"] == id.as_str() && run["status"] == "done")
+                })
+            {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(finished, "subagent did not complete");
+        let snapshot = web.snapshot_for_surface(automata_core::Surface::Web);
+        let run = snapshot["delegation"]["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["id"] == id.as_str()))
+            .ok_or("run in snapshot")?;
+        assert_eq!(run["permissions"], json!(["read", "message"]));
+        assert_eq!(run["used_tokens"], 42);
+        assert!(run["summary"].as_str().unwrap_or("").contains("[REDACTED]"));
+        assert!(!run["summary"].as_str().unwrap_or("").contains("canary"));
+        let row = snapshot["subagents"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+            .ok_or("runtime subagent row")?;
+        assert_eq!(row["task"], "trace child");
+        assert_eq!(row["status"], "done");
+        assert!(
+            row["trace"]
+                .as_array()
+                .is_some_and(|trace| !trace.is_empty())
+        );
+        let normalize = |snap: &Value| -> Value {
+            let sessions: Vec<Value> = snap["sessions"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            json!({
+                                "id": item["id"],
+                                "title": item["title"],
+                                "status": item["status"],
+                                "active": item["active"],
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let open: Vec<Value> = snap["open_sessions"]
+                .as_array()
+                .map(|items| items.iter().map(|item| item["id"].clone()).collect())
+                .unwrap_or_default();
+            json!({"sessions": sessions, "open": open})
+        };
+        let before_norm =
+            normalize(&json!({"sessions": sessions_before, "open_sessions": open_before}));
+        assert_eq!(normalize(&snapshot), before_norm);
+        let trace = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "delegation_trace", "id": id}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let events: Vec<&str> = trace["delegation_trace"]
+            .as_array()
+            .ok_or("trace")?
+            .iter()
+            .filter_map(|entry| entry["event"].as_str())
+            .collect();
+        assert_eq!(events, vec!["spawned", "started", "completed"]);
+
+        let denied = rt.block_on(web.apply_for_surface(
+            &json!({"type": "message_send", "from": "sess_a", "to": "sess_b", "body": "hello"}),
+            automata_core::Surface::Web,
+        ));
+        assert!(denied.is_err(), "cross-session messaging must be opt-in");
+        rt.block_on(web.apply_for_surface(
+            &json!({
+                "type": "message_policy",
+                "allow_cross_session": true,
+                "allowed_sessions": ["sess_a", "sess_b"],
+                "max_messages_per_minute": 5,
+                "max_body_chars": 200
+            }),
+            automata_core::Surface::Web,
+        ))
+        .map_err(|error| error.message().to_owned())?;
+        let sent = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "message_send",
+                    "from": "sess_a",
+                    "to": "sess_b",
+                    "body": "review sk-canary-1234567890 please"
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert!(
+            !sent["message"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("canary")
+        );
+        assert!(
+            sent["message"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[REDACTED]")
+        );
+        let inbox = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "message_inbox", "session": "sess_b"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(inbox["messages"].as_array().map(Vec::len), Some(1));
+        let audit = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "message_audit", "limit": 50}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let audit_text = audit["message_audit"].to_string();
+        assert!(
+            audit_text.contains("cross_session_disabled"),
+            "{audit_text}"
+        );
+        assert!(audit_text.contains("\"sent\""), "{audit_text}");
+        assert!(!audit_text.contains("canary"), "{audit_text}");
+        assert!(!audit_text.contains("review sk"), "{audit_text}");
+
+        let workflow = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "workflow_run",
+                    "template": {
+                        "schema_version": 1,
+                        "name": "web-artifact-check",
+                        "phases": [
+                            {
+                                "id": "build",
+                                "title": "Build artifact",
+                                "program": "/bin/sh",
+                                "args": ["-c", "printf 'web workflow output\\n' > artifact.txt"],
+                                "artifact": "artifact.txt"
+                            },
+                            {
+                                "id": "review",
+                                "title": "Review artifact",
+                                "program": "/bin/sh",
+                                "args": ["-c", "test -s artifact.txt"],
+                                "review": true
+                            },
+                            {
+                                "id": "verify",
+                                "title": "Verify output",
+                                "program": "/bin/sh",
+                                "args": ["-c", "grep -q 'web workflow output' artifact.txt"],
+                                "verify": true,
+                                "artifact": "artifact.txt"
+                            }
+                        ]
+                    }
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(workflow["workflow_run"]["verified"], true);
+        assert_eq!(workflow["workflow_run"]["status"], "completed");
+        assert_eq!(
+            workflow["workflow_run"]["artifacts"][0]["path"],
+            "artifact.txt"
+        );
+        let listed = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "workflow_list"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            listed["delegation"]["workflows"].as_array().map(Vec::len),
+            Some(1)
+        );
         Ok(())
     }
 }
