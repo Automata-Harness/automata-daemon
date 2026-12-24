@@ -35,6 +35,7 @@ mod permissions;
 mod plan;
 mod prompt_queue;
 mod reach;
+mod remote;
 mod replay;
 mod rewind;
 mod serve;

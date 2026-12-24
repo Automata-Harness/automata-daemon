@@ -57,6 +57,7 @@ mod output;
 mod permissions;
 mod plan;
 pub mod records;
+pub mod remote;
 pub mod replay;
 mod run;
 // The daemon admits its provider through the same function `automata run` uses, so
@@ -214,6 +215,12 @@ const VERBS: &[Verb] = &[
         run: Some(auth_verb),
     },
     Verb {
+        name: "remote",
+        summary: "configure authenticated TLS remote access and manage tokens",
+        later: None,
+        run: Some(remote_verb),
+    },
+    Verb {
         name: "trust",
         summary: "list, accept and decline the checkout's executable artifacts",
         later: None,
@@ -354,6 +361,7 @@ adapters! {
     update_verb => update::main,
     support_verb => support::main,
     auth_verb => auth::main,
+    remote_verb => remote::main,
     skills_verb => skills::main,
     trust_verb => trust::main,
     addons_verb => addons::main,

@@ -116,6 +116,8 @@ pub struct ServeConfig {
     pub limits: Limits,
     /// The configuration layers the daemon watches for reloads.
     pub layers: Layers,
+    /// Derived workspace state directory (remote config/tokens live here).
+    pub state_dir: PathBuf,
     /// Shared last-known-good effective configuration cache.
     pub config_cache: Arc<Mutex<Option<Resolved>>>,
     /// Workspace-owned plugin runtime shared by the daemon and hosted clients.
@@ -272,6 +274,18 @@ pub enum ServeError {
         /// What the filesystem said.
         source: io::Error,
     },
+    /// The peer on a Unix socket is not the daemon's effective user.
+    Peer {
+        /// Peer UID reported by the kernel.
+        found: u32,
+        /// Expected effective UID.
+        expected: u32,
+    },
+    /// The remote TLS listener could not be prepared or started.
+    Remote {
+        /// Actionable reason.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ServeError {
@@ -287,6 +301,11 @@ impl std::fmt::Display for ServeError {
                 write!(f, "cannot check the workspace's trust record: {message}")
             }
             ServeError::Policy { message } => write!(f, "managed policy refused start: {message}"),
+            ServeError::Peer { found, expected } => write!(
+                f,
+                "refused a Unix socket peer with uid {found}: this daemon serves only uid {expected}"
+            ),
+            ServeError::Remote { message } => write!(f, "remote TLS listener refused: {message}"),
             ServeError::Unexpandable { value } => write!(
                 f,
                 "`{value}` starts with `~`, which this build expands only as `~/...` with a \
@@ -354,7 +373,9 @@ impl std::error::Error for ServeError {
             | ServeError::SocketPathTooLong { .. }
             | ServeError::Untrusted { .. }
             | ServeError::Trust { .. }
-            | ServeError::Policy { .. } => None,
+            | ServeError::Policy { .. }
+            | ServeError::Peer { .. }
+            | ServeError::Remote { .. } => None,
         }
     }
 }
@@ -587,6 +608,7 @@ fn start_with_trust(
         layers: layers.clone(),
         config_cache: Arc::clone(&config_cache),
         plugin_runtime,
+        state_dir: state_dir.clone(),
     };
     // The production launcher starts `python3 -m automata_runtime` in the workspace
     // root behind `automata-sandbox-exec`, through the same profile and the same
@@ -972,6 +994,8 @@ pub const MAX_CONSECUTIVE_ACCEPT_FAILURES: u32 = 8;
 /// A failure to serve one connection is logged and forgotten: the daemon's job
 /// is the workspace, and one client's bad luck is not the workspace's problem.
 pub fn serve(config: &ServeConfig, backend: Arc<dyn Backend>) -> Result<(), ServeError> {
+    let remote_binding = crate::remote::prepare(&config.state_dir)
+        .map_err(|message| ServeError::Remote { message })?;
     let listener = bind(&config.socket)?;
     // After the bind, never before: a refused start that had already announced
     // a socket would send an operator looking for a file that does not exist.
@@ -997,7 +1021,21 @@ pub fn serve(config: &ServeConfig, backend: Arc<dyn Backend>) -> Result<(), Serv
                 }
             });
     }
-    let hub = Arc::new(Hub::new(backend, config.identity.clone(), config.limits));
+    let mut hub_builder = Hub::new(backend, config.identity.clone(), config.limits);
+    if remote_binding.is_some() {
+        hub_builder = hub_builder.with_authenticator(Arc::new(
+            automata_cli::remote::RemoteAuthenticator::new(config.state_dir.clone()),
+        ));
+    }
+    let hub = Arc::new(hub_builder);
+    if let Some(binding) = remote_binding {
+        eprintln!(
+            "automatad: serving authenticated TLS remote on {}",
+            binding.address
+        );
+        crate::remote::spawn(Arc::clone(&hub), binding, config.state_dir.clone())
+            .map_err(|message| ServeError::Remote { message })?;
+    }
     let watcher_publisher: Arc<dyn Publisher> = hub.clone();
     spawn_config_watcher(
         config.layers.clone(),
@@ -1316,6 +1354,8 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), ServeError> {
 /// All three are dups of one file descriptor, so they share the socket and the
 /// connection is not half-closed by a clone going away.
 pub fn attach(hub: &Arc<Hub>, stream: UnixStream) -> Result<(), ServeError> {
+    let expected = nix::unistd::geteuid().as_raw();
+    check_peer_uid(&stream, expected)?;
     let reader = stream
         .try_clone()
         .map_err(|source| ServeError::Duplicate { source })?;
@@ -1323,7 +1363,22 @@ pub fn attach(hub: &Arc<Hub>, stream: UnixStream) -> Result<(), ServeError> {
         .try_clone()
         .map_err(|source| ServeError::Duplicate { source })?;
     let disconnect: Arc<dyn Disconnect> = Arc::new(disconnect);
-    hub.attach(reader, stream, disconnect);
+    hub.attach_local(reader, stream, disconnect);
+    Ok(())
+}
+
+/// Refuse a Unix-socket connection whose kernel-reported UID is not ours.
+fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), ServeError> {
+    let credentials: nix::sys::socket::UnixCredentials =
+        nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials).map_err(
+            |error| ServeError::Duplicate {
+                source: io::Error::other(error.to_string()),
+            },
+        )?;
+    let found = credentials.uid();
+    if found != expected {
+        return Err(ServeError::Peer { found, expected });
+    }
     Ok(())
 }
 
@@ -3889,6 +3944,25 @@ history = \"merge\"
         assert!(view.pending);
         cleanup(&directory);
         cleanup(&record);
+        Ok(())
+    }
+    #[test]
+    fn unix_socket_peer_must_match_the_daemon_uid() -> Result<(), Box<dyn Error>> {
+        let (server, _client) = UnixStream::pair()?;
+        let expected = nix::unistd::geteuid().as_raw();
+        check_peer_uid(&server, expected)?;
+        let error = check_peer_uid(&server, expected.wrapping_add(1))
+            .expect_err("a different peer uid must be refused");
+        match error {
+            ServeError::Peer {
+                found,
+                expected: want,
+            } => {
+                assert_eq!(found, expected);
+                assert_eq!(want, expected.wrapping_add(1));
+            }
+            other => return Err(format!("expected ServeError::Peer, got {other:?}").into()),
+        }
         Ok(())
     }
 }

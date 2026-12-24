@@ -78,6 +78,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use automata_provider::discovery::ModelDeclaration;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Query, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -181,6 +182,12 @@ const BOOT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/boot.js"));
 const APP_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_bg.wasm"));
 const UI_MARKER: &str = "X-Automata-UI";
 const MAX_PROMPT_CHARS: usize = 20_000;
+/// Maximum JSON body accepted by the mutating action route.
+pub const MAX_ACTION_BODY_BYTES: usize = 1024 * 1024;
+/// Default burst of mutating actions allowed per rate window.
+pub const DEFAULT_ACTION_LIMIT: u32 = 120;
+/// Default rate window for mutating actions.
+pub const DEFAULT_ACTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Default loopback port for the daemon-hosted web surface.
 pub const DEFAULT_PORT: u16 = 8787;
 
@@ -196,6 +203,39 @@ pub struct WebState {
     todo_control: Arc<Mutex<Option<(String, Value)>>>,
     goal_control: Arc<Mutex<Option<(String, Value)>>>,
     url: Arc<Mutex<Option<String>>>,
+    action_rate: Arc<Mutex<ActionWindow>>,
+}
+
+#[derive(Debug)]
+struct ActionWindow {
+    limit: u32,
+    window: std::time::Duration,
+    start: std::time::Instant,
+    count: u32,
+}
+
+impl ActionWindow {
+    fn new(limit: u32, window: std::time::Duration) -> Self {
+        Self {
+            limit,
+            window,
+            start: std::time::Instant::now(),
+            count: 0,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        if now.duration_since(self.start) >= self.window {
+            self.start = now;
+            self.count = 0;
+        }
+        if self.count >= self.limit {
+            false
+        } else {
+            self.count = self.count.saturating_add(1);
+            true
+        }
+    }
 }
 
 impl std::fmt::Debug for WebState {
@@ -241,6 +281,10 @@ impl WebState {
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
+            action_rate: Arc::new(Mutex::new(ActionWindow::new(
+                DEFAULT_ACTION_LIMIT,
+                DEFAULT_ACTION_WINDOW,
+            ))),
         }
     }
 
@@ -288,6 +332,10 @@ impl WebState {
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
+            action_rate: Arc::new(Mutex::new(ActionWindow::new(
+                DEFAULT_ACTION_LIMIT,
+                DEFAULT_ACTION_WINDOW,
+            ))),
         })
     }
 
@@ -326,6 +374,10 @@ impl WebState {
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
+            action_rate: Arc::new(Mutex::new(ActionWindow::new(
+                DEFAULT_ACTION_LIMIT,
+                DEFAULT_ACTION_WINDOW,
+            ))),
         })
     }
 
@@ -2887,6 +2939,7 @@ pub fn router(web: WebState) -> Router {
         .route("/api/tui/context", get(tui_context))
         .route("/api/events", get(events))
         .route("/api/action", post(action))
+        .layer(DefaultBodyLimit::max(MAX_ACTION_BODY_BYTES))
         .with_state(web)
 }
 
@@ -3292,11 +3345,26 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
         .into_response()
 }
 
+impl WebState {
+    fn allow_action(&self) -> bool {
+        self.action_rate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow(std::time::Instant::now())
+    }
+}
+
 async fn action(
     AxumState(web): AxumState<WebState>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    if !web.allow_action() {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &json!({"error": "action rate limit exceeded", "code": "rate_limited"}),
+        );
+    }
     if let Err(error) = guard_action(&headers) {
         return json_response(error.0, &error.1);
     }
@@ -3324,7 +3392,17 @@ fn guard_action(headers: &HeaderMap) -> Result<(), (StatusCode, Value)> {
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
     {
-        if !origin.starts_with("http://127.0.0.1:") && !origin.starts_with("http://localhost:") {
+        let origin = origin.trim();
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        let same_origin = match host {
+            Some(host) => origin == format!("http://{host}") || origin == format!("https://{host}"),
+            None => {
+                origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")
+            }
+        };
+        if origin == "null" || !same_origin {
             return Err((
                 StatusCode::FORBIDDEN,
                 json!({"error": "cross-origin write refused", "code": "bad_origin"}),
@@ -3354,6 +3432,13 @@ fn json_response(status: StatusCode, value: &Value) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     let _ = headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    let _ = headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    let _ = headers.insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static(
+            "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'",
+        ),
+    );
     response
 }
 
@@ -3716,6 +3801,38 @@ mod tests {
         );
         let _ = headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         assert!(guard_action(&headers).is_ok());
+    }
+
+    #[test]
+    fn action_guard_refuses_spoofed_host_null_origin_and_csrf() {
+        let mut headers = HeaderMap::new();
+        let _ = headers.insert(UI_MARKER, HeaderValue::from_static("1"));
+        let _ = headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
+        let _ = headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9999"),
+        );
+        assert!(guard_action(&headers).is_err(), "origin must match Host");
+        let _ = headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(guard_action(&headers).is_err(), "null origin is opaque");
+        let _ = headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8787"),
+        );
+        assert!(guard_action(&headers).is_ok());
+        let _ = headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(guard_action(&headers).is_err(), "cross-site write refused");
+    }
+
+    #[test]
+    fn action_rate_window_limits_bursts_and_recovers_after_window() {
+        let start = std::time::Instant::now();
+        let mut window = ActionWindow::new(2, std::time::Duration::from_secs(10));
+        window.start = start;
+        assert!(window.allow(start));
+        assert!(window.allow(start));
+        assert!(!window.allow(start), "third action in window is limited");
+        assert!(window.allow(start + std::time::Duration::from_secs(10)));
     }
 
     #[test]
