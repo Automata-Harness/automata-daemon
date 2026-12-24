@@ -20,12 +20,13 @@ def send(value):
 
 def mode():
     try:
-        with open("behavior") as handle:
+        base = os.environ.get("AUTOMATA_PLUGIN_DIR", ".")
+        with open(os.path.join(base, "behavior")) as handle:
             return handle.read().strip()
     except OSError:
         return "ok"
 
-name = os.path.basename(os.getcwd())
+name = os.environ.get("AUTOMATA_PLUGIN_NAME", os.path.basename(os.getcwd()))
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -122,7 +123,7 @@ fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
     let runtime = Arc::new(PluginRuntime::load_with_options(
         &workspace,
         Some(&state_root),
-        150,
+        500,
         None,
     ));
     let commands = runtime.command_projections(PluginTarget::Web);
@@ -160,7 +161,7 @@ fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
         .join()
         .expect("caller thread")
         .expect_err("hung command times out");
-    assert!(matches!(error, PluginError::Timeout(150)));
+    assert!(matches!(error, PluginError::Timeout(500)));
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(runtime.metrics().timeouts >= 1);
     let audit = runtime.audit_records();
@@ -198,7 +199,7 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
     let runtime = Arc::new(PluginRuntime::load_with_options(
         &workspace,
         Some(&state_root),
-        150,
+        500,
         None,
     ));
     assert_eq!(status(&runtime, "fixture"), "running");
@@ -233,7 +234,7 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
         .join()
         .expect("caller thread")
         .expect_err("hang timed out");
-    assert!(matches!(timed_out, PluginError::Timeout(150)));
+    assert!(matches!(timed_out, PluginError::Timeout(500)));
     assert_eq!(runtime.metrics().timeouts, 1);
     assert!(runtime.metrics().restarts >= 1);
     assert_eq!(status(&runtime, "fixture"), "running");

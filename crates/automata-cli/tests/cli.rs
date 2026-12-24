@@ -1601,6 +1601,17 @@ fn plugins_validate_cli_accepts_v2_manifest_and_refuses_unknown_capability()
         "{}",
         stdout(&list)
     );
+    assert!(
+        stdout(&list).contains("trust=unsigned"),
+        "{}",
+        stdout(&list)
+    );
+    assert!(
+        stdout(&list).contains("signature=unsigned"),
+        "{}",
+        stdout(&list)
+    );
+    assert!(stdout(&list).contains("isolation="), "{}", stdout(&list));
     assert!(stderr(&list).is_empty(), "{}", stderr(&list));
 
     let show = run(&[

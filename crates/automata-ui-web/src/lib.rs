@@ -129,6 +129,8 @@ struct Snapshot {
     #[serde(default)]
     plugin_commands: Vec<PluginCommandInfo>,
     #[serde(default)]
+    plugin_projections: Value,
+    #[serde(default)]
     automations: Value,
 }
 
@@ -2356,9 +2358,77 @@ fn render_custom_pane_web(raw: &Value) -> String {
 }
 
 fn render_plugins_panel(snapshot: &Snapshot) -> String {
-    let plugins = snapshot.plugins.iter().map(|plugin| {
-        format!("<div class=\"plugin-row\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>", escape_html(&plugin.state), escape_html(&plugin.name), escape_html(&plugin.description))
-    }).collect::<String>();
+    let plugins = if let Some(projections) = snapshot
+        .plugin_projections
+        .get("plugins")
+        .and_then(Value::as_array)
+    {
+        projections
+            .iter()
+            .map(|plugin| {
+                let name = plugin.get("name").and_then(Value::as_str).unwrap_or("");
+                let status = plugin
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let description = plugin
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let trust = plugin
+                    .get("trust_label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unsigned");
+                let signature = plugin
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let isolation = plugin
+                    .get("isolation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let mut warning_html = String::new();
+                for warning in [
+                    plugin.get("isolation_warning").and_then(Value::as_str),
+                    plugin.get("trust_warning").and_then(Value::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|warning| !warning.is_empty())
+                {
+                    warning_html.push_str(&format!(
+                        "<div class=\"plugin-warning\" role=\"status\">{}</div>",
+                        escape_html(warning)
+                    ));
+                }
+                format!(
+                    "<div class=\"plugin-row\" data-trust=\"{}\" data-isolation=\"{}\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div><div class=\"plugin-labels\">trust {} &middot; signature {} &middot; isolation {}</div>{}</div></div>",
+                    escape_html(trust),
+                    escape_html(isolation),
+                    escape_html(status),
+                    escape_html(name),
+                    escape_html(description),
+                    escape_html(trust),
+                    escape_html(signature),
+                    escape_html(isolation),
+                    warning_html,
+                )
+            })
+            .collect::<String>()
+    } else {
+        snapshot
+            .plugins
+            .iter()
+            .map(|plugin| {
+                format!(
+                    "<div class=\"plugin-row\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>",
+                    escape_html(&plugin.state),
+                    escape_html(&plugin.name),
+                    escape_html(&plugin.description)
+                )
+            })
+            .collect::<String>()
+    };
     let pane = snapshot
         .plugin_pane
         .as_ref()
@@ -2972,5 +3042,45 @@ mod tests {
         let html = super::render_plugins_panel(&snapshot);
         assert!(html.contains(r#"data-pane-kind="fallback""#), "{html}");
         assert!(html.contains("No web view"), "{html}");
+    }
+    #[test]
+    fn plugin_projection_labels_show_trust_isolation_and_warnings() {
+        let mut snapshot = document_snapshot(None);
+        snapshot.plugin_projections = json!({
+            "plugins": [
+                {
+                    "name": "signed-plugin",
+                    "status": "running",
+                    "description": "Verified plugin",
+                    "trust_label": "signed:acme",
+                    "signature": "verified",
+                    "isolation": "sandbox:landlock",
+                    "isolation_warning": null,
+                    "trust_warning": null
+                },
+                {
+                    "name": "loose-plugin",
+                    "status": "running",
+                    "description": "Unsandboxed plugin",
+                    "trust_label": "unsigned",
+                    "signature": "unsigned",
+                    "isolation": "unsandboxed",
+                    "isolation_warning": "plugin loose-plugin runs UNSANDBOXED: no launcher",
+                    "trust_warning": "unsigned plugin: publisher identity is unverified"
+                }
+            ]
+        });
+        let html = super::render_plugins_panel(&snapshot);
+        assert!(html.contains(r#"data-trust="signed:acme""#), "{html}");
+        assert!(
+            html.contains(r#"data-isolation="sandbox:landlock""#),
+            "{html}"
+        );
+        assert!(html.contains("trust signed:acme"), "{html}");
+        assert!(html.contains("signature verified"), "{html}");
+        assert!(html.contains("isolation unsandboxed"), "{html}");
+        assert!(html.contains("runs UNSANDBOXED"), "{html}");
+        assert!(html.contains("unsigned plugin"), "{html}");
+        assert!(html.contains(r#"class="plugin-warning""#), "{html}");
     }
 }
