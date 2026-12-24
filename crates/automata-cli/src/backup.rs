@@ -146,7 +146,8 @@ fn next_temp_name(base: &Path, suffix: &str) -> PathBuf {
     let name = base
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("automata-backup");
+        .unwrap_or("automata-backup")
+        .trim_start_matches('.');
     parent.join(format!(
         ".{name}.{suffix}.{}.{}",
         std::process::id(),
