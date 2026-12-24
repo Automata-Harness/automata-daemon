@@ -174,11 +174,11 @@ mod checkpoint;
 mod daemon;
 use daemon::DaemonRuntime;
 
-const INDEX_HTML: &str = include_str!("../static/index.html");
-const STYLES_CSS: &str = include_str!("../static/styles.css");
-const APP_JS: &str = include_str!("../static/app.js");
-const BOOT_JS: &str = include_str!("../static/boot.js");
-const APP_WASM: &[u8] = include_bytes!("../static/app_bg.wasm");
+const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+const STYLES_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/styles.css"));
+const APP_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
+const BOOT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/boot.js"));
+const APP_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_bg.wasm"));
 const UI_MARKER: &str = "X-Automata-UI";
 const MAX_PROMPT_CHARS: usize = 20_000;
 /// Default loopback port for the daemon-hosted web surface.
