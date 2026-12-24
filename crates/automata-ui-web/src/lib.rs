@@ -2640,6 +2640,58 @@ mod tests {
     }
 
     #[test]
+    fn shared_region_document_covers_every_region_and_overlay_changes_dom() {
+        use automata_ui::regions::{DISPLAYED_REGIONS, merge_overlay, overlay_from_nodes};
+        let default_value: Value = serde_json::from_str(automata_ui::document::fixtures::REGIONS)
+            .expect("regions fixture");
+        let snapshot = document_snapshot(Some(default_value.clone()));
+        let html = render_ui_document(&snapshot);
+        for spec in DISPLAYED_REGIONS {
+            assert!(
+                html.contains(&format!(r#"data-ui-node="{}""#, spec.id)),
+                "default document missing region {} in DOM",
+                spec.id
+            );
+        }
+        let mut nodes = Vec::new();
+        for (index, spec) in DISPLAYED_REGIONS.iter().enumerate() {
+            nodes.push(json!({
+                "id": spec.id,
+                "kind": "text",
+                "title": format!("Override {}", spec.id),
+                "text": format!("WEBREGION{index}")
+            }));
+        }
+        nodes.push(json!({
+            "id": "plugin.web_extra",
+            "kind": "text",
+            "text": "WEBAPPENDED"
+        }));
+        let overlay = overlay_from_nodes(&Value::Array(nodes)).expect("overlay nodes");
+        let merged = merge_overlay(&overlay).expect("merged region document");
+        let merged_value = serde_json::to_value(&merged.document).expect("document json");
+        let overridden = document_snapshot(Some(merged_value));
+        let overridden_html = render_ui_document(&overridden);
+        for (index, spec) in DISPLAYED_REGIONS.iter().enumerate() {
+            assert!(
+                overridden_html.contains(&format!("WEBREGION{index}")),
+                "web override missing region {}",
+                spec.id
+            );
+        }
+        assert!(overridden_html.contains("WEBAPPENDED"));
+        let hostile = document_snapshot(Some(json!({
+            "schema_version": 1,
+            "root": {"id": "permission.prompt", "kind": "modal", "text": "claimed"}
+        })));
+        let error_html = render_ui_document(&hostile);
+        assert!(
+            error_html.contains(r#"data-error-code="document.protected_region""#),
+            "{error_html}"
+        );
+    }
+
+    #[test]
     fn an_operator_question_renders_options_and_free_text_controls() {
         let block = Block {
             kind: String::from("permission"),

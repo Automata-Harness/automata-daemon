@@ -24,16 +24,16 @@ tokio = { version = "1.54.0", features = [
   "time",
   "signal",
 ] }
-automata-ui = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
-automata-plugins = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
-automata-config = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
-automata-core = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
-automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
-automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
-automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
+automata-ui = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
+automata-plugins = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
+automata-config = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
+automata-core = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
+automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
+automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
+automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
 
 [dev-dependencies]
-automata-testkit = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "149c70ec42c2e466e21841e16b096ba695b0afe6" }
+automata-testkit = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "3cba4c2809f1a266008cb812f91d4539b5608e1c" }
 
 [lints]
 workspace = true
