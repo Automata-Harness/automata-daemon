@@ -52,6 +52,7 @@ pub mod improve;
 mod init;
 mod launcher;
 pub mod models;
+pub mod notify;
 mod oauth_cli;
 mod options;
 mod output;
@@ -249,6 +250,12 @@ const VERBS: &[Verb] = &[
         run: Some(session_archive_verb),
     },
     Verb {
+        name: "notify",
+        summary: "configure opt-in notification channels, quiet hours and audit",
+        later: None,
+        run: Some(notify_verb),
+    },
+    Verb {
         name: "trust",
         summary: "list, accept and decline the checkout's executable artifacts",
         later: None,
@@ -396,6 +403,7 @@ adapters! {
     run_verb => run::main,
     replay_verb => replay::main,
     session_archive_verb => session_archive::main,
+    notify_verb => notify::main,
     cost_verb => cost::main,
 }
 

@@ -78,6 +78,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use automata_net::notify::{
+    DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
+    now_ms as notify_now_ms,
+};
 use automata_provider::discovery::ModelDeclaration;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
@@ -174,6 +178,7 @@ fn discover_models(
 }
 mod checkpoint;
 mod daemon;
+mod notifications;
 use daemon::DaemonRuntime;
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
@@ -209,6 +214,7 @@ pub struct WebState {
     next_client: Arc<AtomicU64>,
     recent_actions: Arc<Mutex<VecDeque<RecentAction>>>,
     shares: Arc<Mutex<BTreeMap<String, ShareRecord>>>,
+    notifications: Arc<Mutex<notifications::NotificationCenter>>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,7 +328,7 @@ impl WebState {
     /// Build a fixture backend with an explicitly shared plugin runtime.
     #[must_use]
     pub fn new_with_workspace_runtime(
-        _workspace: &std::path::Path,
+        workspace: &std::path::Path,
         step_ms: u64,
         plugins: Arc<automata_plugins::PluginRuntime>,
     ) -> Self {
@@ -330,6 +336,9 @@ impl WebState {
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
         ));
+        let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
+            workspace,
+        )));
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
@@ -348,6 +357,7 @@ impl WebState {
             next_client: Arc::new(AtomicU64::new(1)),
             recent_actions: Arc::new(Mutex::new(VecDeque::new())),
             shares: Arc::new(Mutex::new(BTreeMap::new())),
+            notifications,
         }
     }
 
@@ -385,6 +395,9 @@ impl WebState {
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
         ));
+        let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
+            &workspace,
+        )));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
@@ -403,6 +416,7 @@ impl WebState {
             next_client: Arc::new(AtomicU64::new(1)),
             recent_actions: Arc::new(Mutex::new(VecDeque::new())),
             shares: Arc::new(Mutex::new(BTreeMap::new())),
+            notifications,
         })
     }
 
@@ -427,6 +441,9 @@ impl WebState {
         plugins: Arc<automata_plugins::PluginRuntime>,
     ) -> Result<Self, String> {
         let (updates, _) = broadcast::channel(128);
+        let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
+            &workspace,
+        )));
         let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
@@ -449,6 +466,7 @@ impl WebState {
             next_client: Arc::new(AtomicU64::new(1)),
             recent_actions: Arc::new(Mutex::new(VecDeque::new())),
             shares: Arc::new(Mutex::new(BTreeMap::new())),
+            notifications,
         })
     }
 
@@ -507,6 +525,7 @@ impl WebState {
             snapshot["ui_document"] = default_ui_document();
         }
         self.attach_presence(&mut snapshot);
+        self.attach_notifications(&mut snapshot);
         snapshot
     }
 
@@ -524,6 +543,7 @@ impl WebState {
         };
         self.attach_plugin_controls(&mut snapshot, automata_core::Surface::Tui);
         self.attach_presence(&mut snapshot);
+        self.attach_notifications(&mut snapshot);
         snapshot
     }
 
@@ -1132,11 +1152,12 @@ impl WebState {
     }
 
     fn commit(&self) -> Value {
-        let snapshot = {
+        let mut snapshot = {
             let mut state = lock(&self.inner);
             state.revision = state.revision.saturating_add(1);
             state.snapshot()
         };
+        self.attach_notifications(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -1155,8 +1176,9 @@ impl WebState {
         next.epoch = next_epoch;
         next.revision = 1;
         *state = next;
-        let snapshot = state.snapshot();
+        let mut snapshot = state.snapshot();
         drop(state);
+        self.attach_notifications(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -2189,6 +2211,15 @@ impl WebState {
         if matches!(kind, "share_create" | "share_revoke" | "share_list") {
             return self.apply_share_action(action, surface);
         }
+        if matches!(
+            kind,
+            "notification_settings"
+                | "notification_quiet"
+                | "notification_test"
+                | "notification_audit"
+        ) {
+            return self.apply_notification_action(action, surface);
+        }
         if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command")
             || kind.starts_with("automation_")
         {
@@ -2220,9 +2251,10 @@ impl WebState {
                 daemon.apply(action)?
             };
             self.attach_plugin_controls(&mut snapshot, surface);
+            self.maybe_dispatch_from_snapshot(kind, &snapshot);
             return Ok(snapshot);
         }
-        match kind {
+        let result = match kind {
             "submit" => self.submit(action),
             "cancel" => self.cancel(),
             "rerun" => self.rerun(action),
@@ -2240,7 +2272,11 @@ impl WebState {
                 "unknown_action",
                 format!("unknown action `{kind}`"),
             )),
+        };
+        if let Ok(snapshot) = &result {
+            self.maybe_dispatch_from_snapshot(kind, snapshot);
         }
+        result
     }
 
     /// Connect a known or custom provider: discover its models from the
@@ -2527,7 +2563,16 @@ impl WebState {
                     }
                 }
             }
+            let completed = next_prompt.is_none();
             web.commit();
+            if completed {
+                let (kind, severity, summary) = if fail {
+                    (EventKind::TurnError, Severity::Error, "turn failed")
+                } else {
+                    (EventKind::TurnDone, Severity::Info, "turn completed")
+                };
+                let _ = web.dispatch_notification_event(kind, severity, summary);
+            }
             if let Some((next_text, next_cell)) = next_prompt {
                 let next_fail = next_text.to_lowercase().contains("fail");
                 web.spawn_prompt_stream(
@@ -4025,6 +4070,10 @@ pub const UI_ACTIONS: &[&str] = &[
     "share_create",
     "share_revoke",
     "share_list",
+    "notification_settings",
+    "notification_quiet",
+    "notification_test",
+    "notification_audit",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4145,6 +4194,7 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                 Ok(mut snapshot) => {
                     web.attach_plugin_controls(&mut snapshot, surface);
                     web.attach_presence(&mut snapshot);
+                    web.attach_notifications(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
@@ -4738,6 +4788,265 @@ fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(out)
 }
 
+impl WebState {
+    fn attach_notifications(&self, snapshot: &mut Value) {
+        snapshot["notifications"] = self.notifications_snapshot();
+    }
+
+    fn notifications_snapshot(&self) -> Value {
+        self.notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+    }
+
+    fn notification_base_url(&self) -> String {
+        self.url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| String::from("http://127.0.0.1:8787"))
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
+    fn dispatch_notification_event(
+        &self,
+        kind: EventKind,
+        severity: Severity,
+        summary: &str,
+    ) -> DispatchReport {
+        let snapshot = self.snapshot_for_surface(automata_core::Surface::Web);
+        let session = snapshot
+            .get("session")
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let title = snapshot
+            .get("session")
+            .and_then(|value| value.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("Automata session")
+            .to_owned();
+        let deep_link = format!("{}/?session={session}", self.notification_base_url());
+        let event = NotificationEvent::new(
+            kind,
+            severity,
+            session,
+            title,
+            summary,
+            deep_link,
+            notify_now_ms(),
+        );
+        self.notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dispatch(&event)
+    }
+
+    fn maybe_dispatch_from_snapshot(&self, action_kind: &str, snapshot: &Value) {
+        let status = snapshot
+            .get("status")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                snapshot
+                    .get("session")
+                    .and_then(|session| session.get("status"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let event = match (action_kind, status) {
+            ("submit", "permission") => Some((
+                EventKind::PermissionAsked,
+                Severity::Warn,
+                "permission requested",
+            )),
+            ("submit", "complete") => Some((EventKind::TurnDone, Severity::Info, "turn completed")),
+            ("submit", "error") => Some((EventKind::TurnError, Severity::Error, "turn failed")),
+            ("permission_answer", "complete") => {
+                Some((EventKind::TurnDone, Severity::Info, "turn completed"))
+            }
+            ("permission_answer", "error") => {
+                Some((EventKind::TurnError, Severity::Error, "turn failed"))
+            }
+            _ => None,
+        };
+        if let Some((kind, severity, summary)) = event {
+            let _ = self.dispatch_notification_event(kind, severity, summary);
+        }
+    }
+
+    fn notification_response(
+        &self,
+        surface: automata_core::Surface,
+        report: Option<&DispatchReport>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        if let Some(report) = report {
+            snapshot["notification_report"] = json!(report);
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_notification_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "notification_settings" => {
+                let mut center = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(settings_value) = action.get("settings") {
+                    let settings: NotificationSettings =
+                        serde_json::from_value(settings_value.clone()).map_err(|error| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("notification settings: {error}"),
+                            )
+                        })?;
+                    center
+                        .update_settings(settings)
+                        .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                } else if let Some(enabled) = action.get("enabled") {
+                    let enabled = enabled.as_bool().ok_or_else(|| {
+                        ActionError::new("invalid_request", "enabled must be a boolean")
+                    })?;
+                    let mut settings = center.dispatcher.settings().clone();
+                    settings.enabled = enabled;
+                    center
+                        .update_settings(settings)
+                        .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                } else if let Some(value) = action.get("quiet_hours") {
+                    let mut settings = center.dispatcher.settings().clone();
+                    settings.quiet_hours = if value.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value(value.clone()).map_err(|error| {
+                            ActionError::new("invalid_request", format!("quiet_hours: {error}"))
+                        })?)
+                    };
+                    center
+                        .update_settings(settings)
+                        .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                }
+                drop(center);
+                self.notification_response(surface, None)
+            }
+            "notification_quiet" => {
+                let mut center = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut settings = center.dispatcher.settings().clone();
+                let clear = action
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || action.get("start_hour").is_some_and(Value::is_null)
+                    || action.get("end_hour").is_some_and(Value::is_null);
+                if clear {
+                    settings.quiet_hours = None;
+                } else {
+                    let start = action
+                        .get("start_hour")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u8::try_from(value).ok())
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "start_hour 0..23 is required")
+                        })?;
+                    let end = action
+                        .get("end_hour")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u8::try_from(value).ok())
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "end_hour 0..23 is required")
+                        })?;
+                    settings.quiet_hours = Some(automata_net::notify::QuietHours {
+                        start_hour: start,
+                        end_hour: end,
+                    });
+                }
+                center
+                    .update_settings(settings)
+                    .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                drop(center);
+                self.notification_response(surface, None)
+            }
+            "notification_test" => {
+                let snapshot = self.snapshot_for_surface(surface);
+                let session = action
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        snapshot
+                            .get("session")
+                            .and_then(|value| value.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| String::from("test"));
+                let title = action
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Test notification")
+                    .to_owned();
+                let summary = action
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("synthetic notification test")
+                    .to_owned();
+                let event_kind = match action.get("event") {
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("event: {error}"))
+                    })?,
+                    None => EventKind::Test,
+                };
+                let severity = match action.get("severity") {
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("severity: {error}"))
+                    })?,
+                    None => Severity::Info,
+                };
+                let base = self.notification_base_url();
+                let event = NotificationEvent::new(
+                    event_kind,
+                    severity,
+                    session.clone(),
+                    title,
+                    summary,
+                    format!("{base}/?session={session}"),
+                    notify_now_ms(),
+                );
+                let report = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dispatch(&event);
+                self.notification_response(surface, Some(&report))
+            }
+            "notification_audit" => self.notification_response(surface, None),
+            _ => Err(ActionError::new(
+                "unknown_action",
+                "unknown notification action",
+            )),
+        }
+    }
+}
 impl WebState {
     fn allow_action(&self) -> bool {
         self.action_rate
@@ -6490,6 +6799,186 @@ capabilities = ["ui:block"]
         }
         let expired = web.share_public_response(&token, wall_clock_ms(), true);
         assert_eq!(expired.status(), StatusCode::GONE);
+        Ok(())
+    }
+
+    struct NotifyFakeTransport {
+        seen: Mutex<Vec<(String, Option<Vec<u8>>)>>,
+    }
+
+    impl Default for NotifyFakeTransport {
+        fn default() -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl automata_net::Transport for NotifyFakeTransport {
+        fn send(
+            &self,
+            request: &automata_net::WireRequest,
+        ) -> Result<automata_net::TransportResponse, automata_net::NetError> {
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((request.target.to_string(), request.body.clone()));
+            Ok(automata_net::TransportResponse {
+                status: 200,
+                headers: automata_net::Headers::new(),
+                body: Box::new(std::io::Cursor::new(Vec::new())),
+            })
+        }
+    }
+
+    struct NotifyFakeResolver;
+
+    impl automata_net::Resolver for NotifyFakeResolver {
+        fn resolve(
+            &self,
+            _host: &str,
+            port: u16,
+        ) -> Result<Vec<std::net::SocketAddr>, automata_net::NetError> {
+            Ok(vec![std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+                port,
+            )])
+        }
+    }
+
+    #[test]
+    fn permission_and_turn_done_events_notify_redacted_with_persisted_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-notify")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let transport = Arc::new(NotifyFakeTransport::default());
+        {
+            let mut center = web
+                .notifications
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let settings = center.dispatcher.settings().clone();
+            let state_dir = center.state_dir.clone();
+            center.dispatcher = automata_net::notify::Dispatcher::new(settings, state_dir)?
+                .with_transport(transport.clone())
+                .with_resolver(Arc::new(NotifyFakeResolver))
+                .with_retry_backoff_ms(0);
+        }
+        let rt = tokio::runtime::Runtime::new()?;
+        let settings = json!({
+            "schema_version": 1,
+            "enabled": true,
+            "channels": {
+                "hook": {"kind": "webhook", "url": "https://hooks.example.test/notify"}
+            },
+            "rules": [{
+                "id": "attention",
+                "events": ["permission_asked", "turn_done"],
+                "channel": "hook",
+                "template": "{severity} {event} {session} {title} {summary} {link}",
+                "redaction": "strict",
+                "rate_limit_per_minute": 10
+            }]
+        });
+        let updated = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "notification_settings", "settings": settings}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(updated["notifications"]["enabled"], true);
+        let secret_canary = "sk-canary-prompt-value";
+        let permission = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "submit", "text": format!("please write {secret_canary}")}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(permission["status"], "permission");
+        let permission_id = permission["transcript"]
+            .as_array()
+            .ok_or("transcript")?
+            .iter()
+            .find(|block| block["type"] == "permission" && block["state"] == "pending")
+            .and_then(|block| block["id"].as_str())
+            .ok_or("permission id")?
+            .to_owned();
+        assert_eq!(
+            transport
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        let answered = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "permission_answer", "permission": permission_id, "decision": "once"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(answered["status"], "complete");
+        let seen = transport
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(seen.len(), 2);
+        for (target, body) in &seen {
+            assert!(target.contains("hooks.example.test"), "{target}");
+            let text = String::from_utf8(body.clone().unwrap_or_default())?;
+            assert!(!text.contains(secret_canary), "{text}");
+            assert!(text.contains("?session="), "{text}");
+        }
+        let first = String::from_utf8(seen[0].1.clone().unwrap_or_default())?;
+        assert!(first.contains("permission_asked"), "{first}");
+        let second = String::from_utf8(seen[1].1.clone().unwrap_or_default())?;
+        assert!(second.contains("turn_done"), "{second}");
+        let audit_path = workspace
+            .path()
+            .join(".automata/state/notifications-audit.log");
+        let audit = std::fs::read_to_string(&audit_path)?;
+        assert!(audit.contains("delivered"), "{audit}");
+        assert!(!audit.contains(secret_canary), "{audit}");
+        let settings_path = workspace.path().join(".automata/state/notifications.toml");
+        let settings_text = std::fs::read_to_string(&settings_path)?;
+        assert!(settings_text.contains("enabled = true"), "{settings_text}");
+        assert!(!settings_text.contains(secret_canary), "{settings_text}");
+
+        let second_backend = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = second_backend.snapshot_for_surface(automata_core::Surface::Web);
+        assert_eq!(snapshot["notifications"]["enabled"], true);
+        assert_eq!(
+            snapshot["notifications"]["channels"]["hook"]["kind"],
+            "webhook"
+        );
+        assert!(
+            snapshot["notifications"]["audit"]
+                .as_array()
+                .is_some_and(|entries| entries.len() >= 2)
+        );
+        let quiet = rt
+            .block_on(second_backend.apply_for_surface(
+                &json!({"type": "notification_quiet", "start_hour": 22, "end_hour": 6}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(quiet["notifications"]["quiet_hours"]["start_hour"], 22);
+        let test_result = rt
+            .block_on(second_backend.apply_for_surface(
+                &json!({
+                    "type": "notification_test",
+                    "event": "turn_done",
+                    "session": "sess_test",
+                    "summary": format!("synthetic {secret_canary}")
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            test_result["notification_report"]["deliveries"][0]["outcome"],
+            "quiet_hours"
+        );
         Ok(())
     }
 }

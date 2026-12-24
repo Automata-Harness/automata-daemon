@@ -1436,9 +1436,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   await fresh('showcase');
   await page.getByTestId('composer-input').fill('remember sk-canary-share-secret for review');
   await page.getByTestId('composer-submit').click();
-  await page.waitForFunction(
-    () => document.body.innerText.includes('sk-canary-share-secret'),
-  );
+  await page.waitForFunction(() => document.body.innerText.includes('sk-canary-share-secret'));
   await page.waitForFunction(
     () =>
       document
@@ -1539,6 +1537,63 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   await reset('showcase');
 });
 
+await test('notification settings are opt-in, persistent and deep link selects session', async () => {
+  await fresh('showcase');
+  await page.getByTestId('inspector-tab-notifications').click();
+  await page.getByTestId('notifications-panel').waitFor();
+  const initialStatus = (await page.getByTestId('notification-status').innerText()).toLowerCase();
+  assert(
+    initialStatus.includes('disabled'),
+    'notifications start disabled (opt-in): ' + initialStatus,
+  );
+  await page.getByTestId('notification-toggle').click();
+  await page.waitForFunction(() =>
+    (document.querySelector('[data-testid="notification-status"]')?.textContent || '').includes(
+      'enabled',
+    ),
+  );
+  const state = await (await fetch(`${base}/api/state`)).json();
+  assert(state.notifications.enabled === true, 'notification settings persisted in backend');
+  const testResponse = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'notification_test',
+      event: 'test',
+      title: 'Playwright notification smoke',
+    }),
+  });
+  assert(testResponse.ok, `notification_test failed ${testResponse.status}`);
+  const tested = await testResponse.json();
+  assert(tested.notification_report.enabled === true, 'test report enabled');
+  assert(tested.notification_report.deliveries.length === 0, 'no rule configured yet');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByTestId('session-title').waitFor();
+  await page.getByTestId('inspector-tab-notifications').click();
+  await page.waitForFunction(() =>
+    (document.querySelector('[data-testid="notification-status"]')?.textContent || '').includes(
+      'enabled',
+    ),
+  );
+  const target = state.sessions.find((session) => !session.active) || state.sessions[0];
+  await page.goto(`${base}/?session=${encodeURIComponent(target.id)}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await page.waitForFunction(
+    (title) =>
+      (document.querySelector('[data-testid="session-title"]')?.textContent || '').includes(title),
+    target.title,
+  );
+  await page.getByTestId('inspector-tab-notifications').click();
+  await page.getByTestId('notification-toggle').click();
+  await page.waitForFunction(() =>
+    (document.querySelector('[data-testid="notification-status"]')?.textContent || '').includes(
+      'disabled',
+    ),
+  );
+  await page.screenshot({ path: path.join(artifacts, 'notifications-settings.png') });
+  await reset('showcase');
+});
 await test('web E2E matrix recorded no unexpected console or page errors', async () => {
   assert(consoleErrors.length === 0, 'console errors: ' + consoleErrors.join('; '));
 });

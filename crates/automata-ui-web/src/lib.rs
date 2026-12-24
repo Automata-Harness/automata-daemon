@@ -154,6 +154,8 @@ struct Snapshot {
     automations: Value,
     #[serde(default)]
     presence: Value,
+    #[serde(default)]
+    notifications: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -588,6 +590,15 @@ pub fn start() -> Result<(), JsValue> {
                 });
                 if accept_snapshot(snapshot) {
                     draw(&window_clone, &document);
+                }
+                if let Ok(search) = window_clone.location().search()
+                    && let Some(session) = search
+                        .trim_start_matches('?')
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("session="))
+                        .filter(|id| !id.is_empty())
+                {
+                    post_action(json!({"type": "select_session", "session": session}));
                 }
             }
         }
@@ -1333,6 +1344,30 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
 }
 
 fn handle_click(window: &Window, action: &str) {
+    if action == "notify-toggle" {
+        let enabled = with_app(|app| {
+            app.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.notifications.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+        post_action(json!({"type": "notification_settings", "enabled": !enabled}));
+        return;
+    }
+    if action == "notify-test" {
+        post_action(json!({
+            "type": "notification_test",
+            "event": "test",
+            "title": "Automata test notification",
+            "summary": "synthetic test requested from the web inspector"
+        }));
+        return;
+    }
+    if action == "notify-clear-quiet" {
+        post_action(json!({"type": "notification_quiet", "clear": true}));
+        return;
+    }
     if let Some(id) = action.strip_prefix("plugin-command:") {
         post_action(json!({"type": "plugin_command", "id": id}));
         return;
@@ -3682,6 +3717,7 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         ("graph", "Graph"),
         ("plugins", "Plugins"),
         ("automations", "Automations"),
+        ("notifications", "Notifications"),
         ("instructions", "Instructions"),
         ("symbols", "Symbols"),
         ("subagents", "Subagents"),
@@ -3697,6 +3733,7 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         "graph" => render_graph_panel(snapshot),
         "plugins" => render_plugins_panel(snapshot),
         "automations" => render_automations_panel(snapshot),
+        "notifications" => render_notifications_panel(snapshot),
         "instructions" => render_instructions_panel(snapshot),
         "symbols" => render_symbols_panel(snapshot),
         "subagents" => render_subagents_panel(snapshot),
@@ -3830,6 +3867,105 @@ fn render_graph_panel(snapshot: &Snapshot) -> String {
         visible_edges = visible_edges.len(),
         total_edges = edges.len(),
     )
+}
+
+fn render_notifications_panel(snapshot: &Snapshot) -> String {
+    let config = &snapshot.notifications;
+    let enabled = config
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let channels = config
+        .get("channels")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let rules = config
+        .get("rules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let audit = config
+        .get("audit")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let quiet = config.get("quiet_hours").and_then(|hours| {
+        let start = hours.get("start_hour").and_then(Value::as_u64)?;
+        let end = hours.get("end_hour").and_then(Value::as_u64)?;
+        Some(format!("UTC {start:02}:00-{end:02}:00"))
+    });
+    let mut html =
+        String::from("<div class=\"notifications-panel\" data-testid=\"notifications-panel\">");
+    html.push_str(&format!(
+        "<div class=\"panel-section-label\">Notifications <span data-testid=\"notification-status\">{}</span></div>",
+        if enabled { "enabled" } else { "disabled (opt-in)" }
+    ));
+    html.push_str(&format!(
+        "<div class=\"notification-actions\"><button class=\"mini-button\" data-act=\"notify-toggle\" data-testid=\"notification-toggle\">{}</button><button class=\"mini-button\" data-act=\"notify-test\" data-testid=\"notification-test\">Send test</button>{}</div>",
+        if enabled { "Disable" } else { "Enable" },
+        if quiet.is_some() {
+            "<button class=\"mini-button\" data-act=\"notify-clear-quiet\" data-testid=\"notification-clear-quiet\">Clear quiet hours</button>"
+        } else {
+            ""
+        }
+    ));
+    html.push_str(&format!(
+        "<div class=\"event-detail\" data-testid=\"notifications-summary\">{channels} channels · {} rules{}</div>",
+        rules.len(),
+        quiet.as_ref().map_or_else(String::new, |window| format!(" · quiet {window}"))
+    ));
+    if let Some(error) = config.get("last_error").and_then(Value::as_str) {
+        html.push_str(&format!(
+            "<div class=\"event-detail\" data-testid=\"notification-error\">{}</div>",
+            escape_html(error)
+        ));
+    }
+    if rules.is_empty() {
+        html.push_str("<p class=\"event-detail\">No notification rules configured.</p>");
+    }
+    for rule in rules {
+        let id = rule.get("id").and_then(Value::as_str).unwrap_or("");
+        let channel = rule.get("channel").and_then(Value::as_str).unwrap_or("");
+        let events = rule
+            .get("events")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let redaction = rule
+            .get("redaction")
+            .and_then(Value::as_str)
+            .unwrap_or("strict");
+        html.push_str(&format!(
+            "<div class=\"notification-rule\"><strong>{}</strong><div class=\"event-detail\">{} · channel {} · {} · redaction {}</div></div>",
+            escape_html(id),
+            escape_html(&events),
+            escape_html(channel),
+            if rule.get("enabled").and_then(Value::as_bool).unwrap_or(true) { "enabled" } else { "disabled" },
+            escape_html(redaction)
+        ));
+    }
+    if !audit.is_empty() {
+        html.push_str("<div class=\"panel-section-label\">Recent delivery audit</div>");
+        for entry in audit.iter().rev().take(6) {
+            let rule = entry.get("rule").and_then(Value::as_str).unwrap_or("");
+            let outcome = entry.get("outcome").and_then(Value::as_str).unwrap_or("");
+            let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+            html.push_str(&format!(
+                "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong> {}</div><div class=\"event-detail\">{}</div></div>",
+                escape_html(rule),
+                escape_html(outcome),
+                escape_html(reason)
+            ));
+        }
+    }
+    html.push_str("</div>");
+    html
 }
 
 fn render_instructions_panel(snapshot: &Snapshot) -> String {
