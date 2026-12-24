@@ -906,7 +906,7 @@ impl WebState {
                         Session::new(next.clone(), &title, "main", "deepseek-flash"),
                     );
                     state.open_sessions.retain(|existing| existing != &next);
-                    state.open_sessions.insert(0, next);
+                    state.open_sessions.push(next);
                     state.active = 0;
                     state.render_style();
                 }
@@ -1067,6 +1067,15 @@ impl WebState {
                 let Some(session) = action.get("session").and_then(Value::as_str) else {
                     return Err(ActionError::new("invalid_request", "`session` is required"));
                 };
+                let reopen_position = match action.get("position") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        ActionError::new(
+                            "invalid_request",
+                            "tab position must be a non-negative integer",
+                        )
+                    })? as usize),
+                };
                 {
                     let mut state = lock(&self.inner);
                     let Some(index) = state.sessions.iter().position(|item| item.id == session)
@@ -1078,7 +1087,10 @@ impl WebState {
                     };
                     state.active = index;
                     if !state.open_sessions.iter().any(|id| id == session) {
-                        state.open_sessions.push(session.to_owned());
+                        let position = reopen_position
+                            .unwrap_or(state.open_sessions.len())
+                            .min(state.open_sessions.len());
+                        state.open_sessions.insert(position, session.to_owned());
                     }
                 }
                 Ok(self.commit())
@@ -1716,6 +1728,7 @@ struct State {
     provider_models: Vec<String>,
     provider_connected: Option<String>,
     extra_models: Vec<Value>,
+    /// Living sessions sidebar order (newest first), independent of tab order.
     sessions: Vec<Session>,
     /// Session ids shown in the workspace tab strip, in tab order.
     open_sessions: Vec<String>,
@@ -1760,6 +1773,21 @@ impl Session {
             transcript: Vec::new(),
         }
     }
+}
+
+fn context_summary(context: &Value) -> Value {
+    let used = context.get("used").cloned().unwrap_or(Value::Null);
+    let window = context.get("window").cloned().unwrap_or(json!(0));
+    let measured = context
+        .get("measured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| used.is_number() && window.as_u64().is_some_and(|value| value > 0));
+    json!({
+        "used": used,
+        "window": window,
+        "percent": context.get("percent").cloned().unwrap_or(Value::Null),
+        "measured": measured,
+    })
 }
 
 impl State {
@@ -1989,7 +2017,11 @@ impl State {
                     "cells": session.cells,
                     "active": index == self.active,
                     "updated_at": self.revision.saturating_mul(1000).saturating_add(index as u64),
+                    "branch": session.branch,
+                    "model": session.model,
+                    "agent": session.agent,
                     "workspace": self.workspace_path,
+                    "context": context_summary(&self.context),
                 })
             })
             .collect();
@@ -2013,7 +2045,11 @@ impl State {
                     "cells": session.cells,
                     "active": index == self.active,
                     "updated_at": self.revision.saturating_mul(1000).saturating_add(index as u64),
+                    "branch": session.branch,
+                    "model": session.model,
+                    "agent": session.agent,
                     "workspace": self.workspace_path,
+                    "context": context_summary(&self.context),
                 }))
             })
             .collect();
@@ -3035,6 +3071,15 @@ mod tests {
         );
     }
 
+    fn tab_ids(snapshot: &Value) -> Vec<String> {
+        snapshot["open_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
     #[test]
     fn open_session_tabs_are_separate_from_living_sessions() {
         let web = WebState::new(0);
@@ -3061,7 +3106,10 @@ mod tests {
         let created = web
             .apply_sync(&json!({"type": "new_session", "title": "Fresh tab"}))
             .unwrap();
-        assert_eq!(created["open_sessions"][0]["title"], "Fresh tab");
+        assert_eq!(
+            created["open_sessions"].as_array().unwrap().last().unwrap()["title"],
+            "Fresh tab"
+        );
         let active_closed = web
             .apply_sync(&json!({"type": "close_session_tab"}))
             .unwrap();
@@ -3069,6 +3117,126 @@ mod tests {
         assert_eq!(
             active_closed["open_sessions"].as_array().map(Vec::len),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn session_tabs_append_right_preserve_order_and_restore_reopen_index() {
+        let web = WebState::new(0);
+        let initial = tab_ids(&web.snapshot());
+        assert_eq!(
+            initial,
+            [
+                "sess_parser",
+                "sess_new",
+                "sess_review",
+                "sess_flaky",
+                "sess_audit"
+            ]
+        );
+
+        let created = web
+            .apply_sync(&json!({"type": "new_session", "title": "Appended tab"}))
+            .unwrap();
+        assert_eq!(created["session"]["title"], "Appended tab");
+        assert_eq!(
+            created["sessions"][0]["title"], "Appended tab",
+            "sidebar living-session order stays newest first while tabs append right"
+        );
+        let mut expected = initial.clone();
+        expected.push(String::from("sess_new_2"));
+        assert_eq!(
+            tab_ids(&created),
+            expected,
+            "creation must append on the right"
+        );
+        assert_eq!(created["open_sessions"][5]["active"], true);
+        assert_eq!(created["open_sessions"][5]["branch"], "main");
+        assert_eq!(created["open_sessions"][5]["model"], "deepseek-flash");
+        assert_eq!(created["open_sessions"][5]["agent"], "implementer");
+        assert_eq!(created["open_sessions"][5]["context"]["measured"], true);
+        assert!(created["open_sessions"][5]["workspace"].is_string());
+
+        for (index, item) in created["open_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            for field in [
+                "id",
+                "title",
+                "status",
+                "cells",
+                "active",
+                "updated_at",
+                "branch",
+                "model",
+                "agent",
+                "workspace",
+                "context",
+            ] {
+                assert!(
+                    !item[field].is_null() || field == "context",
+                    "tab {index} lacks {field}: {item}"
+                );
+            }
+            assert!(item["context"]["window"].is_number(), "{item}");
+        }
+
+        let selected = web
+            .apply_sync(&json!({"type": "select_session", "session": "sess_parser"}))
+            .unwrap();
+        assert_eq!(selected["session"]["id"], "sess_parser");
+        assert_eq!(
+            tab_ids(&selected),
+            expected,
+            "selection must not reorder tabs"
+        );
+
+        let closed = web
+            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
+            .unwrap();
+        assert_eq!(
+            tab_ids(&closed),
+            [
+                "sess_parser",
+                "sess_new",
+                "sess_flaky",
+                "sess_audit",
+                "sess_new_2"
+            ]
+        );
+
+        let reopened = web
+            .apply_sync(&json!({"type": "select_session", "session": "sess_review", "position": 2}))
+            .unwrap();
+        assert_eq!(
+            tab_ids(&reopened),
+            expected,
+            "reopen must restore the stored index"
+        );
+
+        let clamped = web
+            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
+            .unwrap();
+        assert!(!tab_ids(&clamped).contains(&String::from("sess_review")));
+        let reopened_end = web
+            .apply_sync(
+                &json!({"type": "select_session", "session": "sess_review", "position": 999}),
+            )
+            .unwrap();
+        assert_eq!(
+            tab_ids(&reopened_end).last().map(String::as_str),
+            Some("sess_review")
+        );
+
+        let refused = web.apply_sync(
+            &json!({"type": "select_session", "session": "sess_review", "position": "left"}),
+        );
+        assert!(
+            refused.is_err(),
+            "a non-numeric reopen position must be refused"
         );
     }
 

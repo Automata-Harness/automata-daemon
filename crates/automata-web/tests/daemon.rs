@@ -792,3 +792,158 @@ fn handle_permission_fixture(mut stream: TcpStream, index: usize) {
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
+
+#[test]
+fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
+    let ws = workspace("tab-order");
+    let state_dir = state_dir_for(&ws);
+    fs::write(
+        ws.join(".automata/workspace.toml"),
+        format!(
+            "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
+            state_dir.display()
+        ),
+    )
+    .expect("config");
+    let state = start_daemon(&ws).expect("daemon starts");
+    let initial = wait_state(&state, |snapshot| {
+        snapshot["open_sessions"]
+            .as_array()
+            .is_some_and(|items| items.len() == 1)
+    });
+    let initial_ids: Vec<String> = initial["open_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    let rt = runtime();
+    rt.block_on(state.apply(&json!({"type": "new_session", "title": "First appended"})))
+        .expect("first new session");
+    let after_first = state.snapshot();
+    let first_ids: Vec<String> = after_first["open_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(&first_ids[..initial_ids.len()], initial_ids.as_slice());
+    assert_eq!(first_ids.len(), initial_ids.len() + 1);
+    assert_eq!(
+        after_first["open_sessions"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["title"],
+        "First appended"
+    );
+    let first_id = first_ids.last().unwrap().clone();
+    assert_eq!(after_first["session"]["id"], first_id);
+    let last_tab = after_first["open_sessions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    for field in [
+        "id",
+        "title",
+        "status",
+        "cells",
+        "active",
+        "updated_at",
+        "branch",
+        "model",
+        "agent",
+        "workspace",
+        "context",
+    ] {
+        assert!(
+            !last_tab[field].is_null() || field == "context",
+            "tab lacks {field}: {last_tab}"
+        );
+    }
+    assert!(last_tab["context"]["window"].is_number(), "{last_tab}");
+
+    rt.block_on(state.apply(&json!({"type": "new_session", "title": "Second appended"})))
+        .expect("second new session");
+    let after_second = state.snapshot();
+    let second_ids: Vec<String> = after_second["open_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(&second_ids[..first_ids.len()], first_ids.as_slice());
+    let second_id = second_ids.last().unwrap().clone();
+
+    rt.block_on(state.apply(&json!({"type": "select_session", "session": first_id})))
+        .expect("select existing tab");
+    let selected = state.snapshot();
+    let selected_ids: Vec<String> = selected["open_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        selected_ids, second_ids,
+        "selecting an open tab must not reorder"
+    );
+    assert_eq!(selected["session"]["id"], first_id);
+
+    let removed_position = second_ids.iter().position(|id| id == &first_id).unwrap();
+    rt.block_on(state.apply(&json!({"type": "close_session_tab", "session": first_id})))
+        .expect("close active tab");
+    let closed = state.snapshot();
+    let closed_ids: Vec<String> = closed["open_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!closed_ids.contains(&first_id));
+    assert!(
+        closed_ids.contains(&second_id),
+        "living session remains open"
+    );
+    let expected_neighbor = closed_ids.get(removed_position).or_else(|| {
+        removed_position
+            .checked_sub(1)
+            .and_then(|previous| closed_ids.get(previous))
+    });
+    assert_eq!(
+        closed["session"]["id"].as_str(),
+        expected_neighbor.map(String::as_str)
+    );
+
+    rt.block_on(state.apply(&json!({
+        "type": "select_session",
+        "session": first_id,
+        "position": removed_position
+    })))
+    .expect("reopen at stored position");
+    let restored = state.snapshot();
+    let restored_ids: Vec<String> = restored["open_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        restored_ids, second_ids,
+        "reopen restores the previous index"
+    );
+
+    let invalid = rt.block_on(state.apply(&json!({
+        "type": "select_session",
+        "session": first_id,
+        "position": "left"
+    })));
+    assert!(
+        invalid.is_err(),
+        "non-numeric reopen position must be refused"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state_dir);
+}

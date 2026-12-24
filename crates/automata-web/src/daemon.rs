@@ -127,6 +127,7 @@ struct DaemonUi {
     style: String,
     theme: String,
     active: String,
+    /// Living sessions sidebar order (newest first), independent of tab order.
     order: Vec<String>,
     /// Session ids shown as workspace tabs, in tab order.
     open_sessions: Vec<String>,
@@ -188,6 +189,39 @@ struct DaemonEffort {
 
 fn unmeasured_context() -> Value {
     json!({"used": null, "window": 0, "percent": null, "measured": false, "sections": []})
+}
+
+/// Snapshot entry for one session tab or sidebar item. The tab strip reads the
+/// same rich metadata as the hover card, so every surface renders the same
+/// title, identity, branch, model, agent, status, cell count and context.
+fn session_summary(session: &DaemonSession, active: bool, workspace: &str) -> Value {
+    let context = &session.context;
+    let window = context.get("window").cloned().unwrap_or(json!(0));
+    let measured = context
+        .get("measured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            context.get("used").is_some_and(Value::is_number)
+                && window.as_u64().is_some_and(|value| value > 0)
+        });
+    json!({
+        "id": session.id,
+        "title": session.title,
+        "status": session.status,
+        "cells": session.cells,
+        "active": active,
+        "updated_at": session.updated_at,
+        "branch": session.branch,
+        "model": session.model,
+        "agent": session.agent,
+        "workspace": workspace,
+        "context": {
+            "used": context.get("used").cloned().unwrap_or(Value::Null),
+            "window": window,
+            "percent": context.get("percent").cloned().unwrap_or(Value::Null),
+            "measured": measured,
+        },
+    })
 }
 
 impl DaemonSession {
@@ -280,14 +314,7 @@ impl DaemonUi {
             .iter()
             .filter_map(|id| self.sessions.get(id))
             .map(|session| {
-                json!({
-                    "id": session.id,
-                    "title": session.title,
-                    "status": session.status,
-                    "cells": session.cells,
-                    "active": session.id == self.active,
-                    "updated_at": session.updated_at,
-                })
+                session_summary(session, session.id == self.active, &self.workspace_path)
             })
             .collect();
         let open_sessions: Vec<Value> = self
@@ -295,14 +322,7 @@ impl DaemonUi {
             .iter()
             .filter_map(|id| self.sessions.get(id))
             .map(|session| {
-                json!({
-                    "id": session.id,
-                    "title": session.title,
-                    "status": session.status,
-                    "cells": session.cells,
-                    "active": session.id == self.active,
-                    "updated_at": session.updated_at,
-                })
+                session_summary(session, session.id == self.active, &self.workspace_path)
             })
             .collect();
         let transcript = active
@@ -1625,7 +1645,7 @@ impl DaemonRuntime {
                     ui.order.retain(|existing| existing != &id);
                     ui.order.insert(0, id.clone());
                     ui.open_sessions.retain(|existing| existing != &id);
-                    ui.open_sessions.insert(0, id.clone());
+                    ui.open_sessions.push(id.clone());
                     ui.sessions
                         .insert(id.clone(), DaemonSession::new(id.clone(), title, &model));
                     ui.active = id;
@@ -1752,6 +1772,15 @@ impl DaemonRuntime {
                     .map_err(|error| ActionError::new("invalid_session", error.to_string()))?;
                 let resumed: SessionResumed =
                     self.call(Method::SessionResume, &SessionResume { session: parsed })?;
+                let reopen_position = match action.get("position") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        ActionError::new(
+                            "invalid_request",
+                            "tab position must be a non-negative integer",
+                        )
+                    })? as usize),
+                };
                 let key = resumed.session.to_string();
                 {
                     let mut ui = lock(&self.state);
@@ -1769,7 +1798,10 @@ impl DaemonRuntime {
                     }
                     ui.active = key.clone();
                     if !ui.open_sessions.iter().any(|id| id == &key) {
-                        ui.open_sessions.push(key);
+                        let position = reopen_position
+                            .unwrap_or(ui.open_sessions.len())
+                            .min(ui.open_sessions.len());
+                        ui.open_sessions.insert(position, key);
                     }
                 }
                 self.refresh_active()?;
