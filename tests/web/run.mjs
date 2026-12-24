@@ -161,10 +161,7 @@ await test('shared UI document tabs and actions work by keyboard', async () => {
   const newButton = page.getByTestId('ui-node-session_tabs.new');
   assert((await newButton.getAttribute('aria-label')) === 'New session', 'new session label');
   await newButton.focus();
-  assert(
-    await newButton.evaluate((el) => el === document.activeElement),
-    'new session focused',
-  );
+  assert(await newButton.evaluate((el) => el === document.activeElement), 'new session focused');
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelectorAll('.ui-tab').length === 6);
   assert(
@@ -174,7 +171,10 @@ await test('shared UI document tabs and actions work by keyboard', async () => {
   await page.getByTestId('ui-tab-sess_review').focus();
   await page.keyboard.press('Enter');
   await page.waitForFunction(
-    () => document.querySelector('[data-testid="ui-tab-sess_review"]')?.getAttribute('aria-selected') === 'true',
+    () =>
+      document
+        .querySelector('[data-testid="ui-tab-sess_review"]')
+        ?.getAttribute('aria-selected') === 'true',
   );
   assert(
     (await page.getByTestId('session-title').innerText()) === 'Review parser patch',
@@ -185,13 +185,11 @@ await test('shared UI document tabs and actions work by keyboard', async () => {
 await test('document_override scenario patches the shared UI document output', async () => {
   await fresh('document_override');
   assert(
-    (await page.getByTestId('ui-node-override.banner').innerText()) ===
-      'Document override active',
+    (await page.getByTestId('ui-node-override.banner').innerText()) === 'Document override active',
     'override banner rendered',
   );
   assert(
-    (await page.getByTestId('ui-node-session_tabs.new').innerText()) ===
-      'New override session',
+    (await page.getByTestId('ui-node-session_tabs.new').innerText()) === 'New override session',
     'override button text',
   );
   assert(
@@ -199,8 +197,7 @@ await test('document_override scenario patches the shared UI document output', a
     'override take limit',
   );
   assert(
-    (await page.getByTestId('ui-node-surface.scene').innerText()) ===
-      'Scene override fallback',
+    (await page.getByTestId('ui-node-surface.scene').innerText()) === 'Scene override fallback',
     'override fallback text',
   );
   await page.screenshot({ path: path.join(artifacts, 'ui-document-override.png') });
