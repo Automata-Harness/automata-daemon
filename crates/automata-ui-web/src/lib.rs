@@ -84,8 +84,8 @@ use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{
-    Document, Element, Event, EventSource, HtmlElement, HtmlInputElement, HtmlSelectElement,
-    HtmlTextAreaElement, KeyboardEvent, MessageEvent, Window,
+    Document, Element, Event, EventSource, FileReader, HtmlElement, HtmlInputElement,
+    HtmlSelectElement, HtmlTextAreaElement, KeyboardEvent, MessageEvent, Window,
 };
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -121,6 +121,26 @@ struct Snapshot {
     #[serde(default)]
     effort: EffortInfo,
     #[serde(default)]
+    goal: Value,
+    #[serde(default)]
+    graph: Value,
+    #[serde(default)]
+    queue: Vec<QueueItem>,
+    #[serde(default)]
+    queue_paused: Option<String>,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    hidden_transcript: Vec<Block>,
+    #[serde(default)]
+    instructions: Vec<Value>,
+    #[serde(default)]
+    symbols: Vec<Value>,
+    #[serde(default)]
+    subagents: Vec<Value>,
+    #[serde(default)]
+    attachments: Vec<AttachmentInfo>,
+    #[serde(default)]
     plugins: Vec<PluginInfo>,
     #[serde(default)]
     error: Option<String>,
@@ -132,6 +152,48 @@ struct Snapshot {
     plugin_projections: Value,
     #[serde(default)]
     automations: Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct QueueItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+struct AttachmentInfo {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    mime: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RewindDialog {
+    index: usize,
+    expected_revision: String,
+    preview: String,
+    fork: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -380,8 +442,24 @@ struct AppState {
     draft: String,
     error: Option<String>,
     notice: Option<String>,
+    failed_action: Option<Value>,
     mobile_init: bool,
     connected: bool,
+    renaming: Option<(String, String)>,
+    deleting: Option<(String, String)>,
+    rewind: Option<RewindDialog>,
+    goal_objective: String,
+    goal_evidence: String,
+    goal_tokens: String,
+    goal_turns: String,
+    graph_filter: String,
+    search_open: bool,
+    search_query: String,
+    search_index: usize,
+    attachments: Vec<AttachmentInfo>,
+    attachment_preview: Option<(AttachmentInfo, String)>,
+    attachments_open: bool,
+    queue_next_round: bool,
 }
 
 impl Default for AppState {
@@ -402,8 +480,24 @@ impl Default for AppState {
             draft: String::new(),
             error: None,
             notice: None,
+            failed_action: None,
             mobile_init: false,
             connected: false,
+            renaming: None,
+            deleting: None,
+            rewind: None,
+            goal_objective: String::new(),
+            goal_evidence: String::new(),
+            goal_tokens: String::new(),
+            goal_turns: String::new(),
+            graph_filter: String::new(),
+            search_open: false,
+            search_query: String::new(),
+            search_index: 0,
+            attachments: Vec::new(),
+            attachment_preview: None,
+            attachments_open: false,
+            queue_next_round: false,
         }
     }
 }
@@ -420,7 +514,7 @@ fn accept_snapshot(snapshot: Snapshot) -> bool {
     with_app(|app| {
         if let Some(current) = &app.snapshot {
             if snapshot.epoch < current.epoch
-                || (snapshot.epoch == current.epoch && snapshot.revision < current.revision)
+                || (snapshot.epoch == current.epoch && snapshot.revision <= current.revision)
             {
                 return false;
             }
@@ -487,11 +581,38 @@ fn connect_stream(window: Window) {
     });
     source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     on_message.forget();
+    let window_for_open = window.clone();
+    let on_open = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        let changed = with_app(|app| {
+            let was = app.connected;
+            app.connected = true;
+            !was
+        });
+        if let Some(document) = window_for_open.document() {
+            if let Some(html) = document.document_element() {
+                let _ = html.set_attribute("data-stream", "open");
+            }
+            if changed {
+                draw(&window_for_open, &document);
+            }
+        }
+    });
+    source.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+    on_open.forget();
     let window_for_error = window.clone();
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-        with_app(|app| app.connected = false);
+        let changed = with_app(|app| {
+            let was = app.connected;
+            app.connected = false;
+            was
+        });
         if let Some(document) = window_for_error.document() {
-            draw(&window_for_error, &document);
+            if let Some(html) = document.document_element() {
+                let _ = html.set_attribute("data-stream", "closed");
+            }
+            if changed {
+                draw(&window_for_error, &document);
+            }
         }
     });
     source.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -532,6 +653,7 @@ fn post_action(action: Value) {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let retry = action.clone();
     spawn_local(async move {
         match fetch_json(&window, "/api/action", Some(action)).await {
             Ok(value) => {
@@ -542,12 +664,24 @@ fn post_action(action: Value) {
                     .unwrap_or_default();
                 if value.get("epoch").is_none() {
                     if let Some(error) = value.get("error").and_then(Value::as_str) {
-                        with_app(|app| app.error = Some(error.to_owned()));
+                        with_app(|app| {
+                            app.error = Some(error.to_owned());
+                            app.failed_action = Some(retry.clone());
+                        });
                     }
                 } else if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
-                    if accept_snapshot(snapshot) {
+                    let in_sync = with_app(|app| {
+                        app.snapshot.as_ref().is_none_or(|current| {
+                            snapshot.epoch > current.epoch
+                                || (snapshot.epoch == current.epoch
+                                    && snapshot.revision == current.revision)
+                        })
+                    });
+                    let applied = accept_snapshot(snapshot);
+                    if applied || in_sync {
                         with_app(|app| {
                             app.error = None;
+                            app.failed_action = None;
                             app.notice = None;
                             if action_type == "submit" || action_type == "plugin_command" {
                                 if action_type == "submit" || app.draft.trim().starts_with('/') {
@@ -563,11 +697,372 @@ fn post_action(action: Value) {
                 let message = error
                     .as_string()
                     .unwrap_or_else(|| String::from("the backend refused the action"));
-                with_app(|app| app.error = Some(message));
+                with_app(|app| {
+                    app.error = Some(message);
+                    app.failed_action = Some(retry.clone());
+                    app.connected = false;
+                });
             }
         }
         draw(&window, &document);
     });
+}
+
+fn tr(key: &str) -> String {
+    let fallback = match key {
+        "commands" => "Commands",
+        "send" => "Send",
+        "queue" => "Queue",
+        "new_session" => "+ New session",
+        "search" => "Search",
+        "sessions" => "Sessions",
+        "settings" => "Visual style",
+        "attach" => "Attach",
+        "pause" => "Pause",
+        "resume" => "Resume",
+        "reconnect" => "Reconnect",
+        "inspector" => "Toggle inspector",
+        "help" => "Keyboard shortcuts",
+        "queue_next_round" => "Next round",
+        "queue_next_turn" => "Next turn",
+        "dialog_rewind" => "Rewind conversation",
+        "dialog_rename" => "Rename session",
+        "dialog_delete" => "Delete session",
+        "unsupported" => "Not available on this surface",
+        _ => key,
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(window) = web_sys::window()
+            && let Ok(overrides) =
+                js_sys::Reflect::get(&window, &JsValue::from_str("__automataI18n"))
+            && !overrides.is_undefined()
+            && !overrides.is_null()
+            && let Ok(value) = js_sys::Reflect::get(&overrides, &JsValue::from_str(key))
+            && let Some(text) = value.as_string()
+        {
+            return text;
+        }
+    }
+    fallback.to_owned()
+}
+
+fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a' + 26),
+            b'0'..=b'9' => u32::from(byte - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return out,
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn attachment_preview_text(data: &str) -> String {
+    let bytes = base64_decode(data);
+    let preview_len = bytes.len().min(65536);
+    let slice = &bytes[..preview_len];
+    if let Ok(text) = std::str::from_utf8(slice) {
+        let mut out = String::new();
+        for (index, line) in text.lines().take(200).enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        if text.lines().count() > 200 || bytes.len() > preview_len {
+            out.push_str("\n... preview truncated");
+        }
+        out
+    } else {
+        let mut out = String::new();
+        for (index, chunk) in bytes
+            .iter()
+            .take(512)
+            .collect::<Vec<_>>()
+            .chunks(16)
+            .enumerate()
+        {
+            if index > 0 {
+                out.push('\n');
+            }
+            for byte in chunk {
+                out.push_str(&format!("{byte:02x} "));
+            }
+        }
+        if bytes.len() > 512 {
+            out.push_str("\n... binary preview truncated");
+        }
+        out
+    }
+}
+
+fn block_preview(block: &Block) -> String {
+    for candidate in [
+        &block.text,
+        &block.summary,
+        &block.prose,
+        &block.code,
+        &block.ask,
+        &block.title,
+    ] {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(140).collect();
+        }
+    }
+    block.id.clone()
+}
+
+fn open_rewind(window: Window, index: usize) {
+    let preview = with_app(|app| {
+        app.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.transcript.get(index))
+            .map(block_preview)
+            .unwrap_or_default()
+    });
+    spawn_local(async move {
+        match fetch_json(
+            &window,
+            "/api/action",
+            Some(json!({"type": "rewind_revision"})),
+        )
+        .await
+        {
+            Ok(value) => {
+                if let Some(revision) = value.get("revision").and_then(Value::as_str) {
+                    with_app(|app| {
+                        app.rewind = Some(RewindDialog {
+                            index,
+                            expected_revision: revision.to_owned(),
+                            preview: preview.clone(),
+                            fork: false,
+                        });
+                        app.error = None;
+                    });
+                } else {
+                    with_app(|app| {
+                        app.error = Some(String::from(
+                            "the backend returned no conversation revision for rewind",
+                        ));
+                    });
+                }
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("could not read the rewind revision"));
+                with_app(|app| app.error = Some(message));
+            }
+        }
+        redraw(&window);
+    });
+}
+
+fn take_queued_prompt(window: Window) {
+    spawn_local(async move {
+        match fetch_json(&window, "/api/action", Some(json!({"type": "queue_take"}))).await {
+            Ok(value) => {
+                let taken = value
+                    .get("taken")
+                    .and_then(|taken| taken.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if value.get("epoch").is_some() {
+                    if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
+                        accept_snapshot(snapshot);
+                    }
+                }
+                if let Some(text) = taken {
+                    with_app(|app| {
+                        app.draft = text;
+                        app.error = None;
+                    });
+                } else {
+                    with_app(|app| {
+                        app.error = Some(String::from("no queued prompt to take"));
+                    });
+                }
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("could not take the queued prompt"));
+                with_app(|app| app.error = Some(message));
+            }
+        }
+        redraw(&window);
+    });
+}
+
+fn load_attachments(window: Window, open_list: bool) {
+    spawn_local(async move {
+        match fetch_json(
+            &window,
+            "/api/action",
+            Some(json!({"type": "attachment_list"})),
+        )
+        .await
+        {
+            Ok(value) => {
+                let items = value
+                    .get("items")
+                    .cloned()
+                    .and_then(|items| serde_json::from_value::<Vec<AttachmentInfo>>(items).ok())
+                    .unwrap_or_default();
+                with_app(|app| {
+                    app.attachments = items;
+                    if open_list {
+                        app.attachments_open = true;
+                    }
+                    app.error = None;
+                });
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("could not list attachments"));
+                with_app(|app| app.error = Some(message));
+            }
+        }
+        redraw(&window);
+    });
+}
+
+fn preview_attachment(window: Window, id: String) {
+    spawn_local(async move {
+        match fetch_json(
+            &window,
+            "/api/action",
+            Some(json!({"type": "attachment_get", "id": id})),
+        )
+        .await
+        {
+            Ok(value) => {
+                let meta = value
+                    .get("attachment")
+                    .cloned()
+                    .and_then(|meta| serde_json::from_value::<AttachmentInfo>(meta).ok());
+                let data = value.get("data").and_then(Value::as_str).unwrap_or("");
+                if let Some(meta) = meta {
+                    let preview = attachment_preview_text(data);
+                    with_app(|app| {
+                        app.attachment_preview = Some((meta, preview));
+                        app.error = None;
+                    });
+                } else {
+                    with_app(|app| {
+                        app.error = Some(String::from("attachment metadata was not returned"));
+                    });
+                }
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("could not read the attachment"));
+                with_app(|app| app.error = Some(message));
+            }
+        }
+        redraw(&window);
+    });
+}
+
+fn upload_attachment_bytes(window: Window, name: String, base64: String) {
+    spawn_local(async move {
+        let action = json!({"type": "attachment_put", "name": name, "data": base64});
+        match fetch_json(&window, "/api/action", Some(action)).await {
+            Ok(value) => {
+                if let Some(error) = value.get("error").and_then(Value::as_str) {
+                    with_app(|app| app.error = Some(error.to_owned()));
+                    redraw(&window);
+                    return;
+                }
+                let meta = value
+                    .get("attachment")
+                    .cloned()
+                    .and_then(|meta| serde_json::from_value::<AttachmentInfo>(meta).ok());
+                if let Some(meta) = meta {
+                    let mention = format!("@attachment:{} ({}) ", meta.id, meta.name);
+                    with_app(|app| {
+                        if !app.attachments.iter().any(|item| item.id == meta.id) {
+                            app.attachments.insert(0, meta.clone());
+                        }
+                        if !app.draft.contains(&format!("@attachment:{}", meta.id)) {
+                            app.draft.push_str(&mention);
+                        }
+                        app.error = None;
+                    });
+                }
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("attachment upload failed"));
+                with_app(|app| app.error = Some(message));
+            }
+        }
+        redraw(&window);
+    });
+}
+
+fn reconnect_now(window: Window) {
+    spawn_local(async move {
+        match fetch_json(&window, "/api/state", None).await {
+            Ok(value) => {
+                if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
+                    accept_snapshot(snapshot);
+                    with_app(|app| {
+                        app.connected = true;
+                        app.error = None;
+                        app.failed_action = None;
+                    });
+                }
+            }
+            Err(error) => {
+                let message = error
+                    .as_string()
+                    .unwrap_or_else(|| String::from("still offline"));
+                with_app(|app| {
+                    app.connected = false;
+                    app.error = Some(message);
+                });
+            }
+        }
+        redraw(&window);
+    });
+}
+
+fn remove_attachment_mention(draft: &str, id: &str) -> String {
+    let marker = format!("@attachment:{id}");
+    let Some(start) = draft.find(&marker) else {
+        return draft.to_owned();
+    };
+    let rest = &draft[start + marker.len()..];
+    let end = rest
+        .find(')')
+        .map(|offset| start + marker.len() + offset + 1)
+        .unwrap_or(start + marker.len());
+    let mut next = format!("{}{}", &draft[..start], &draft[end..]);
+    next = next.trim_end().to_owned();
+    if !next.is_empty() {
+        next.push(' ');
+    }
+    next
 }
 
 fn apply_plugin_effects(app: &mut AppState, effects: &[Value]) {
@@ -651,6 +1146,42 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                     }
                 }
             }
+            "search-input" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    let value = input.value();
+                    with_app(|app| {
+                        app.search_query = value;
+                        app.search_index = 0;
+                    });
+                    if let Some(document) = input_window.document() {
+                        draw(&input_window, &document);
+                    }
+                }
+            }
+            "graph-filter" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    let value = input.value();
+                    with_app(|app| app.graph_filter = value);
+                    if let Some(document) = input_window.document() {
+                        draw(&input_window, &document);
+                    }
+                }
+            }
+            "goal-objective-input"
+            | "goal-tokens-input"
+            | "goal-turns-input"
+            | "goal-evidence-input" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    let value = input.value();
+                    with_app(|app| match testid.as_str() {
+                        "goal-objective-input" => app.goal_objective = value,
+                        "goal-tokens-input" => app.goal_tokens = value,
+                        "goal-turns-input" => app.goal_turns = value,
+                        "goal-evidence-input" => app.goal_evidence = value,
+                        _ => {}
+                    });
+                }
+            }
             _ => {}
         }
     });
@@ -688,11 +1219,67 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                     let _ = select;
                 }
             }
+            "attachment-file" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    if let Some(files) = input.files() {
+                        for index in 0..files.length() {
+                            let Some(file) = files.get(index) else {
+                                continue;
+                            };
+                            if file.size() > 25.0 * 1024.0 * 1024.0 {
+                                with_app(|app| {
+                                    app.error =
+                                        Some(String::from("attachment exceeds the 25 MiB limit"));
+                                });
+                                continue;
+                            }
+                            let name = file.name();
+                            let Ok(reader) = FileReader::new() else {
+                                continue;
+                            };
+                            let reader_for_load = reader.clone();
+                            let load_window = change_window.clone();
+                            let onload = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+                                if let Ok(result) = reader_for_load.result()
+                                    && let Some(text) = result.as_string()
+                                    && let Some((_, data)) = text.split_once(',')
+                                {
+                                    upload_attachment_bytes(
+                                        load_window.clone(),
+                                        name.clone(),
+                                        data.to_owned(),
+                                    );
+                                }
+                            });
+                            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+                            onload.forget();
+                            let _ = reader.read_as_data_url(&file);
+                        }
+                        input.set_value("");
+                    }
+                }
+            }
             _ => {}
         }
     });
     document.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())?;
     on_change.forget();
+
+    let offline_window = window.clone();
+    let on_offline = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        with_app(|app| app.connected = false);
+        if let Some(document) = offline_window.document() {
+            draw(&offline_window, &document);
+        }
+    });
+    window.add_event_listener_with_callback("offline", on_offline.as_ref().unchecked_ref())?;
+    on_offline.forget();
+    let online_window = window.clone();
+    let on_online = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        reconnect_now(online_window.clone());
+    });
+    window.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref())?;
+    on_online.forget();
 
     let key_window = window.clone();
     let on_keydown = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
@@ -901,8 +1488,182 @@ fn handle_click(window: &Window, action: &str) {
                 redraw(window);
             }
             "stop" => post_action(json!({"type": "cancel"})),
+            "search" => {
+                with_app(|app| app.search_open = true);
+                redraw(window);
+            }
+            "attachments" => load_attachments(window.clone(), true),
+            "goal" => {
+                with_app(|app| {
+                    app.inspector_tab = String::from("goal");
+                    app.inspector_open = true;
+                });
+                redraw(window);
+            }
+            "graph" => {
+                with_app(|app| {
+                    app.inspector_tab = String::from("graph");
+                    app.inspector_open = true;
+                });
+                redraw(window);
+            }
+            "pause-harness" => {
+                let paused = with_app(|app| {
+                    app.snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.paused)
+                });
+                post_action(json!({
+                    "type": if paused { "harness_resume" } else { "harness_pause" }
+                }));
+            }
+            "undo-rewind" => post_action(json!({"type": "rewind_undo"})),
+            "queue-clear" => post_action(json!({"type": "queue_clear"})),
+            "reconnect" => reconnect_now(window.clone()),
             _ => {}
         }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("close-tab:") {
+        post_action(json!({"type": "close_session_tab", "session": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("rename-open:") {
+        let current = with_app(|app| {
+            app.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .map(|session| session.title.clone())
+            })
+        });
+        with_app(|app| app.renaming = current.map(|title| (id.to_owned(), title)));
+        redraw(window);
+        return;
+    }
+    if let Some(id) = action.strip_prefix("delete-open:") {
+        let current = with_app(|app| {
+            app.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .map(|session| session.title.clone())
+            })
+        });
+        with_app(|app| app.deleting = current.map(|title| (id.to_owned(), title)));
+        redraw(window);
+        return;
+    }
+    if let Some(rest) = action.strip_prefix("rewind-open:") {
+        if let Ok(index) = rest.parse::<usize>() {
+            open_rewind(window.clone(), index);
+        }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("queue-cancel:") {
+        post_action(json!({"type": "queue_cancel", "id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("queue-edit:") {
+        let text = with_app(|app| {
+            app.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .queue
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(|item| item.text.clone())
+            })
+        });
+        if let Some(text) = text {
+            with_app(|app| app.draft = text);
+            post_action(json!({"type": "queue_cancel", "id": id}));
+        }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("attachment-remove:") {
+        with_app(|app| {
+            app.draft = remove_attachment_mention(&app.draft, id);
+        });
+        redraw(window);
+        return;
+    }
+    if let Some(id) = action.strip_prefix("attachment-preview:") {
+        preview_attachment(window.clone(), id.to_owned());
+        return;
+    }
+    if action == "goal-set" {
+        let (objective, evidence, tokens, turns) = with_app(|app| {
+            (
+                app.goal_objective.trim().to_owned(),
+                app.goal_evidence.trim().to_owned(),
+                app.goal_tokens.trim().to_owned(),
+                app.goal_turns.trim().to_owned(),
+            )
+        });
+        let _ = evidence;
+        if objective.is_empty() {
+            with_app(|app| app.error = Some(String::from("a goal objective is required")));
+            redraw(window);
+            return;
+        }
+        let mut request = json!({"type": "goal_action", "action": "set", "objective": objective});
+        if let Ok(tokens) = tokens.parse::<u64>() {
+            request["tokens"] = json!(tokens);
+        }
+        if let Ok(turns) = turns.parse::<u32>() {
+            request["turns"] = json!(turns);
+        }
+        with_app(|app| {
+            app.goal_objective.clear();
+            app.error = None;
+        });
+        post_action(request);
+        return;
+    }
+    if action == "goal-complete" {
+        let (evidence, objective) = with_app(|app| {
+            (
+                app.goal_evidence.trim().to_owned(),
+                app.goal_objective.trim().to_owned(),
+            )
+        });
+        let _ = objective;
+        if evidence.is_empty() {
+            with_app(|app| {
+                app.error = Some(String::from("evidence is required to complete a goal"));
+            });
+            redraw(window);
+            return;
+        }
+        with_app(|app| app.goal_evidence.clear());
+        post_action(json!({
+            "type": "goal_action", "action": "complete", "evidence": evidence
+        }));
+        return;
+    }
+    if action == "goal-pause" || action == "goal-resume" || action == "goal-clear" {
+        let goal_action = match action {
+            "goal-pause" => "pause",
+            "goal-resume" => "resume",
+            _ => "clear",
+        };
+        post_action(json!({"type": "goal_action", "action": goal_action}));
+        return;
+    }
+    if action == "attachment-preview-close" {
+        with_app(|app| app.attachment_preview = None);
+        redraw(window);
+        return;
+    }
+    if action == "attachments-open" {
+        load_attachments(window.clone(), true);
+        return;
+    }
+    if action == "attachments-close" {
+        with_app(|app| app.attachments_open = false);
+        redraw(window);
         return;
     }
     match action {
@@ -950,8 +1711,141 @@ fn handle_click(window: &Window, action: &str) {
             with_app(|app| app.artifact = None);
             redraw(window);
         }
+        "rename-cancel" => {
+            with_app(|app| app.renaming = None);
+            redraw(window);
+        }
+        "rename-confirm" => {
+            let target = with_app(|app| app.renaming.clone());
+            if let Some((id, _)) = target {
+                let title = window
+                    .document()
+                    .and_then(|document| document.get_element_by_id("rename-input"))
+                    .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+                    .map(|input| input.value().trim().to_owned())
+                    .unwrap_or_default();
+                if title.is_empty() {
+                    with_app(|app| {
+                        app.error = Some(String::from("a session title must not be empty"))
+                    });
+                } else {
+                    with_app(|app| {
+                        app.renaming = None;
+                        app.error = None;
+                    });
+                    post_action(json!({"type": "rename_session", "session": id, "title": title}));
+                }
+            }
+            redraw(window);
+        }
+        "delete-cancel" => {
+            with_app(|app| app.deleting = None);
+            redraw(window);
+        }
+        "delete-confirm" => {
+            let target = with_app(|app| app.deleting.take());
+            if let Some((id, _)) = target {
+                post_action(json!({"type": "delete_session", "session": id}));
+            }
+            redraw(window);
+        }
+        "rewind-cancel" => {
+            with_app(|app| app.rewind = None);
+            redraw(window);
+        }
+        "rewind-confirm" | "rewind-fork-confirm" => {
+            let dialog = with_app(|app| app.rewind.take());
+            if let Some(dialog) = dialog {
+                let mut request = if action == "rewind-fork-confirm" {
+                    json!({
+                        "type": "rewind_fork",
+                        "index": dialog.index,
+                        "expected_revision": dialog.expected_revision,
+                    })
+                } else {
+                    let restore = window
+                        .document()
+                        .and_then(|document| document.get_element_by_id("rewind-restore"))
+                        .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+                        .is_some_and(|input| input.checked());
+                    json!({
+                        "type": "rewind",
+                        "index": dialog.index,
+                        "expected_revision": dialog.expected_revision,
+                        "restore_workspace": restore,
+                    })
+                };
+                if action == "rewind-fork-confirm" {
+                    request["action"] = json!("fork");
+                }
+                post_action(request);
+            }
+            redraw(window);
+        }
+        "rewind-undo" => post_action(json!({"type": "rewind_undo"})),
+        "queue-take-next" => take_queued_prompt(window.clone()),
+        "queue-clear" => post_action(json!({"type": "queue_clear"})),
+        "queue-resume" => post_action(json!({"type": "queue_resume"})),
+        "queue-mode-toggle" => {
+            with_app(|app| app.queue_next_round = !app.queue_next_round);
+            redraw(window);
+        }
+        "harness-toggle" => {
+            let paused = with_app(|app| {
+                app.snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.paused)
+            });
+            post_action(json!({
+                "type": if paused { "harness_resume" } else { "harness_pause" }
+            }));
+        }
+        "search-open" => {
+            with_app(|app| app.search_open = true);
+            redraw(window);
+        }
+        "search-close" => {
+            with_app(|app| {
+                app.search_open = false;
+                app.search_query.clear();
+                app.search_index = 0;
+            });
+            redraw(window);
+        }
+        "search-next" | "search-prev" => {
+            with_app(|app| {
+                let count = app
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| search_match_count(snapshot, &app.search_query))
+                    .unwrap_or(0);
+                if count > 0 {
+                    if action == "search-next" {
+                        app.search_index = (app.search_index + 1) % count;
+                    } else {
+                        app.search_index = (app.search_index + count - 1) % count;
+                    }
+                }
+            });
+            redraw(window);
+        }
+        "reconnect" => reconnect_now(window.clone()),
+        "retry-action" => {
+            let failed = with_app(|app| {
+                app.error = None;
+                app.failed_action.take()
+            });
+            if let Some(failed) = failed {
+                post_action(failed);
+            } else {
+                redraw(window);
+            }
+        }
         "dismiss-error" => {
-            with_app(|app| app.error = None);
+            with_app(|app| {
+                app.error = None;
+                app.failed_action = None;
+            });
             redraw(window);
         }
         _ => {}
@@ -977,9 +1871,83 @@ fn submit_composer_draft() {
     });
     if let Some(id) = plugin_command {
         post_action(json!({"type": "plugin_command", "id": id}));
-    } else {
-        post_action(json!({"type": "submit", "text": draft}));
+        return;
     }
+    if let Some(rest) = draft.strip_prefix("/goal") {
+        let argument = rest.trim();
+        let (goal_action, objective) = match argument {
+            "" | "status" => ("get", None),
+            "pause" => ("pause", None),
+            "resume" => ("resume", None),
+            "clear" => ("clear", None),
+            other => ("set", Some(other)),
+        };
+        let mut request = json!({"type": "goal_action", "action": goal_action});
+        if let Some(objective) = objective {
+            let mut tokens = None;
+            let mut turns = None;
+            let mut words: Vec<&str> = objective.split_whitespace().collect();
+            let mut text_parts: Vec<&str> = Vec::new();
+            let mut index = 0;
+            while index < words.len() {
+                match words[index] {
+                    "--tokens" if index + 1 < words.len() => {
+                        tokens = words[index + 1].parse::<u64>().ok();
+                        index += 2;
+                    }
+                    "--turns" if index + 1 < words.len() => {
+                        turns = words[index + 1].parse::<u32>().ok();
+                        index += 2;
+                    }
+                    other => {
+                        text_parts.push(other);
+                        index += 1;
+                    }
+                }
+            }
+            words.clear();
+            let objective = text_parts.join(" ");
+            if objective.is_empty() {
+                with_app(|app| app.error = Some(String::from("a goal objective is required")));
+                return;
+            }
+            request["objective"] = json!(objective);
+            if let Some(tokens) = tokens {
+                request["tokens"] = json!(tokens);
+            }
+            if let Some(turns) = turns {
+                request["turns"] = json!(turns);
+            }
+        }
+        with_app(|app| app.draft.clear());
+        post_action(request);
+        return;
+    }
+    let mode = with_app(|app| {
+        if app.queue_next_round {
+            "next_round"
+        } else {
+            "queue"
+        }
+    });
+    let snapshot_for_meta = with_app(|app| app.snapshot.clone());
+    let attachment_ids: Vec<String> = draft
+        .split("@attachment:")
+        .skip(1)
+        .filter_map(|rest| {
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            (!id.is_empty()).then_some(id)
+        })
+        .collect();
+    let _ = snapshot_for_meta;
+    let mut action = json!({"type": "submit", "text": draft, "mode": mode});
+    if !attachment_ids.is_empty() {
+        action["attachments"] = json!(attachment_ids);
+    }
+    post_action(action);
 }
 
 fn handle_keydown(window: &Window, event: &KeyboardEvent) {
@@ -995,14 +1963,34 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
         redraw(window);
         return;
     }
+    if ctrl && key.eq_ignore_ascii_case("f") {
+        event.prevent_default();
+        with_app(|app| app.search_open = true);
+        redraw(window);
+        return;
+    }
     if key == "Escape" {
         with_app(|app| {
-            if app.palette_open {
+            if app.attachment_preview.is_some() {
+                app.attachment_preview = None;
+            } else if app.attachments_open {
+                app.attachments_open = false;
+            } else if app.rewind.is_some() {
+                app.rewind = None;
+            } else if app.renaming.is_some() {
+                app.renaming = None;
+            } else if app.deleting.is_some() {
+                app.deleting = None;
+            } else if app.palette_open {
                 app.palette_open = false;
             } else if app.help_open {
                 app.help_open = false;
             } else if app.artifact.is_some() {
                 app.artifact = None;
+            } else if app.search_open {
+                app.search_open = false;
+                app.search_query.clear();
+                app.search_index = 0;
             } else if app.inspector_open {
                 app.inspector_open = false;
             } else if app.sidebar_open {
@@ -1036,6 +2024,30 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
             submit_composer_draft();
             return;
         }
+    }
+    let search_input = event
+        .target()
+        .and_then(|target| target.dyn_into::<HtmlInputElement>().ok())
+        .filter(|input| input.get_attribute("data-testid").as_deref() == Some("search-input"));
+    if search_input.is_some() && (key == "Enter" || key == "ArrowDown" || key == "ArrowUp") {
+        event.prevent_default();
+        with_app(|app| {
+            let count = app
+                .snapshot
+                .as_ref()
+                .map(|snapshot| search_match_count(snapshot, &app.search_query))
+                .unwrap_or(0);
+            if count > 0 {
+                let forward = key != "ArrowUp";
+                if forward {
+                    app.search_index = (app.search_index + 1) % count;
+                } else {
+                    app.search_index = (app.search_index + count - 1) % count;
+                }
+            }
+        });
+        redraw(window);
+        return;
     }
     let palette_input = event
         .target()
@@ -1170,6 +2182,46 @@ fn filtered_commands() -> Vec<PaletteCommand> {
             "Compact or comfortable transcript",
         ),
         ("stop", "Stop current run", "Cancel the active turn"),
+        (
+            "search",
+            "Search transcript",
+            "Find text in the session transcript",
+        ),
+        (
+            "attachments",
+            "Manage attachments",
+            "Preview session attachment files",
+        ),
+        (
+            "goal",
+            "Goal panel",
+            "Set, pause, complete or clear the session goal",
+        ),
+        (
+            "graph",
+            "Graph inspector",
+            "Inspect workspace symbols and edges",
+        ),
+        (
+            "pause-harness",
+            "Pause or resume harness",
+            "Queue follow-up prompts at the next boundary",
+        ),
+        (
+            "undo-rewind",
+            "Undo last rewind",
+            "Restore the hidden conversation suffix",
+        ),
+        (
+            "queue-clear",
+            "Clear queued prompts",
+            "Remove every waiting follow-up prompt",
+        ),
+        (
+            "reconnect",
+            "Reconnect",
+            "Reload state after a dropped connection",
+        ),
         ("help", "Keyboard shortcuts", "Open help"),
     ];
     let mut commands: Vec<PaletteCommand> = builtins
@@ -1243,6 +2295,17 @@ fn draw(window: &Window, document: &Document) {
         error,
         notice,
         connected,
+        renaming,
+        deleting,
+        rewind,
+        attachments,
+        attachment_preview,
+        attachments_open,
+        search_open,
+        search_query,
+        search_index,
+        queue_next_round,
+        failed_action,
     ) = with_app(|app| {
         (
             app.snapshot.clone(),
@@ -1259,6 +2322,17 @@ fn draw(window: &Window, document: &Document) {
             app.error.clone(),
             app.notice.clone(),
             app.connected,
+            app.renaming.clone(),
+            app.deleting.clone(),
+            app.rewind.clone(),
+            app.attachments.clone(),
+            app.attachment_preview.clone(),
+            app.attachments_open,
+            app.search_open,
+            app.search_query.clone(),
+            app.search_index,
+            app.queue_next_round,
+            app.failed_action.is_some(),
         )
     });
     let Some(snapshot) = snapshot else {
@@ -1282,6 +2356,17 @@ fn draw(window: &Window, document: &Document) {
         if density { "compact" } else { "comfortable" },
     )
     .ok();
+    html.set_attribute(
+        "data-connected",
+        if connected { "online" } else { "offline" },
+    )
+    .ok();
+    let locale = js_sys::Reflect::get(&window, &JsValue::from_str("__automataLocale"))
+        .ok()
+        .and_then(|value| value.as_string())
+        .or_else(|| html.get_attribute("lang"))
+        .unwrap_or_else(|| String::from("en"));
+    html.set_attribute("lang", &locale).ok();
     if let Some(body) = document.body() {
         body.set_attribute("data-sidebar", if sidebar_open { "open" } else { "closed" })
             .ok();
@@ -1299,23 +2384,85 @@ fn draw(window: &Window, document: &Document) {
     let mut body_html = String::new();
     body_html.push_str("<div class=\"app-shell\">");
     body_html.push_str(&render_topbar(&snapshot, connected));
+    if !connected {
+        body_html.push_str(&format!(
+            r#"<div class="connection-banner" role="alert" data-testid="connection-banner"><span>Connection lost. Cached session is shown while reconnecting.</span><button class="mini-button" data-act="reconnect" data-testid="reconnect">{}</button></div>"#,
+            escape_html(&tr("reconnect"))
+        ));
+    }
     body_html.push_str("<div class=\"workspace\">");
     body_html.push_str(&render_sidebar(&snapshot));
     body_html.push_str("<div class=\"side-backdrop\" data-act=\"close-sidebar\"></div>");
     body_html.push_str("<main class=\"main\" role=\"main\">");
     body_html.push_str(&render_ui_document(&snapshot));
-    body_html.push_str("<div class=\"transcript-wrap\"><div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\">");
-    for block in &snapshot.transcript {
-        body_html.push_str(&render_block(block));
+    if search_open {
+        body_html.push_str(&render_search_bar(&snapshot, &search_query, search_index));
+    }
+    body_html.push_str("<div class=\"transcript-wrap\">");
+    if !snapshot.hidden_transcript.is_empty() {
+        body_html.push_str(&format!(
+            r#"<div class="transcript-toolbar"><span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button></div>"#,
+            snapshot.hidden_transcript.len()
+        ));
+    }
+    body_html.push_str("<div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\" aria-busy=\"");
+    body_html.push_str(if snapshot.status == "streaming" {
+        "true"
+    } else {
+        "false"
+    });
+    body_html.push_str("\">");
+    let query = search_query.trim().to_lowercase();
+    let matches: Vec<usize> = snapshot
+        .transcript
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| query.is_empty() || block_matches_search(block, &query))
+        .map(|(index, _)| index)
+        .collect();
+    let selected_match = if matches.is_empty() {
+        usize::MAX
+    } else {
+        matches[search_index.min(matches.len().saturating_sub(1))]
+    };
+    if matches.is_empty() && !query.is_empty() {
+        body_html.push_str("<div class=\"empty-state\" role=\"status\" data-testid=\"search-empty\">No transcript matches.</div>");
+    }
+    for index in &matches {
+        let block = &snapshot.transcript[*index];
+        let selected = *index == selected_match && !query.is_empty();
+        body_html.push_str(&format!(
+            "<div class=\"transcript-item{}\" data-transcript-index=\"{index}\">",
+            if selected { " search-selected" } else { "" }
+        ));
+        body_html.push_str(&render_block(block, *index));
+        body_html.push_str("</div>");
     }
     body_html.push_str("</div></div></div>");
+    if !snapshot.queue.is_empty()
+        || snapshot.queue_paused.is_some()
+        || snapshot.paused
+        || snapshot.status == "streaming"
+        || snapshot.status == "permission"
+    {
+        body_html.push_str(&render_queue(&snapshot, queue_next_round));
+    }
     body_html.push_str(&render_composer(&snapshot, &draft));
     body_html.push_str("</main>");
     body_html.push_str(&render_inspector(&snapshot, &inspector_tab));
     body_html.push_str("<div class=\"inspector-backdrop\" data-act=\"close-inspector\"></div>");
     body_html.push_str("</div>");
     if let Some(error) = error.as_ref().or(snapshot.error.as_ref()) {
-        body_html.push_str(&format!("<div class=\"error-banner\" role=\"alert\" data-testid=\"error-banner\"><span>{}</span><button class=\"icon-button\" data-act=\"dismiss-error\" data-testid=\"error-dismiss\" aria-label=\"Dismiss error\">×</button></div>", escape_html(error)));
+        let retry = if failed_action {
+            "<button class=\"mini-button\" data-act=\"retry-action\" data-testid=\"error-retry\">Retry</button>"
+        } else {
+            ""
+        };
+        body_html.push_str(&format!(
+            r#"<div class="error-banner" role="alert" data-testid="error-banner"><span>{}</span>{}<button class="icon-button" data-act="dismiss-error" data-testid="error-dismiss" aria-label="Dismiss error">&times;</button></div>"#,
+            escape_html(error),
+            retry
+        ));
     }
     if let Some(notice) = notice.as_ref() {
         body_html.push_str(&format!(
@@ -1335,6 +2482,21 @@ fn draw(window: &Window, document: &Document) {
     if let Some((title, filename, summary, content)) = artifact {
         body_html.push_str(&render_artifact(&title, &filename, &summary, &content));
     }
+    if let Some((id, title)) = renaming {
+        body_html.push_str(&render_rename_dialog(&id, &title));
+    }
+    if let Some((_, title)) = deleting {
+        body_html.push_str(&render_delete_dialog(&title));
+    }
+    if let Some(dialog) = rewind {
+        body_html.push_str(&render_rewind_dialog(&dialog));
+    }
+    if let Some((meta, preview)) = attachment_preview {
+        body_html.push_str(&render_attachment_preview(&meta, &preview));
+    }
+    if attachments_open {
+        body_html.push_str(&render_attachments_dialog(&attachments));
+    }
     body_html.push_str("</div>");
     root.set_inner_html(&body_html);
     if let Some(style_el) = document
@@ -1346,8 +2508,38 @@ fn draw(window: &Window, document: &Document) {
             let _ = el.set_attribute("data-style", style);
         }
     }
-    if let Some(scroll) = document.get_element_by_id("transcript-scroll") {
-        scroll.set_scroll_top(scroll.scroll_height());
+    if let Some(input) = document
+        .query_selector("[data-testid='rename-input']")
+        .ok()
+        .flatten()
+    {
+        if let Some(input) = input.dyn_ref::<HtmlInputElement>() {
+            let _ = input.focus();
+        }
+    }
+    if let Some(input) = document
+        .query_selector("[data-testid='search-input']")
+        .ok()
+        .flatten()
+        && search_open
+    {
+        if let Some(input) = input.dyn_ref::<HtmlInputElement>() {
+            let _ = input.focus();
+        }
+    }
+    if search_query.trim().is_empty() {
+        if let Some(scroll) = document.get_element_by_id("transcript-scroll") {
+            scroll.set_scroll_top(scroll.scroll_height());
+        }
+    } else if let Some(hit) = document
+        .query_selector(".search-selected")
+        .ok()
+        .flatten()
+        .and_then(|node| node.dyn_into::<HtmlElement>().ok())
+        && let Some(scroll) = document.get_element_by_id("transcript-scroll")
+    {
+        let target = (hit.offset_top() - 80).max(0);
+        scroll.set_scroll_top(target);
     }
     if palette_open {
         if let Some(input) = document
@@ -1386,20 +2578,17 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
     } else {
         snapshot.status.as_str()
     };
-    let status_label = match status {
-        "streaming" => "Streaming",
-        "permission" => "Permission",
-        "idle" => "Idle",
-        "stopped" => "Stopped",
-        "error" => "Error",
-        _ => "Complete",
-    };
-    let status_class = match status {
-        "streaming" => "streaming",
-        "permission" => "warning",
-        "error" | "stopped" => "danger",
-        "idle" => "idle",
-        _ => "complete",
+    let (status_label, status_class) = if snapshot.paused {
+        ("Paused", "warning")
+    } else {
+        match status {
+            "streaming" => ("Streaming", "streaming"),
+            "permission" => ("Permission", "warning"),
+            "idle" => ("Idle", "idle"),
+            "stopped" => ("Stopped", "danger"),
+            "error" => ("Error", "danger"),
+            _ => ("Complete", "complete"),
+        }
     };
     let options = ["loom", "folio", "signal"]
         .iter()
@@ -1413,20 +2602,24 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
             format!("<option value=\"{name}\"{selected}>{label}</option>")
         })
         .collect::<String>();
+    let busy = status == "streaming" || status == "permission";
     format!(
         r#"<header class="topbar" role="banner">
-<button class="icon-button menu-button" data-act="toggle-sidebar" data-testid="topbar-menu" aria-label="Toggle sessions">☰</button>
+<button class="icon-button menu-button" data-act="toggle-sidebar" data-testid="topbar-menu" aria-label="Toggle sessions">&#9776;</button>
 <div class="topbar-brand" data-testid="topbar-brand">automata <span class="brand-mark">/</span> harness</div>
-<div class="title-block"><span class="session-name" data-testid="session-title">{title}</span><span class="branch-name" data-testid="session-branch">⑂ {branch}</span></div>
+<div class="title-block"><span class="session-name" data-testid="session-title">{title}</span><span class="branch-name" data-testid="session-branch">&#9098; {branch}</span></div>
 <div class="topbar-right">
-<span class="connection-dot {conn}" title="{conn_label}"></span>
+<span class="connection-dot {conn}" role="img" aria-label="{conn_label}" title="{conn_label}"></span>
+<span class="sr-only" data-testid="connection-text">{conn_label}</span>
 <span class="status-pill {status_class}" data-testid="status-pill"><span>{status_label}</span></span>
 {stop_button}
-<label class="sr-only" for="style-select">Visual style</label>
-<select id="style-select" class="style-picker" data-testid="style-select" aria-label="Visual style">{options}</select>
-<button class="command-button" data-act="open-palette" data-testid="topbar-palette" aria-label="Open commands"><span>Commands</span><kbd>⌘K</kbd></button>
-<button class="icon-button help-button" data-act="open-help" data-testid="topbar-help" aria-label="Keyboard shortcuts">?</button>
-<button class="icon-button" data-act="toggle-inspector" data-testid="topbar-inspector" aria-label="Toggle inspector" aria-pressed="{inspector_pressed}">◫</button>
+<button class="icon-button" data-act="search-open" data-testid="topbar-search" aria-label="Search transcript">&#8981;</button>
+<button class="mini-button" data-act="harness-toggle" data-testid="topbar-pause" aria-pressed="{paused}">{pause_label}</button>
+<label class="sr-only" for="style-select">{style_label}</label>
+<select id="style-select" class="style-picker" data-testid="style-select" aria-label="{style_label}">{options}</select>
+<button class="command-button" data-act="open-palette" data-testid="topbar-palette" aria-label="Open commands"><span>{commands}</span><kbd>Ctrl K</kbd></button>
+<button class="icon-button help-button" data-act="open-help" data-testid="topbar-help" aria-label="{help_label}">?</button>
+<button class="icon-button" data-act="toggle-inspector" data-testid="topbar-inspector" aria-label="{inspector_label}" aria-pressed="{inspector_pressed}">&#9635;</button>
 </div>
 </header>"#,
         title = escape_html(&snapshot.session.title),
@@ -1436,13 +2629,15 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
             &snapshot.session.branch
         }),
         conn = if connected { "online" } else { "offline" },
-        conn_label = if connected {
-            "Connected"
-        } else {
-            "Disconnected"
-        },
+        conn_label = if connected { "Connected" } else { "Offline" },
         inspector_pressed = with_app(|app| app.inspector_open),
-        stop_button = if status == "streaming" || status == "permission" {
+        paused = snapshot.paused,
+        pause_label = escape_html(&tr(if snapshot.paused { "resume" } else { "pause" })),
+        style_label = escape_html(&tr("settings")),
+        commands = escape_html(&tr("commands")),
+        help_label = escape_html(&tr("help")),
+        inspector_label = escape_html(&tr("inspector")),
+        stop_button = if busy {
             "<button class=\"stop-button\" data-act=\"cancel\" data-testid=\"topbar-stop\">Stop</button>"
         } else {
             ""
@@ -1455,16 +2650,33 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
         r#"<aside class="sidebar" role="complementary" aria-label="Sessions" data-testid="session-sidebar">"#,
     );
     html.push_str("<div class=\"brand-row\"><span class=\"brand-word\">automata</span><span class=\"brand-sub\">harness</span></div>");
-    html.push_str(&format!("<div class=\"workspace-meta\"><div class=\"workspace-name\">automata-workspace</div><div class=\"workspace-branch\">⑂ {}</div></div>", escape_html(if snapshot.session.branch.is_empty() { "main" } else { &snapshot.session.branch })));
-    html.push_str("<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">+ New session</button>");
-    html.push_str("<nav class=\"session-list\" aria-label=\"Session list\"><p class=\"section-label\">Sessions</p>");
+    let workspace_name = if snapshot.workspace.name.is_empty() {
+        "automata-workspace"
+    } else {
+        &snapshot.workspace.name
+    };
+    html.push_str(&format!(
+        "<div class=\"workspace-meta\"><div class=\"workspace-name\">{}</div><div class=\"workspace-branch\">&#9098; {}</div></div>",
+        escape_html(workspace_name),
+        escape_html(if snapshot.session.branch.is_empty() {
+            "main"
+        } else {
+            &snapshot.session.branch
+        })
+    ));
+    html.push_str(&format!(
+        "<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">{}</button>",
+        escape_html(&tr("new_session"))
+    ));
+    html.push_str("<nav class=\"session-list\" role=\"navigation\" aria-label=\"Session list\"><p class=\"section-label\">Sessions</p>");
     for session in &snapshot.sessions {
         let active = if session.active { " active" } else { "" };
+        let current = if session.active { "page" } else { "false" };
         let status_icon = match session.status.as_str() {
-            "permission" => "◌",
-            "error" => "△",
-            "streaming" => "◐",
-            _ => "✓",
+            "permission" => "&#9676;",
+            "error" => "&#9651;",
+            "streaming" => "&#9680;",
+            _ => "&#10003;",
         };
         let meta = if session.status == "permission" {
             String::from("Approval needed")
@@ -1476,8 +2688,11 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
             String::from("No messages")
         };
         html.push_str(&format!(
-            "<button class=\"session-item{active}\" data-act=\"session:{}\" data-testid=\"session-{}\"><span class=\"session-dot\" aria-hidden=\"true\">{status_icon}</span><span class=\"session-item-text\"><span class=\"session-item-title\">{}</span><span class=\"session-item-meta\">{meta}</span></span></button>",
-            escape_html(&session.id), escape_html(&session.id), escape_html(&session.title)
+            r#"<div class="session-row"><button class="session-item{active}" data-act="session:{id}" data-testid="session-{id}" aria-current="{current}"><span class="session-dot" aria-hidden="true">{status_icon}</span><span class="session-item-text"><span class="session-item-title">{title}</span><span class="session-item-meta">{meta}</span></span></button><span class="session-actions"><button class="icon-button session-action" data-act="rename-open:{id}" data-testid="session-rename-{id}" aria-label="Rename session {title}">&#9998;</button><button class="icon-button session-action" data-act="delete-open:{id}" data-testid="session-delete-{id}" aria-label="Delete session {title}">&times;</button></span></div>"#,
+            id = escape_html(&session.id),
+            title = escape_html(&session.title),
+            status_icon = status_icon,
+            meta = escape_html(&meta),
         ));
     }
     html.push_str("</nav><div class=\"sidebar-footer\"><span class=\"connection-dot online\"></span> Rust web backend</div></aside>");
@@ -1565,7 +2780,7 @@ fn render_ui_items(items: &[ResolvedItem], in_tabs: bool) -> String {
             .map(|item| {
                 let active = if item.active { " active" } else { "" };
                 format!(
-                    r#"<button type="button" role="tab" class="ui-tab{active}" aria-selected="{selected}" data-act="session:{id}" data-ui-item="{id}" data-testid="ui-tab-{id}">{text}</button>"#,
+                    r#"<span class="ui-tab-wrap"><button type="button" role="tab" class="ui-tab{active}" aria-selected="{selected}" data-act="session:{id}" data-ui-item="{id}" data-testid="ui-tab-{id}">{text}</button><button type="button" class="ui-tab-close" data-act="close-tab:{id}" data-testid="ui-tab-close-{id}" aria-label="Close session tab {text}">&times;</button></span>"#,
                     selected = item.active,
                     id = escape_html(&item.id),
                     text = escape_html(&item.text),
@@ -1779,16 +2994,142 @@ fn render_rendered_node(
     }
 }
 
-fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
-    let disabled = if snapshot.status == "streaming" || snapshot.status == "permission" {
-        " disabled"
+fn block_matches_search(block: &Block, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let mut haystack = String::new();
+    for field in [
+        &block.text,
+        &block.title,
+        &block.summary,
+        &block.prose,
+        &block.code,
+        &block.stdout,
+        &block.result,
+        &block.traceback,
+        &block.ask,
+        &block.resource,
+        &block.id,
+    ] {
+        haystack.push_str(field);
+        haystack.push(' ');
+    }
+    for item in block
+        .annotations
+        .iter()
+        .chain(block.labels.iter())
+        .chain(block.options.iter())
+        .chain(block.questions.iter())
+        .chain(block.suggestions.iter())
+    {
+        haystack.push_str(item);
+        haystack.push(' ');
+    }
+    haystack.to_lowercase().contains(query_lower)
+}
+
+fn search_match_count(snapshot: &Snapshot, query: &str) -> usize {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return 0;
+    }
+    snapshot
+        .transcript
+        .iter()
+        .filter(|block| block_matches_search(block, &query))
+        .count()
+}
+
+fn draft_attachment_ids(draft: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for part in draft.split("@attachment:").skip(1) {
+        let id: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn render_search_bar(snapshot: &Snapshot, query: &str, index: usize) -> String {
+    let count = search_match_count(snapshot, query);
+    let current = if count == 0 {
+        0
     } else {
-        ""
+        index.min(count.saturating_sub(1)) + 1
     };
-    let hint = if snapshot.status == "permission" {
-        "Waiting for a permission decision…"
+    format!(
+        r#"<div class="search-bar" role="search" data-testid="search-bar"><label class="sr-only" for="search-input">{label}</label><input id="search-input" type="search" data-testid="search-input" aria-label="{label}" placeholder="Search transcript..." value="{query}" /><span class="search-count" role="status" data-testid="search-count">{current} / {count}</span><button class="mini-button" data-act="search-prev" data-testid="search-prev" aria-label="Previous match">Previous</button><button class="mini-button" data-act="search-next" data-testid="search-next" aria-label="Next match">Next</button><button class="mini-button" data-act="search-close" data-testid="search-close" aria-label="Close search">Close</button></div>"#,
+        label = escape_html(&tr("search")),
+        query = escape_html(query),
+    )
+}
+
+fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
+    let mut html = String::from(
+        r#"<section class="queue-strip" aria-label="Queued prompts and harness controls" data-testid="queue-strip">"#,
+    );
+    let count = snapshot.queue.len();
+    let paused_label = if snapshot.paused {
+        "harness paused"
     } else {
-        "Send Enter · Shift+Enter newline"
+        snapshot.queue_paused.as_deref().unwrap_or("running")
+    };
+    html.push_str(&format!(
+        "<div class=\"queue-head\"><strong>Queue</strong><span class=\"queue-summary\" data-testid=\"queue-summary\">{} queued &middot; {}</span><span class=\"queue-spacer\"></span><button class=\"mini-button\" data-act=\"harness-toggle\" data-testid=\"queue-pause\" aria-pressed=\"{}\">{}</button><button class=\"mini-button\" data-act=\"queue-mode-toggle\" data-testid=\"queue-mode-toggle\" aria-pressed=\"{}\">{}</button><button class=\"mini-button\" data-act=\"queue-take-next\" data-testid=\"queue-take\"{}>Take next</button><button class=\"mini-button\" data-act=\"queue-clear\" data-testid=\"queue-clear\"{}>Clear</button>",
+        count,
+        escape_html(paused_label),
+        snapshot.paused,
+        escape_html(&tr(if snapshot.paused { "resume" } else { "pause" })),
+        next_round,
+        escape_html(&tr(if next_round { "queue_next_round" } else { "queue_next_turn" })),
+        if count == 0 { " disabled" } else { "" },
+        if count == 0 { " disabled" } else { "" },
+    ));
+    if snapshot.queue_paused.is_some() {
+        html.push_str(
+            "<button class=\"mini-button\" data-act=\"queue-resume\" data-testid=\"queue-resume\">Resume queue</button>",
+        );
+    }
+    html.push_str("</div>");
+    if count == 0 {
+        html.push_str("<p class=\"queue-empty\">No queued prompts.</p>");
+    }
+    for item in &snapshot.queue {
+        let id = escape_html(&item.id);
+        let mode = if item.mode == "next_round" {
+            "Next model round"
+        } else {
+            "Next turn"
+        };
+        let attachments = if item.attachments.is_empty() {
+            String::new()
+        } else {
+            format!(" &middot; {} attachment(s)", item.attachments.len())
+        };
+        html.push_str(&format!(
+            r#"<div class="queue-item" data-testid="queue-item-{id}"><span class="queue-mode">{mode}</span><span class="queue-text">{text}</span>{attachments}<span class="queue-spacer"></span><button class="mini-button" data-act="queue-edit:{id}" data-testid="queue-edit-{id}" aria-label="Edit queued prompt">Edit</button><button class="mini-button" data-act="queue-cancel:{id}" data-testid="queue-cancel-{id}" aria-label="Cancel queued prompt">Cancel</button></div>"#,
+            text = escape_html(&item.text),
+        ));
+    }
+    html.push_str("</section>");
+    html
+}
+
+fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
+    let busy = snapshot.status == "streaming" || snapshot.status == "permission" || snapshot.paused;
+    let hint = if snapshot.status == "permission" {
+        "Waiting for a permission decision..."
+    } else if snapshot.paused {
+        "Harness paused: prompts queue until resumed"
+    } else if snapshot.status == "streaming" {
+        "Prompts queue and run after the current turn"
+    } else {
+        "Send: Enter &middot; newline: Shift+Enter"
     };
     let effort = if snapshot.effort.offered.is_empty() {
         String::new()
@@ -1815,14 +3156,116 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
             "<label class=\"effort-label\">Effort <select data-testid=\"effort-select\" aria-label=\"Reasoning effort\">{options}</select></label>"
         )
     };
+    let attachment_ids = draft_attachment_ids(draft);
+    let (attachments, total_attachments) = with_app(|app| {
+        let known = attachment_ids
+            .iter()
+            .map(|id| {
+                app.attachments
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| AttachmentInfo {
+                        id: id.clone(),
+                        name: id.clone(),
+                        ..AttachmentInfo::default()
+                    })
+            })
+            .collect::<Vec<_>>();
+        (known, app.attachments.len())
+    });
+    let mut tray = String::new();
+    if !attachments.is_empty() {
+        tray.push_str("<div class=\"attachment-tray\" aria-label=\"Draft attachments\">");
+        for item in &attachments {
+            let id = escape_html(&item.id);
+            tray.push_str(&format!(
+                r#"<span class="attachment-chip" data-testid="draft-attachment-{id}"><span class="attachment-name">{name}</span><button class="mini-button" data-act="attachment-preview:{id}" data-testid="attachment-preview-{id}" aria-label="Preview attachment {name}">Preview</button><button class="mini-button" data-act="attachment-remove:{id}" data-testid="attachment-remove-{id}" aria-label="Remove attachment {name}">Remove</button></span>"#,
+                name = escape_html(&item.name),
+            ));
+        }
+        tray.push_str("</div>");
+    }
     format!(
-        r#"<div class="composer-area"><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent…" rows="1"{disabled}>{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="Send"{disabled}><span>Send</span> ➤</button></div><div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{hint}</span></div></div>"#,
-        escape_html(draft)
+        r#"<div class="composer-area"><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent..." rows="1">{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="{}"><span>{}</span></button></div><div class="composer-attachments"><label class="attach-button" for="attachment-file" data-testid="attach-button">{}</label><input id="attachment-file" class="file-input-hidden" type="file" data-testid="attachment-file" aria-label="Attach file" multiple /><button class="mini-button" data-act="attachments-open" data-testid="composer-attachments">Attachments ({})</button></div>{tray}<div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{}</span></div></div>"#,
+        escape_html(draft),
+        escape_html(&tr(if busy { "queue" } else { "send" })),
+        escape_html(&tr(if busy { "queue" } else { "send" })),
+        escape_html(&tr("attach")),
+        total_attachments,
+        escape_html(hint),
     )
 }
 
-fn render_block(block: &Block) -> String {
-    match block.kind.as_str() {
+fn render_rename_dialog(id: &str, title: &str) -> String {
+    format!(
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="rename-cancel"></div><div class="modal-card" role="dialog" aria-modal="true" aria-label="{label}" data-testid="rename-dialog"><div class="modal-head"><h2>{label}</h2><button class="icon-button" data-act="rename-cancel" aria-label="Cancel rename">&times;</button></div><label class="sr-only" for="rename-input">Session title</label><input id="rename-input" class="dialog-input" data-testid="rename-input" value="{title}" aria-label="Session title" /><div class="dialog-actions"><button class="button" data-act="rename-cancel" data-testid="rename-cancel">Cancel</button><button class="button approve-button" data-act="rename-confirm" data-testid="rename-confirm">Rename</button></div><p class="sr-only">Session id {id}</p></div></div>"#,
+        label = escape_html(&tr("dialog_rename")),
+        title = escape_html(title),
+        id = escape_html(id),
+    )
+}
+
+fn render_delete_dialog(title: &str) -> String {
+    format!(
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="delete-cancel"></div><div class="modal-card" role="alertdialog" aria-modal="true" aria-label="{label}" data-testid="delete-dialog"><div class="modal-head"><h2>{label}</h2><button class="icon-button" data-act="delete-cancel" aria-label="Cancel delete">&times;</button></div><p>Delete the session <strong>{title}</strong> and its transcript? This cannot be undone.</p><div class="dialog-actions"><button class="button" data-act="delete-cancel" data-testid="delete-cancel">Cancel</button><button class="button deny-button" data-act="delete-confirm" data-testid="delete-confirm">Delete session</button></div></div></div>"#,
+        label = escape_html(&tr("dialog_delete")),
+        title = escape_html(title),
+    )
+}
+
+fn render_rewind_dialog(dialog: &RewindDialog) -> String {
+    format!(
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="rewind-cancel"></div><div class="modal-card" role="dialog" aria-modal="true" aria-label="{label}" data-testid="rewind-dialog"><div class="modal-head"><h2>{label}</h2><button class="icon-button" data-act="rewind-cancel" aria-label="Cancel rewind">&times;</button></div><p class="rewind-preview">{preview}</p><p class="rewind-note">Messages after the selected boundary are hidden from this conversation; the audit log keeps them. Workspace restore additionally resets tracked files captured by the Git checkpoint.</p><label class="checkbox-row"><input type="checkbox" id="rewind-restore" data-testid="rewind-restore" /> Also restore workspace Git checkpoint</label><input type="hidden" id="rewind-index" value="{index}" /><div class="dialog-actions"><button class="button" data-act="rewind-cancel" data-testid="rewind-cancel">Cancel</button><button class="button" data-act="rewind-fork-confirm" data-testid="rewind-fork-confirm">Fork from here</button><button class="button approve-button" data-act="rewind-confirm" data-testid="rewind-confirm">Rewind conversation</button></div></div></div>"#,
+        label = escape_html(&tr("dialog_rewind")),
+        preview = escape_html(&dialog.preview),
+        index = dialog.index,
+    )
+}
+
+fn render_attachment_preview(meta: &AttachmentInfo, preview: &str) -> String {
+    let geometry = match (meta.width, meta.height) {
+        (Some(width), Some(height)) => format!(" &middot; {width}x{height}"),
+        _ => String::new(),
+    };
+    format!(
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="attachment-preview-close"></div><div class="artifact-drawer" role="dialog" aria-modal="true" aria-label="Attachment preview" data-testid="attachment-preview"><div class="modal-head"><div><div class="artifact-head-title">{name}</div><div class="artifact-head-file">{kind} &middot; {mime} &middot; {bytes} bytes{geometry}</div></div><button class="icon-button" data-act="attachment-preview-close" data-testid="attachment-preview-close" aria-label="Close attachment preview">&times;</button></div><pre class="artifact-content" data-testid="attachment-preview-content">{preview}</pre></div></div>"#,
+        name = escape_html(&meta.name),
+        kind = escape_html(&meta.kind),
+        mime = escape_html(&meta.mime),
+        bytes = meta.bytes,
+        geometry = geometry,
+        preview = escape_html(preview),
+    )
+}
+
+fn render_attachments_dialog(attachments: &[AttachmentInfo]) -> String {
+    let mut items = String::new();
+    if attachments.is_empty() {
+        items.push_str("<p class=\"empty-state\" data-testid=\"attachments-empty\">No stored attachments for this session.</p>");
+    }
+    for item in attachments {
+        let id = escape_html(&item.id);
+        let geometry = match (item.width, item.height) {
+            (Some(width), Some(height)) => format!("{width}x{height}"),
+            _ => String::from("-"),
+        };
+        items.push_str(&format!(
+            r#"<div class="attachment-row" data-testid="attachment-item-{id}"><div><strong>{name}</strong><div class="event-detail">{kind} &middot; {mime} &middot; {bytes} bytes &middot; {geometry}</div></div><div class="automation-actions"><button class="mini-button" data-act="attachment-preview:{id}" data-testid="attachment-row-preview-{id}" aria-label="Preview attachment {name}">Preview</button></div></div>"#,
+            name = escape_html(&item.name),
+            kind = escape_html(&item.kind),
+            mime = escape_html(&item.mime),
+            bytes = item.bytes,
+        ));
+    }
+    format!(
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="attachments-close"></div><div class="modal-card" role="dialog" aria-modal="true" aria-label="Session attachments" data-testid="attachments-dialog"><div class="modal-head"><h2>Session attachments</h2><button class="icon-button" data-act="attachments-close" data-testid="attachments-close" aria-label="Close attachments">&times;</button></div><div class="attachment-list">{items}</div><p class="help-note">Uploads are stored by the daemon's session attachment store (max 25 MiB). Mentions use @attachment:&lt;id&gt; in the prompt.</p></div></div>"#
+    )
+}
+
+fn render_block(block: &Block, index: usize) -> String {
+    let kind = block.kind.as_str();
+    let mut html = match kind {
         "user" => format!(
             r#"<div class="block block-user" data-testid="block-user"><div class="block-label">You</div><p>{}</p></div>"#,
             escape_html(&block.text)
@@ -1831,7 +3274,7 @@ fn render_block(block: &Block) -> String {
             let expanded = with_app(|app| app.expanded_thoughts.contains(&block.id));
             let body = if expanded {
                 format!(
-                    "<div class=\"thought-body\">{}</div><div class=\"thought-warning\">Working note — not a verified explanation.</div>",
+                    "<div class=\"thought-body\">{}</div><div class=\"thought-warning\">Working note - not a verified explanation.</div>",
                     escape_html(&block.text)
                 )
             } else {
@@ -1851,14 +3294,20 @@ fn render_block(block: &Block) -> String {
         "cell" => render_cell(block),
         "permission" => render_permission(block),
         "note" => format!(
-            r#"<div class="block block-note" data-testid="block-note">{}</div>"#,
+            r#"<div class="block block-note" role="status" data-testid="block-note">{}</div>"#,
             escape_html(&block.text)
         ),
         _ => format!(
             r#"<div class="block block-generic">{}</div>"#,
             escape_html(&block.text)
         ),
+    };
+    if matches!(kind, "user" | "say" | "closing" | "thought") && !block.id.is_empty() {
+        html.push_str(&format!(
+            r#"<div class="block-actions"><button class="mini-button block-rewind" data-act="rewind-open:{index}" data-testid="rewind-{index}" aria-label="Rewind conversation to this message">Rewind</button></div>"#
+        ));
     }
+    html
 }
 
 fn render_closing(block: &Block) -> String {
@@ -2189,8 +3638,13 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         ("context", "Context"),
         ("repl", "REPL"),
         ("run", "Run"),
+        ("goal", "Goal"),
+        ("graph", "Graph"),
         ("plugins", "Plugins"),
         ("automations", "Automations"),
+        ("instructions", "Instructions"),
+        ("symbols", "Symbols"),
+        ("subagents", "Subagents"),
     ];
     let tab_html = tabs.iter().map(|(id, label)| {
         let selected = if *id == tab { "active" } else { "" };
@@ -2199,16 +3653,238 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
     let panel = match tab {
         "repl" => render_repl_panel(snapshot),
         "run" => render_run_panel(snapshot),
+        "goal" => render_goal_panel(snapshot),
+        "graph" => render_graph_panel(snapshot),
         "plugins" => render_plugins_panel(snapshot),
         "automations" => render_automations_panel(snapshot),
+        "instructions" => render_instructions_panel(snapshot),
+        "symbols" => render_symbols_panel(snapshot),
+        "subagents" => render_subagents_panel(snapshot),
         _ => render_context_panel(snapshot),
     };
     format!(
         r#"<aside class="inspector" role="complementary" aria-label="Session inspector" data-testid="inspector">
-<div class="inspector-head"><div class="inspector-tabs" role="tablist" aria-label="Inspector sections">{tab_html}</div><button class="icon-button close-inspector" data-act="close-inspector" data-testid="inspector-close" aria-label="Close inspector">×</button></div>
+<div class="inspector-head"><div class="inspector-tabs" role="tablist" aria-label="Inspector sections">{tab_html}</div><button class="icon-button close-inspector" data-act="close-inspector" data-testid="inspector-close" aria-label="Close inspector">&times;</button></div>
 <div class="inspector-panel" role="tabpanel">{panel}</div>
 </aside>"#
     )
+}
+
+fn render_goal_panel(snapshot: &Snapshot) -> String {
+    let (objective, evidence, tokens, turns) = with_app(|app| {
+        (
+            app.goal_objective.clone(),
+            app.goal_evidence.clone(),
+            app.goal_tokens.clone(),
+            app.goal_turns.clone(),
+        )
+    });
+    let goal = &snapshot.goal;
+    let mut summary = String::from(
+        "<p class=\"empty-state\" data-testid=\"goal-empty\">No goal set for this session.</p>",
+    );
+    if goal.is_object() {
+        let goal_objective = goal.get("objective").and_then(Value::as_str).unwrap_or("");
+        let status = goal
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        let tokens_used = goal.get("tokens_used").and_then(Value::as_u64).unwrap_or(0);
+        let token_budget = goal
+            .get("token_budget")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let turns_used = goal.get("turns_used").and_then(Value::as_u64).unwrap_or(0);
+        let turn_budget = goal.get("turn_budget").and_then(Value::as_u64).unwrap_or(0);
+        let evidence_text = goal.get("evidence").and_then(Value::as_str).unwrap_or("");
+        summary = format!(
+            r#"<div class="goal-summary" data-testid="goal-summary"><div class="goal-objective">{objective}</div><div class="goal-meta"><span class="goal-status" data-testid="goal-status">{status}</span><span>tokens {tokens_used} / {token_budget}</span><span>turns {turns_used} / {turn_budget}</span></div>{evidence}</div>"#,
+            objective = escape_html(goal_objective),
+            status = escape_html(status),
+            evidence = if evidence_text.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"goal-evidence\">Evidence: {}</div>",
+                    escape_html(evidence_text)
+                )
+            },
+        );
+    }
+    format!(
+        r#"<div class="goal-panel" data-testid="goal-panel">{summary}<div class="panel-section-label">Set goal</div><label class="field-label" for="goal-objective-input">Objective</label><input id="goal-objective-input" class="dialog-input" data-testid="goal-objective-input" value="{objective}" placeholder="What should the agent finish?" /><div class="goal-budgets"><label class="field-label" for="goal-tokens-input">Token budget <input id="goal-tokens-input" class="dialog-input" data-testid="goal-tokens-input" value="{tokens}" inputmode="numeric" placeholder="2000000" /></label><label class="field-label" for="goal-turns-input">Turn budget <input id="goal-turns-input" class="dialog-input" data-testid="goal-turns-input" value="{turns}" inputmode="numeric" placeholder="24" /></label></div><div class="dialog-actions goal-actions"><button class="button approve-button" data-act="goal-set" data-testid="goal-set">Set goal</button><button class="button" data-act="goal-pause" data-testid="goal-pause">Pause</button><button class="button" data-act="goal-resume" data-testid="goal-resume">Resume</button><button class="button deny-button" data-act="goal-clear" data-testid="goal-clear">Clear</button></div><div class="panel-section-label">Complete goal</div><label class="field-label" for="goal-evidence-input">Evidence</label><input id="goal-evidence-input" class="dialog-input" data-testid="goal-evidence-input" value="{evidence}" placeholder="Proof that the objective is done" /><div class="dialog-actions"><button class="button approve-button" data-act="goal-complete" data-testid="goal-complete">Mark complete</button></div></div>"#,
+        objective = escape_html(&objective),
+        evidence = escape_html(&evidence),
+        tokens = escape_html(&tokens),
+        turns = escape_html(&turns),
+    )
+}
+
+fn render_graph_panel(snapshot: &Snapshot) -> String {
+    let filter = with_app(|app| app.graph_filter.clone());
+    let filter_lower = filter.trim().to_lowercase();
+    let graph = &snapshot.graph;
+    let nodes = graph
+        .get("nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let edges = graph
+        .get("edges")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let matches = |value: &Value, fields: &[&str]| -> bool {
+        if filter_lower.is_empty() {
+            return true;
+        }
+        fields.iter().any(|field| {
+            value
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.to_lowercase().contains(&filter_lower))
+        })
+    };
+    let visible_nodes: Vec<&Value> = nodes
+        .iter()
+        .filter(|node| matches(node, &["id", "kind", "label", "path", "detail"]))
+        .collect();
+    let visible_edges: Vec<&Value> = edges
+        .iter()
+        .filter(|edge| matches(edge, &["from", "to", "kind"]))
+        .collect();
+    let mut node_html = String::new();
+    for node in &visible_nodes {
+        let id = node.get("id").and_then(Value::as_str).unwrap_or("");
+        node_html.push_str(&format!(
+            r#"<div class="graph-node" data-testid="graph-node-{id}"><strong>{label}</strong><span class="graph-kind">{kind}</span><div class="event-detail">{path}:{line} &middot; {detail}</div></div>"#,
+            id = escape_html(id),
+            label = escape_html(node.get("label").and_then(Value::as_str).unwrap_or(id)),
+            kind = escape_html(node.get("kind").and_then(Value::as_str).unwrap_or("node")),
+            path = escape_html(node.get("path").and_then(Value::as_str).unwrap_or("")),
+            line = node.get("line").and_then(Value::as_u64).unwrap_or(0),
+            detail = escape_html(node.get("detail").and_then(Value::as_str).unwrap_or("")),
+        ));
+    }
+    let mut edge_html = String::new();
+    for edge in &visible_edges {
+        let from = edge.get("from").and_then(Value::as_str).unwrap_or("");
+        let to = edge.get("to").and_then(Value::as_str).unwrap_or("");
+        edge_html.push_str(&format!(
+            r#"<div class="graph-edge" data-testid="graph-edge-{from}-{to}"><code>{from}</code> &rarr; <code>{to}</code><span class="graph-kind">{kind}</span></div>"#,
+            from = escape_html(from),
+            to = escape_html(to),
+            kind = escape_html(edge.get("kind").and_then(Value::as_str).unwrap_or("edge")),
+        ));
+    }
+    if nodes.is_empty() {
+        node_html.push_str("<p class=\"empty-state\" data-testid=\"graph-empty\">No graph index data is available for this session.</p>");
+    } else if visible_nodes.is_empty() {
+        node_html.push_str("<p class=\"empty-state\" data-testid=\"graph-no-match\">No graph nodes match this filter.</p>");
+    }
+    format!(
+        r#"<div class="graph-panel" data-testid="graph-panel"><label class="sr-only" for="graph-filter">Filter graph nodes</label><input id="graph-filter" class="dialog-input" data-testid="graph-filter" value="{filter}" placeholder="Filter nodes and edges..." /><div class="graph-count" role="status" data-testid="graph-count">{visible_nodes} / {total_nodes} nodes &middot; {visible_edges} / {total_edges} edges</div><div class="panel-section-label">Nodes</div>{node_html}<div class="panel-section-label">Edges</div>{edge_html}</div>"#,
+        filter = escape_html(&filter),
+        visible_nodes = visible_nodes.len(),
+        total_nodes = nodes.len(),
+        visible_edges = visible_edges.len(),
+        total_edges = edges.len(),
+    )
+}
+
+fn render_instructions_panel(snapshot: &Snapshot) -> String {
+    let mut html = String::from(
+        "<div class=\"instructions-panel\" data-testid=\"instructions-panel\"><div class=\"panel-section-label\">Injected prompt fragments</div>",
+    );
+    if snapshot.instructions.is_empty() {
+        html.push_str(
+            "<p class=\"empty-state\">No instruction fragments recorded for this session.</p>",
+        );
+    }
+    for item in &snapshot.instructions {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("fragment");
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("instruction");
+        let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+        let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        let preview = item
+            .get("preview")
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        html.push_str(&format!(
+            r#"<div class="instruction-row"><strong>{name}</strong><span class="graph-kind">{kind}</span><div class="event-detail">{source} &middot; {tokens} tokens</div><p>{preview}</p></div>"#,
+            name = escape_html(name),
+            kind = escape_html(kind),
+            source = escape_html(source),
+            preview = escape_html(preview),
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn render_symbols_panel(snapshot: &Snapshot) -> String {
+    let mut html = String::from(
+        "<div class=\"symbols-panel\" data-testid=\"symbols-panel\"><div class=\"panel-section-label\">Annotated symbols</div>",
+    );
+    if snapshot.symbols.is_empty() {
+        html.push_str("<p class=\"empty-state\">No annotated symbols yet.</p>");
+    }
+    for item in &snapshot.symbols {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("symbol");
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("symbol");
+        let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+        let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let note = item.get("note").and_then(Value::as_str).unwrap_or("");
+        let signature = item.get("signature").and_then(Value::as_str).unwrap_or("");
+        html.push_str(&format!(
+            r#"<div class="symbol-row"><strong>{name}</strong><span class="graph-kind">{kind}</span><div class="event-detail">{source}:{line}</div><code>{signature}</code><p>{note}</p></div>"#,
+            name = escape_html(name),
+            kind = escape_html(kind),
+            source = escape_html(source),
+            signature = escape_html(signature),
+            note = escape_html(note),
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn render_subagents_panel(snapshot: &Snapshot) -> String {
+    let mut html = String::from(
+        "<div class=\"subagents-panel\" data-testid=\"subagents-panel\"><div class=\"panel-section-label\">Subagents</div>",
+    );
+    if snapshot.subagents.is_empty() {
+        html.push_str("<p class=\"empty-state\">No subagent runs in this session.</p>");
+    }
+    for item in &snapshot.subagents {
+        let task = item
+            .get("task")
+            .and_then(Value::as_str)
+            .unwrap_or("subagent");
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let model = item.get("model").and_then(Value::as_str).unwrap_or("");
+        let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        let finding = item.get("finding").and_then(Value::as_str).unwrap_or("");
+        html.push_str(&format!(
+            r#"<div class="subagent-row"><strong>{task}</strong><span class="graph-kind">{status}</span><div class="event-detail">{model} &middot; {tokens} tokens</div><p>{finding}</p></div>"#,
+            task = escape_html(task),
+            status = escape_html(status),
+            model = escape_html(model),
+            finding = escape_html(finding),
+        ));
+    }
+    html.push_str("</div>");
+    html
 }
 
 fn render_context_panel(snapshot: &Snapshot) -> String {
@@ -2878,7 +4554,7 @@ mod tests {
             state: String::from("pending"),
             ..Block::default()
         };
-        let html = render_block(&block);
+        let html = render_block(&block, 0);
         assert!(html.contains("Which board is live?"), "{html}");
         assert!(html.contains("question-option-ask_1-0"), "{html}");
         assert!(html.contains(".automata/todo"), "{html}");
@@ -2892,7 +4568,7 @@ mod tests {
             state: String::from("pending"),
             ..Block::default()
         };
-        let html = render_block(&open);
+        let html = render_block(&open, 0);
         assert!(html.contains("question-input-ask_2"), "{html}");
         assert!(html.contains("question-send-ask_2"), "{html}");
     }
@@ -2908,7 +4584,7 @@ mod tests {
             questions: Vec::new(),
             ..Block::default()
         };
-        let html = render_block(&block);
+        let html = render_block(&block, 0);
         assert!(html.contains("block-closing"), "{html}");
         assert!(html.contains("Yes, finished."), "{html}");
         assert!(html.contains("Fixed the parser."), "{html}");
@@ -3082,5 +4758,67 @@ mod tests {
         assert!(html.contains("runs UNSANDBOXED"), "{html}");
         assert!(html.contains("unsigned plugin"), "{html}");
         assert!(html.contains(r#"class="plugin-warning""#), "{html}");
+    }
+
+    #[test]
+    fn base64_preview_and_attachment_mentions_are_bounded() {
+        let decoded = super::base64_decode("aGVsbG8gd29ybGQ=");
+        assert_eq!(decoded, b"hello world");
+        let preview = super::attachment_preview_text("aGVsbG8gd29ybGQ=");
+        assert_eq!(preview, "hello world");
+        let binary = super::attachment_preview_text("/wAQ");
+        assert!(binary.contains("ff 00 10"), "{binary}");
+        let draft = "check @attachment:att-1 (a.txt) and @attachment:att-2 (b.txt) ";
+        assert_eq!(
+            super::draft_attachment_ids(draft),
+            vec![String::from("att-1"), String::from("att-2")]
+        );
+        let removed = super::remove_attachment_mention(draft, "att-1");
+        assert!(!removed.contains("att-1"), "{removed}");
+        assert!(removed.contains("att-2"), "{removed}");
+    }
+
+    #[test]
+    fn transcript_search_matches_block_fields_and_nested_lists() {
+        let block = super::Block {
+            kind: String::from("cell"),
+            id: String::from("cell-0"),
+            code: String::from("feed(chunk)"),
+            stdout: String::from("closed and valid"),
+            annotations: vec![String::from("commit_ready")],
+            ..super::Block::default()
+        };
+        assert!(super::block_matches_search(&block, ""));
+        assert!(super::block_matches_search(&block, "feed(chunk)"));
+        assert!(super::block_matches_search(&block, "commit_ready"));
+        assert!(!super::block_matches_search(&block, "unrelated"));
+    }
+
+    #[test]
+    fn goal_graph_and_queue_renderers_expose_explicit_controls() {
+        let mut snapshot = document_snapshot(None);
+        snapshot.queue = vec![super::QueueItem {
+            id: String::from("q-1"),
+            text: String::from("Queued prompt"),
+            mode: String::from("next_round"),
+            attachments: Vec::new(),
+            created_at_ms: 1,
+        }];
+        snapshot.paused = true;
+        snapshot.goal = json!({"objective": "Ship SW-04", "status": "active", "tokens_used": 1, "token_budget": 10, "turns_used": 1, "turn_budget": 4});
+        snapshot.graph = json!({
+            "nodes": [{"id": "n1", "kind": "symbol", "label": "feed", "path": "src/parser.py", "line": 4, "detail": "function"}],
+            "edges": [{"from": "n1", "to": "n2", "kind": "calls"}]
+        });
+        let queue_html = super::render_queue(&snapshot, true);
+        assert!(queue_html.contains("Queued prompt"), "{queue_html}");
+        assert!(queue_html.contains("queue-summary"), "{queue_html}");
+        assert!(queue_html.contains("Next round"), "{queue_html}");
+        let goal_html = super::render_goal_panel(&snapshot);
+        assert!(goal_html.contains("Ship SW-04"), "{goal_html}");
+        assert!(goal_html.contains("goal-set"), "{goal_html}");
+        let graph_html = super::render_graph_panel(&snapshot);
+        assert!(graph_html.contains("feed"), "{graph_html}");
+        assert!(graph_html.contains("src/parser.py:4"), "{graph_html}");
     }
 }

@@ -165,6 +165,7 @@ struct DaemonSession {
     current_run: Option<String>,
     delta_block: Option<usize>,
     goal: Value,
+    graph: Value,
     reasoning_run: Option<String>,
     thought_block: Option<usize>,
     /// Follow-up prompts waiting for this session, oldest first. A queued item
@@ -244,6 +245,7 @@ impl DaemonSession {
             current_run: None,
             delta_block: None,
             goal: Value::Null,
+            graph: Value::Null,
             reasoning_run: None,
             thought_block: None,
             queue: Vec::new(),
@@ -351,6 +353,9 @@ impl DaemonUi {
         let goal = active
             .map(|session| session.goal.clone())
             .unwrap_or(Value::Null);
+        let graph = active
+            .map(|session| session.graph.clone())
+            .unwrap_or(Value::Null);
         let annotations: Vec<Value> = active
             .map(|session| {
                 session
@@ -399,6 +404,7 @@ impl DaemonUi {
             "revision": self.revision,
             "status": status,
             "goal": goal,
+            "graph": graph,
             "style": self.style,
             "theme": self.theme,
             "workspace": {"name": workspace_name, "path": workspace_path},
@@ -1185,6 +1191,9 @@ impl DaemonRuntime {
                             event.seq,
                             fact,
                         );
+                    }
+                    if display_kind == "graph_view" {
+                        session.graph = data.get("data").cloned().unwrap_or(Value::Null);
                     }
                     if display_kind == "show"
                         && let Some(fact) = data.get("data").and_then(Value::as_object)
@@ -2223,6 +2232,7 @@ impl DaemonRuntime {
                     &mut session.context,
                 );
                 ui.revision = ui.revision.saturating_add(1);
+                drop(ui);
                 Ok(self.commit())
             }
             "rewind_fork" => {
@@ -2441,6 +2451,7 @@ impl DaemonRuntime {
                     &mut session.context,
                 );
                 ui.revision = ui.revision.saturating_add(1);
+                drop(ui);
                 Ok(self.commit())
             }
             "attachment_put" | "attachment_get" | "attachment_list" | "attachment_gc" => {

@@ -137,7 +137,8 @@ fs.writeFileSync(
   `version = "1.0"
 
 [permissions]
-mode = "ask"
+mode = "allow"
+ask = ["fs.write:**"]
 `,
 );
 
@@ -160,6 +161,7 @@ const server = spawn(
   ['--port', String(port), '--daemon-workspace', ws],
   {
     stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: ws,
     env: {
       ...process.env,
       HOME: homeDir,
@@ -333,6 +335,111 @@ try {
     const state = await (await fetch(base + '/api/state')).json();
     assert(state.style === 'loom', 'style still exposed');
     await page.screenshot({ path: path.join(artifacts, 'daemon-permission-complete.png') });
+  });
+
+  await test('daemon UI manages goal, attachments and session rename', async () => {
+    await page.getByTestId('inspector-tab-goal').click();
+    await page.getByTestId('goal-objective-input').fill('Parity on real daemon');
+    await page.getByTestId('goal-set').click();
+    await page.waitForFunction(() =>
+      document
+        .querySelector('[data-testid="goal-summary"]')
+        ?.textContent?.includes('Parity on real daemon'),
+    );
+    assert(
+      (await page.getByTestId('goal-status').innerText()).toLowerCase() === 'active',
+      'daemon goal active',
+    );
+    await page.getByTestId('goal-pause').click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+        'paused',
+    );
+    await page.getByTestId('goal-resume').click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+        'active',
+    );
+    await page.getByTestId('goal-evidence-input').fill('daemon tests green');
+    await page.getByTestId('goal-complete').click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+        'complete',
+    );
+    await page.getByTestId('goal-clear').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="goal-empty"]'));
+    await page.getByTestId('attachment-file').setInputFiles({
+      name: 'daemon-note.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('daemon attachment preview\n'),
+    });
+    await page.waitForFunction(() =>
+      document.querySelector('[data-testid="composer-input"]')?.value.includes('@attachment:'),
+    );
+    await page.locator('[data-testid^="attachment-preview-"]').first().click();
+    await page.getByTestId('attachment-preview').waitFor();
+    assert(
+      (await page.getByTestId('attachment-preview-content').innerText()).includes(
+        'daemon attachment preview',
+      ),
+      'daemon attachment preview',
+    );
+    await page.getByTestId('attachment-preview-close').click();
+    const activeTestId = await page
+      .locator('.session-item.active')
+      .first()
+      .getAttribute('data-testid');
+    const sessionId = activeTestId.replace('session-', '');
+    await page.getByTestId(`session-rename-${sessionId}`).click();
+    await page.getByTestId('rename-input').fill('Renamed on daemon');
+    await page.getByTestId('rename-confirm').click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="session-title"]')?.textContent ===
+        'Renamed on daemon',
+    );
+    await page.locator('[data-testid^="attachment-remove-"]').first().click();
+    await page.waitForFunction(
+      () =>
+        !document.querySelector('[data-testid="composer-input"]')?.value.includes('@attachment:'),
+    );
+  });
+
+  await test('daemon UI queues while paused, rewinds and undoes', async () => {
+    await page.getByTestId('topbar-pause').click();
+    await page.waitForFunction(() =>
+      document
+        .querySelector('[data-testid="status-pill"]')
+        ?.textContent?.toLowerCase()
+        .includes('paused'),
+    );
+    await page.getByTestId('composer-input').fill('Queued on daemon');
+    await page.getByTestId('composer-submit').click();
+    await page.locator('.queue-item').waitFor();
+    assert(
+      (await page.locator('.queue-item').innerText()).includes('Queued on daemon'),
+      'daemon queued prompt projected',
+    );
+    await page.screenshot({ path: path.join(artifacts, 'daemon-queue-paused.png') });
+    await page.getByTestId('queue-clear').click();
+    await page.waitForFunction(() => !document.querySelector('.queue-item'));
+    await page.getByTestId('topbar-pause').click();
+    await page.waitForFunction(
+      () =>
+        !(
+          document.querySelector('[data-testid="status-pill"]')?.textContent?.toLowerCase() || ''
+        ).includes('paused'),
+    );
+    await page.getByTestId('rewind-0').click();
+    await page.getByTestId('rewind-dialog').waitFor();
+    await page.getByTestId('rewind-confirm').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="rewind-undo"]'));
+    await page.getByTestId('rewind-undo').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="rewind-undo"]'));
+    await page.screenshot({ path: path.join(artifacts, 'daemon-parity.png') });
   });
 
   await browser.close();

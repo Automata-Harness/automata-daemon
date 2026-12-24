@@ -1626,6 +1626,468 @@ impl WebState {
                 let _ = (provider, value);
                 Ok(self.commit())
             }
+            "goal_action" => {
+                let action_name = action
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("get");
+                let mut state = lock(&self.inner);
+                apply_scenario_goal(
+                    &mut state.goal,
+                    action_name,
+                    action.get("objective").and_then(Value::as_str),
+                    action.get("evidence").and_then(Value::as_str),
+                    action.get("tokens").and_then(Value::as_u64),
+                    action
+                        .get("turns")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok()),
+                );
+                drop(state);
+                Ok(self.commit())
+            }
+            "ask_answer" => {
+                let question = action
+                    .get("question")
+                    .or_else(|| action.get("permission"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "question is required"))?;
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let block = active
+                    .transcript
+                    .iter_mut()
+                    .find(|block| {
+                        block.get("type") == Some(&json!("permission"))
+                            && block.get("id") == Some(&json!(question))
+                    })
+                    .ok_or_else(|| {
+                        ActionError::new("unknown_question", "that question does not exist")
+                    })?;
+                if block.get("state") != Some(&json!("pending")) {
+                    return Err(ActionError::new(
+                        "already_answered",
+                        "that question was already answered",
+                    ));
+                }
+                if action.get("decline").and_then(Value::as_bool) == Some(true) {
+                    block["state"] = json!("declined");
+                } else if let Some(index) = action.get("index").and_then(Value::as_u64) {
+                    let answer = block
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .and_then(|options| options.get(index as usize))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "that option does not exist")
+                        })?;
+                    block["state"] = json!("answered");
+                    block["answer"] = json!(answer);
+                } else {
+                    let text = action
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                "an answer needs an option index, text or decline",
+                            )
+                        })?;
+                    block["state"] = json!("answered");
+                    block["answer"] = json!(text);
+                }
+                if active.status == "permission" {
+                    active.status = String::from("complete");
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "harness_pause" | "pause_harness" | "harness_resume" | "resume_harness" => {
+                let paused = matches!(kind, "harness_pause" | "pause_harness");
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                active.paused = paused;
+                if !paused {
+                    active.queue_paused = None;
+                }
+                drop(state);
+                let snapshot = self.commit();
+                if !paused {
+                    self.spawn_next_queued_if_any();
+                }
+                Ok(snapshot)
+            }
+            "queue_cancel" => {
+                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                if let Some(id) = wanted {
+                    active
+                        .queue
+                        .retain(|item| item.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                } else {
+                    active.queue.clear();
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "queue_update" => {
+                let id = action
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "id is required"))?;
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let item = active
+                    .queue
+                    .iter_mut()
+                    .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                    .ok_or_else(|| {
+                        ActionError::new("queue_item_missing", "that queued prompt does not exist")
+                    })?;
+                if let Some(text) = action.get("text").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    item["text"] = json!(text.trim());
+                }
+                if let Some(mode) = action
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|mode| matches!(*mode, "queue" | "next_round"))
+                {
+                    item["mode"] = json!(mode);
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "queue_take" => {
+                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+                let taken = {
+                    let mut state = lock(&self.inner);
+                    let active_index = state.active;
+                    let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                        ActionError::new("invalid_state", "there is no active session")
+                    })?;
+                    let position = active.queue.iter().position(|item| {
+                        wanted
+                            .as_deref()
+                            .is_none_or(|id| item.get("id").and_then(Value::as_str) == Some(id))
+                    });
+                    position.map(|index| active.queue.remove(index))
+                };
+                let taken = taken
+                    .ok_or_else(|| ActionError::new("queue_empty", "no queued prompt to take"))?;
+                let mut snapshot = self.commit();
+                snapshot["taken"] = json!({
+                    "id": taken.get("id").cloned().unwrap_or(Value::Null),
+                    "text": taken.get("text").cloned().unwrap_or(Value::Null),
+                    "created_at_ms": taken.get("created_at_ms").cloned().unwrap_or(Value::Null),
+                });
+                Ok(snapshot)
+            }
+            "queue_clear" => {
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                active.queue.clear();
+                drop(state);
+                Ok(self.commit())
+            }
+            "queue_resume" => {
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                active.queue_paused = None;
+                active.paused = false;
+                drop(state);
+                let snapshot = self.commit();
+                self.spawn_next_queued_if_any();
+                Ok(snapshot)
+            }
+            "rewind_revision" => {
+                let state = lock(&self.inner);
+                let active = state.sessions.get(state.active).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                Ok(json!({"revision": scenario_revision(active, state.revision)}))
+            }
+            "rewind" => {
+                let expected = action
+                    .get("expected_revision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ActionError::new("invalid_request", "rewind needs expected_revision")
+                    })?;
+                let index = action
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| ActionError::new("invalid_request", "index is required"))?;
+                if action.get("restore_workspace").and_then(Value::as_bool) == Some(true) {
+                    return Err(ActionError::new(
+                        "workspace_checkpoint_missing",
+                        "the scenario fixture has no Git workspace checkpoint to restore",
+                    ));
+                }
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let current_revision = scenario_revision(
+                    state.sessions.get(active_index).ok_or_else(|| {
+                        ActionError::new("invalid_state", "there is no active session")
+                    })?,
+                    state.revision,
+                );
+                if current_revision != expected {
+                    return Err(ActionError::new(
+                        "stale_revision",
+                        "the conversation changed; reopen the rewind confirmation",
+                    ));
+                }
+                let note_id = format!("rewind-{}", state.revision.saturating_add(1));
+                let session = state.sessions.get_mut(active_index).expect("active exists");
+                validate_rewind_target(session, index)?;
+                let hidden: Vec<Value> = session.transcript.drain(index + 1..).collect();
+                let hidden_count = hidden.len();
+                session.hidden_transcript = hidden;
+                session.rewind_note_id = Some(note_id.clone());
+                session.transcript.push(json!({
+                    "type": "note",
+                    "id": note_id,
+                    "text": format!("Conversation rewound to message {index}. {hidden_count} later message(s) hidden from this conversation. Files and kernel state are unchanged; the audit log keeps the hidden events.")
+                }));
+                state.revision = state.revision.saturating_add(1);
+                drop(state);
+                Ok(self.commit())
+            }
+            "rewind_undo" => {
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let note_id = active
+                    .rewind_note_id
+                    .take()
+                    .ok_or_else(|| ActionError::new("no_rewind", "there is no rewind to undo"))?;
+                active.transcript.retain(|block| {
+                    block.get("id").and_then(Value::as_str) != Some(note_id.as_str())
+                });
+                let restored = std::mem::take(&mut active.hidden_transcript);
+                active.transcript.extend(restored);
+                state.revision = state.revision.saturating_add(1);
+                drop(state);
+                Ok(self.commit())
+            }
+            "rewind_fork" => {
+                let expected = action
+                    .get("expected_revision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ActionError::new("invalid_request", "fork needs expected_revision")
+                    })?;
+                let index = action
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| ActionError::new("invalid_request", "index is required"))?;
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let current_revision = scenario_revision(
+                    state.sessions.get(active_index).ok_or_else(|| {
+                        ActionError::new("invalid_state", "there is no active session")
+                    })?,
+                    state.revision,
+                );
+                if current_revision != expected {
+                    return Err(ActionError::new(
+                        "stale_revision",
+                        "the conversation changed; reopen the fork confirmation",
+                    ));
+                }
+                let source = state
+                    .sessions
+                    .get(active_index)
+                    .expect("active exists")
+                    .clone();
+                validate_rewind_target(&source, index)?;
+                let next_revision = state.revision.saturating_add(1);
+                let fork_id = format!("sess_fork_{next_revision}");
+                let mut branch = source;
+                branch.id = fork_id.clone();
+                branch.title = format!("{} (fork)", branch.title);
+                branch.status = String::from("complete");
+                branch.transcript.truncate(index + 1);
+                branch.hidden_transcript.clear();
+                branch.rewind_note_id = None;
+                branch.queue.clear();
+                branch.queue_paused = None;
+                branch.paused = false;
+                branch.cells = branch
+                    .transcript
+                    .iter()
+                    .filter(|block| block.get("type") == Some(&json!("cell")))
+                    .count();
+                state.sessions.insert(0, branch);
+                state.open_sessions.retain(|id| id != &fork_id);
+                state.open_sessions.push(fork_id);
+                state.active = 0;
+                state.revision = next_revision;
+                drop(state);
+                Ok(self.commit())
+            }
+            "attachment_put" | "attachment_list" | "attachment_get" | "attachment_gc" => {
+                let mut state = lock(&self.inner);
+                let revision = state.revision;
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let session_id = active.id.clone();
+                match kind {
+                    "attachment_put" => {
+                        let name = action
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .ok_or_else(|| {
+                                ActionError::new("invalid_request", "attachment name is required")
+                            })?;
+                        let data = action
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .filter(|data| !data.is_empty())
+                            .ok_or_else(|| {
+                                ActionError::new("invalid_request", "attachment data is required")
+                            })?;
+                        let bytes = base64_decoded_len(data);
+                        if bytes > 25 * 1024 * 1024 {
+                            return Err(ActionError::new(
+                                "attachment_too_large",
+                                "attachment exceeds the 25 MiB limit",
+                            ));
+                        }
+                        let id = attachment_id(name, data);
+                        let existing = active
+                            .attachments
+                            .iter()
+                            .find(|(meta, _)| {
+                                meta.get("id").and_then(Value::as_str) == Some(id.as_str())
+                            })
+                            .map(|(meta, _)| meta.clone());
+                        let meta = existing.unwrap_or_else(|| {
+                            let (mime, attachment_kind) = attachment_mime(name);
+                            let meta = json!({
+                                "id": id,
+                                "name": name,
+                                "mime": mime,
+                                "kind": attachment_kind,
+                                "bytes": bytes,
+                                "created_at_ms": revision.saturating_mul(1000),
+                            });
+                            active.attachments.push((meta.clone(), data.to_owned()));
+                            meta
+                        });
+                        let items: Vec<Value> = active
+                            .attachments
+                            .iter()
+                            .rev()
+                            .map(|(meta, _)| meta.clone())
+                            .collect();
+                        Ok(json!({
+                            "session": session_id,
+                            "items": items,
+                            "attachment": meta,
+                            "data": Value::Null,
+                        }))
+                    }
+                    "attachment_get" => {
+                        let id = action.get("id").and_then(Value::as_str).ok_or_else(|| {
+                            ActionError::new("invalid_request", "attachment id is required")
+                        })?;
+                        let (meta, data) = active
+                            .attachments
+                            .iter()
+                            .find(|(meta, _)| meta.get("id").and_then(Value::as_str) == Some(id))
+                            .cloned()
+                            .ok_or_else(|| {
+                                ActionError::new(
+                                    "attachment_not_found",
+                                    "that attachment does not exist",
+                                )
+                            })?;
+                        Ok(json!({
+                            "session": session_id,
+                            "items": [],
+                            "attachment": meta,
+                            "data": data,
+                        }))
+                    }
+                    "attachment_gc" => {
+                        let keep: Vec<String> = action
+                            .get("keep")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        active.attachments.retain(|(meta, _)| {
+                            meta.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| keep.iter().any(|keep| keep == id))
+                        });
+                        let items: Vec<Value> = active
+                            .attachments
+                            .iter()
+                            .rev()
+                            .map(|(meta, _)| meta.clone())
+                            .collect();
+                        Ok(json!({
+                            "session": session_id,
+                            "items": items,
+                            "attachment": Value::Null,
+                            "data": Value::Null,
+                        }))
+                    }
+                    _ => {
+                        let items: Vec<Value> = active
+                            .attachments
+                            .iter()
+                            .rev()
+                            .map(|(meta, _)| meta.clone())
+                            .collect();
+                        Ok(json!({
+                            "session": session_id,
+                            "items": items,
+                            "attachment": Value::Null,
+                            "data": Value::Null,
+                        }))
+                    }
+                }
+            }
             "refresh" => Ok(self.commit()),
             _ => Err(ActionError::new(
                 "unknown_action",
@@ -1691,7 +2153,13 @@ impl WebState {
             "permission_answer" => self.permission_answer(action).await,
             "reset" | "set_style" | "new_session" | "select_session" | "close_session_tab"
             | "set_effort" | "set_model" | "set_agent" | "credential_set" | "refresh"
-            | "rename_session" | "delete_session" => self.apply_sync_for(action, surface),
+            | "rename_session" | "delete_session" | "goal_action" | "ask_answer"
+            | "harness_pause" | "pause_harness" | "harness_resume" | "resume_harness"
+            | "queue_cancel" | "queue_update" | "queue_take" | "queue_clear" | "queue_resume"
+            | "rewind_revision" | "rewind" | "rewind_fork" | "rewind_undo" | "attachment_put"
+            | "attachment_list" | "attachment_get" | "attachment_gc" => {
+                self.apply_sync_for(action, surface)
+            }
             _ => Err(ActionError::new(
                 "unknown_action",
                 format!("unknown action `{kind}`"),
@@ -1767,51 +2235,109 @@ impl WebState {
                 format!("prompt exceeds {MAX_PROMPT_CHARS} characters; shorten it and try again"),
             ));
         }
-        let session_id;
-        let run_id;
-        let cell_number;
+        let mut session_id = String::new();
+        let mut run_id = String::new();
+        let mut cell_number = 0usize;
+        let mut queued = false;
         {
             let mut state = lock(&self.inner);
             let active_index = state.active;
             let revision = state.revision + 1;
             let epoch = state.epoch;
-            let session = state
+            let active = state
                 .sessions
                 .get(active_index)
                 .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
-            if session.status == "streaming" || session.status == "permission" {
-                return Err(ActionError::new(
-                    "busy",
-                    "a run is already in flight for this session",
-                ));
-            }
-            session_id = session.id.clone();
-            run_id = format!("run-{epoch}-{revision}");
-            let session = state.sessions.get_mut(active_index).expect("active exists");
-            session.status = "streaming".to_owned();
-            session
-                .transcript
-                .push(json!({"type": "user", "id": format!("user-{revision}"), "text": trimmed}));
-            cell_number = session.cells;
-            if trimmed.to_lowercase().contains("permission")
-                || trimmed.to_lowercase().contains("write")
-            {
-                let perm_id = format!("perm-{revision}");
-                session.transcript.push(json!({
-                    "type": "permission", "id": perm_id, "action": "fs.write", "resource": "allowed.txt",
-                    "ask": "Allow fs.write on allowed.txt?", "state": "pending"
+            if active.status == "streaming" || active.status == "permission" || active.paused {
+                let mode = action
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|mode| matches!(*mode, "queue" | "next_round"))
+                    .unwrap_or("queue");
+                let session = state.sessions.get_mut(active_index).expect("active exists");
+                session.queue.push(json!({
+                    "id": format!("q-{revision}"),
+                    "text": trimmed,
+                    "mode": mode,
+                    "created_at_ms": revision.saturating_mul(1000),
+                    "attachments": [],
                 }));
-                session.status = "permission".to_owned();
+                queued = true;
+            } else {
+                session_id = active.id.clone();
+                run_id = format!("run-{epoch}-{revision}");
+                let session = state.sessions.get_mut(active_index).expect("active exists");
+                session.status = "streaming".to_owned();
+                session.transcript.push(
+                    json!({"type": "user", "id": format!("user-{revision}"), "text": trimmed}),
+                );
+                cell_number = session.cells;
+                if trimmed.to_lowercase().contains("permission")
+                    || trimmed.to_lowercase().contains("write")
+                {
+                    let perm_id = format!("perm-{revision}");
+                    session.transcript.push(json!({
+                        "type": "permission", "id": perm_id, "action": "fs.write", "resource": "allowed.txt",
+                        "ask": "Allow fs.write on allowed.txt?", "state": "pending"
+                    }));
+                    session.status = "permission".to_owned();
+                }
+                state.render_style();
             }
-            state.render_style();
         }
         let snapshot = self.commit();
+        if queued {
+            return Ok(snapshot);
+        }
         let text_lower = trimmed.to_lowercase();
         if text_lower.contains("permission") || text_lower.contains("write") {
             return Ok(snapshot);
         }
         self.spawn_prompt_stream(session_id, run_id, cell_number, text_lower.contains("fail"));
         Ok(snapshot)
+    }
+
+    fn spawn_next_queued_if_any(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let next = {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let Some(session) = state.sessions.get_mut(active_index) else {
+                return;
+            };
+            if session.paused
+                || session.queue_paused.is_some()
+                || session.status == "streaming"
+                || session.status == "permission"
+                || session.queue.is_empty()
+            {
+                return;
+            }
+            let entry = session.queue.remove(0);
+            let text = entry
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let cell = session.cells;
+            session.status = "streaming".to_owned();
+            session.transcript.push(json!({
+                "type": "user",
+                "id": format!("user-queued-{cell}"),
+                "text": text,
+            }));
+            (session.id.clone(), text, cell)
+        };
+        self.commit();
+        let (session_id, text, cell) = next;
+        let fail = text.to_lowercase().contains("fail");
+        self.spawn_prompt_stream(session_id, format!("run-queued-{cell}"), cell, fail);
     }
 
     fn spawn_prompt_stream(
@@ -1861,6 +2387,7 @@ impl WebState {
             }
             web.commit();
             tokio::time::sleep(step).await;
+            let mut next_prompt: Option<(String, usize)> = None;
             {
                 let mut state = lock(&web.inner);
                 if let Some(session) = state.sessions.iter_mut().find(|item| item.id == session_id)
@@ -1899,9 +2426,41 @@ impl WebState {
                         "type": "say", "id": format!("say-{run_id}-2"), "say_kind": "markdown", "title": "",
                         "text": final_text
                     }));
+                    session.status = "complete".to_owned();
+                    if !session.paused {
+                        if fail {
+                            session.queue_paused = Some(String::from("run.failed"));
+                        } else if !session.queue.is_empty() {
+                            let entry = session.queue.remove(0);
+                            let next_text = entry
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let next_cell = session.cells;
+                            if !next_text.trim().is_empty() {
+                                session.status = "streaming".to_owned();
+                                session.transcript.push(json!({
+                                    "type": "user",
+                                    "id": format!("user-queued-{next_cell}"),
+                                    "text": next_text,
+                                }));
+                                next_prompt = Some((next_text, next_cell));
+                            }
+                        }
+                    }
                 }
             }
             web.commit();
+            if let Some((next_text, next_cell)) = next_prompt {
+                let next_fail = next_text.to_lowercase().contains("fail");
+                web.spawn_prompt_stream(
+                    session_id,
+                    format!("run-queued-{next_cell}"),
+                    next_cell,
+                    next_fail,
+                );
+            }
         });
     }
 
@@ -2128,10 +2687,15 @@ struct State {
     run: Value,
     effort: Effort,
     goal: Value,
+    graph: Value,
+    instructions: Vec<Value>,
+    symbols: Vec<Value>,
+    subagents: Vec<Value>,
     plugins: Vec<Value>,
     ui_document: Option<Value>,
 }
 
+#[derive(Clone)]
 struct Session {
     id: String,
     title: String,
@@ -2142,6 +2706,12 @@ struct Session {
     cells: usize,
     effort: Option<String>,
     transcript: Vec<Value>,
+    hidden_transcript: Vec<Value>,
+    rewind_note_id: Option<String>,
+    queue: Vec<Value>,
+    queue_paused: Option<String>,
+    paused: bool,
+    attachments: Vec<(Value, String)>,
 }
 
 struct Effort {
@@ -2162,6 +2732,12 @@ impl Session {
             cells: 0,
             effort: None,
             transcript: Vec::new(),
+            hidden_transcript: Vec::new(),
+            rewind_note_id: None,
+            queue: Vec::new(),
+            queue_paused: None,
+            paused: false,
+            attachments: Vec::new(),
         }
     }
 }
@@ -2207,6 +2783,12 @@ impl State {
                     cells: 5,
                     effort: None,
                     transcript,
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
                 Session::new("sess_new", "New session", "main", "deepseek-flash"),
                 Session {
@@ -2222,6 +2804,12 @@ impl State {
                         json!({"type": "user", "id": "u-review", "text": "Review the parser patch and apply it if it is safe."}),
                         json!({"type": "permission", "id": "perm_review", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "pending"}),
                     ],
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
                 Session {
                     id: "sess_flaky".to_owned(),
@@ -2236,6 +2824,12 @@ impl State {
                         json!({"type": "user", "id": "u-flaky", "text": "Why is the parser test flaky under load?"}),
                         json!({"type": "cell", "id": "cell-0", "n": 0, "code": "run('pytest -k stream --count=50')", "state": "error", "stdout": "", "result": "", "traceback": "AssertionError: expected 2 commits, got 1", "annotations": []}),
                     ],
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
                 Session {
                     id: "sess_audit".to_owned(),
@@ -2249,6 +2843,12 @@ impl State {
                     transcript: vec![
                         json!({"type": "user", "id": "u-audit", "text": "Audit the workspace symbols and report stale annotations."}),
                     ],
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
             ],
             open_sessions: vec![
@@ -2269,6 +2869,10 @@ impl State {
                 ]
             }),
             goal: Value::Null,
+            graph: showcase_graph(),
+            instructions: showcase_instructions(),
+            symbols: showcase_symbols(),
+            subagents: showcase_subagents(),
             repl: json!({
                 "count": 5,
                 "annotations": [
@@ -2301,6 +2905,7 @@ impl State {
             "showcase" => Ok(Self::showcase()),
             "empty" => Ok(Self::empty()),
             "permission" => Ok(Self::permission_scenario()),
+            "question" => Ok(Self::question_scenario()),
             "hostile_document" => {
                 let mut state = Self::permission_scenario();
                 state.ui_document = Some(json!({
@@ -2354,6 +2959,10 @@ impl State {
             active: 0,
             context: json!({"used": 0u64, "window": 1048576u64, "percent": 0u8, "sections": []}),
             goal: Value::Null,
+            graph: Value::Null,
+            instructions: Vec::new(),
+            symbols: Vec::new(),
+            subagents: Vec::new(),
             repl: json!({"count": 0, "annotations": []}),
             run: default_run(),
             effort: Effort {
@@ -2381,6 +2990,18 @@ impl State {
         state.sessions[0].transcript = vec![
             json!({"type": "user", "id": "u-perm-empty", "text": "Apply the parser patch with permission."}),
             json!({"type": "permission", "id": "perm_demo", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "pending"}),
+        ];
+        state
+    }
+
+    fn question_scenario() -> Self {
+        let mut state = Self::empty();
+        state.epoch = 5;
+        state.sessions[0].status = "permission".to_owned();
+        state.sessions[0].title = "Answer operator question".to_owned();
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-question", "text": "Ask me before shipping."}),
+            json!({"type": "permission", "id": "ask_demo", "action": "operator.ask", "resource": "operator", "ask": "Ship the parser patch now?", "state": "pending", "options": ["Ship it", "Wait"]}),
         ];
         state
     }
@@ -2483,12 +3104,18 @@ impl State {
             "sessions": sessions,
             "open_sessions": open_sessions,
             "transcript": active.transcript,
+            "hidden_transcript": active.hidden_transcript,
+            "queue": active.queue,
+            "queue_paused": active.queue_paused,
+            "paused": active.paused,
+            "attachments": active.attachments.iter().map(|(meta, _)| meta.clone()).collect::<Vec<_>>(),
             "goal": self.goal,
+            "graph": self.graph,
             "context": self.context,
             "repl": self.repl,
-            "instructions": [],
-            "symbols": [],
-            "subagents": [],
+            "instructions": self.instructions,
+            "symbols": self.symbols,
+            "subagents": self.subagents,
             "run": self.run,
             "effort": {
                 "level": self.effort.level, "model": active.model,
@@ -2592,6 +3219,62 @@ fn document_override_fixture() -> Value {
         }
     }
     document
+}
+
+fn scenario_revision(session: &Session, state_revision: u64) -> String {
+    format!("rev-{}-{}", state_revision, session.transcript.len())
+}
+
+fn validate_rewind_target(session: &Session, index: usize) -> Result<(), ActionError> {
+    let target = session
+        .transcript
+        .get(index)
+        .ok_or_else(|| ActionError::new("invalid_request", "message no longer exists"))?;
+    let kind = target.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(kind, "user" | "say" | "closing" | "thought") {
+        return Err(ActionError::new(
+            "unsafe_boundary",
+            "rewind only at a completed message boundary",
+        ));
+    }
+    if target.get("id").and_then(Value::as_str).is_none() {
+        return Err(ActionError::new(
+            "invalid_request",
+            "a rewind target needs an id",
+        ));
+    }
+    Ok(())
+}
+
+fn base64_decoded_len(data: &str) -> usize {
+    let trimmed = data.trim().trim_end_matches('=');
+    trimmed.len().saturating_mul(3) / 4
+}
+
+fn attachment_id(name: &str, data: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes().iter().chain(data.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("att-{hash:016x}")
+}
+
+fn attachment_mime(name: &str) -> (&'static str, &'static str) {
+    let lower = name.to_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    match extension {
+        "txt" | "md" | "log" | "diff" | "patch" => ("text/plain", "text"),
+        "py" | "rs" | "go" | "js" | "mjs" | "ts" | "tsx" | "json" | "toml" | "yaml" | "yml" => {
+            ("text/plain", "text")
+        }
+        "png" => ("image/png", "image"),
+        "jpg" | "jpeg" => ("image/jpeg", "image"),
+        "gif" => ("image/gif", "image"),
+        "webp" => ("image/webp", "image"),
+        "mp4" => ("video/mp4", "video"),
+        _ => ("application/octet-stream", "file"),
+    }
 }
 
 /// Apply one goal command to the scenario backend's active goal, mirroring the
@@ -2862,6 +3545,45 @@ fn default_run() -> Value {
             {"label": "Run completed", "detail": "stop.answer · 3 turns"},
         ]
     })
+}
+
+fn showcase_graph() -> Value {
+    json!({
+        "available": true,
+        "nodes": [
+            {"id": "symbol:parser:feed", "kind": "symbol", "label": "feed", "path": "src/stream/parser.py", "line": 182, "detail": "function feed(chunk)"},
+            {"id": "symbol:parser:commit_ready", "kind": "symbol", "label": "commit_ready", "path": "src/stream/parser.py", "line": 40, "detail": "boolean property"},
+            {"id": "file:parser", "kind": "file", "label": "parser.py", "path": "src/stream/parser.py", "line": 0, "detail": "Python module"},
+            {"id": "test:parser", "kind": "symbol", "label": "test_split_object", "path": "tests/test_parser.py", "line": 12, "detail": "test"}
+        ],
+        "edges": [
+            {"from": "symbol:parser:feed", "to": "symbol:parser:commit_ready", "kind": "calls", "confidence": "high"},
+            {"from": "file:parser", "to": "symbol:parser:feed", "kind": "defines", "confidence": "high"},
+            {"from": "test:parser", "to": "symbol:parser:feed", "kind": "calls", "confidence": "high"}
+        ],
+        "summary": {"total_nodes": 4, "total_edges": 3, "cut": false}
+    })
+}
+
+fn showcase_instructions() -> Vec<Value> {
+    vec![
+        json!({"n": 1, "name": "role", "kind": "role", "source": "prompts/implementer.md", "tokens": 1240, "active": true, "precedence": 1, "hash": "sha256:role", "injected": "every turn", "preview": "Implement the requested change in the workspace."}),
+        json!({"n": 2, "name": "workspace", "kind": "workspace", "source": "AGENTS.md", "tokens": 410, "active": true, "precedence": 2, "hash": "sha256:agents", "injected": "every turn", "preview": "Run targeted checks and keep changes small."}),
+    ]
+}
+
+fn showcase_symbols() -> Vec<Value> {
+    vec![
+        json!({"name": "feed", "kind": "function", "source": "src/stream/parser.py", "line": 182, "note": "Feed one chunk into the assembler.", "signature": "def feed(chunk: str) -> list[Block]", "annotated": true}),
+        json!({"name": "commit_ready", "kind": "property", "source": "src/stream/parser.py", "line": 40, "note": "True only when the block is closed and valid.", "signature": "commit_ready: bool", "annotated": true}),
+    ]
+}
+
+fn showcase_subagents() -> Vec<Value> {
+    vec![
+        json!({"id": "sub_1", "task": "Inspect parser chunk boundaries", "model": "deepseek-flash", "effort": "low", "tokens": 1820, "tools": ["read", "search"], "status": "complete", "read_only": true, "finding": "Closing delimiter must arrive before commit."}),
+        json!({"id": "sub_2", "task": "Run focused parser tests", "model": "deepseek-flash", "effort": "low", "tokens": 940, "tools": ["repl"], "status": "running", "read_only": false, "finding": "14 passed, 2 skipped"}),
+    ]
 }
 
 fn showcase_transcript() -> Vec<Value> {
@@ -3205,6 +3927,23 @@ pub const UI_ACTIONS: &[&str] = &[
     "rename_session",
     "delete_session",
     "provider_connect",
+    "goal_action",
+    "ask_answer",
+    "harness_pause",
+    "harness_resume",
+    "queue_cancel",
+    "queue_update",
+    "queue_take",
+    "queue_clear",
+    "queue_resume",
+    "rewind_revision",
+    "rewind",
+    "rewind_fork",
+    "rewind_undo",
+    "attachment_put",
+    "attachment_list",
+    "attachment_get",
+    "attachment_gc",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4846,5 +5585,96 @@ capabilities = ["ui:block"]
                 .unwrap_or(0)
                 >= warmed_rpc_calls
         );
+    }
+
+    #[test]
+    fn daily_driver_actions_cover_goal_question_queue_rewind_and_attachments() {
+        let web = WebState::new(0);
+        let goal = web
+            .apply_sync(&json!({
+                "type": "goal_action", "action": "set",
+                "objective": "Ship SW-04", "tokens": 500, "turns": 8
+            }))
+            .expect("goal set");
+        assert_eq!(goal["goal"]["objective"], "Ship SW-04");
+        assert_eq!(goal["goal"]["token_budget"], 500);
+        let paused_goal = web
+            .apply_sync(&json!({"type": "goal_action", "action": "pause"}))
+            .expect("goal pause");
+        assert_eq!(paused_goal["goal"]["status"], "paused");
+        let completed_goal = web
+            .apply_sync(
+                &json!({"type": "goal_action", "action": "complete", "evidence": "tests green"}),
+            )
+            .expect("goal complete");
+        assert_eq!(completed_goal["goal"]["status"], "complete");
+        let cleared_goal = web
+            .apply_sync(&json!({"type": "goal_action", "action": "clear"}))
+            .expect("goal clear");
+        assert!(cleared_goal["goal"].is_null());
+        let put = web
+            .apply_sync(&json!({
+                "type": "attachment_put", "name": "note.txt", "data": "aGVsbG8="
+            }))
+            .expect("attachment put");
+        let id = put["attachment"]["id"]
+            .as_str()
+            .expect("attachment id")
+            .to_owned();
+        assert_eq!(put["attachment"]["kind"], "text");
+        let got = web
+            .apply_sync(&json!({"type": "attachment_get", "id": id}))
+            .expect("attachment get");
+        assert_eq!(got["data"], "aGVsbG8=");
+        let listed = web
+            .apply_sync(&json!({"type": "attachment_list"}))
+            .expect("attachment list");
+        assert_eq!(listed["items"].as_array().map_or(0, Vec::len), 1);
+        web.apply_sync(&json!({"type": "harness_pause"}))
+            .expect("harness pause");
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(web.apply(&json!({
+            "type": "submit", "text": "queued while paused", "mode": "next_round"
+        })))
+        .expect("queued submit");
+        let snapshot = web.snapshot();
+        assert_eq!(snapshot["paused"], true);
+        assert_eq!(snapshot["queue"][0]["text"], "queued while paused");
+        assert_eq!(snapshot["queue"][0]["mode"], "next_round");
+        let taken = web
+            .apply_sync(&json!({"type": "queue_take"}))
+            .expect("queue take");
+        assert_eq!(taken["taken"]["text"], "queued while paused");
+        let question = WebState::new(0);
+        question
+            .apply_sync(&json!({"type": "reset", "scenario": "question"}))
+            .expect("question scenario");
+        let answered = question
+            .apply_sync(&json!({"type": "ask_answer", "question": "ask_demo", "index": 0}))
+            .expect("ask answer");
+        assert_eq!(answered["transcript"][1]["state"], "answered");
+        assert_eq!(answered["transcript"][1]["answer"], "Ship it");
+        let rewind = WebState::new(0);
+        let revision = rewind
+            .apply_sync(&json!({"type": "rewind_revision"}))
+            .expect("rewind revision");
+        let expected = revision["revision"]
+            .as_str()
+            .expect("revision string")
+            .to_owned();
+        let rewound = rewind
+            .apply_sync(&json!({
+                "type": "rewind", "index": 0, "expected_revision": expected
+            }))
+            .expect("rewind");
+        assert!(!rewound["hidden_transcript"].as_array().unwrap().is_empty());
+        assert_eq!(
+            rewound["transcript"].as_array().unwrap().last().unwrap()["type"],
+            "note"
+        );
+        let undone = rewind
+            .apply_sync(&json!({"type": "rewind_undo"}))
+            .expect("rewind undo");
+        assert!(undone["hidden_transcript"].as_array().unwrap().is_empty());
     }
 }

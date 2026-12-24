@@ -9,6 +9,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const target = process.env.AUTOMATA_TARGET_DIR || path.join(root, 'target');
 const artifacts = path.join(root, 'tests/web/artifacts');
 mkdirSync(artifacts, { recursive: true });
+const workdir = path.join(artifacts, 'workspace');
+mkdirSync(workdir, { recursive: true });
 async function freePort() {
   return await new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -24,7 +26,7 @@ const base = `http://127.0.0.1:${port}`;
 const server = spawn(
   path.join(target, 'debug/automata-web'),
   ['--port', String(port), '--step-ms', '150'],
-  { stdio: ['ignore', 'pipe', 'pipe'] },
+  { stdio: ['ignore', 'pipe', 'pipe'], cwd: workdir },
 );
 let serverLog = '';
 let serverExited = false;
@@ -740,6 +742,586 @@ await test('security headers, marker and origin guards', async () => {
     body: JSON.stringify({ type: 'refresh' }),
   });
   assert(crossSite.status === 403, `cross-site status ${crossSite.status}`);
+});
+
+await test('session management renames, deletes and closes tabs without losing sessions', async () => {
+  await fresh('showcase');
+  await page.getByTestId('session-rename-sess_parser').click();
+  await page.getByTestId('rename-dialog').waitFor();
+  assert(
+    await page.getByTestId('rename-input').evaluate((el) => el === document.activeElement),
+    'rename input focused',
+  );
+  await page.getByTestId('rename-input').fill('Parser renamed');
+  await page.getByTestId('rename-confirm').click();
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="session-title"]')?.textContent === 'Parser renamed',
+  );
+  assert(
+    (await page.getByTestId('session-sess_parser').innerText()).includes('Parser renamed'),
+    'sidebar title updated',
+  );
+  await page.getByTestId('session-delete-sess_new').click();
+  await page.getByTestId('delete-dialog').waitFor();
+  await page.getByTestId('delete-cancel').click();
+  assert((await page.locator('[data-testid="session-sess_new"]').count()) === 1, 'delete cancel');
+  await page.getByTestId('session-delete-sess_new').click();
+  await page.getByTestId('delete-confirm').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="session-sess_new"]'));
+  assert((await page.locator('.session-item').count()) === 4, 'session deleted');
+  await page.getByTestId('ui-tab-close-sess_audit').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="ui-tab-sess_audit"]'));
+  assert((await page.locator('.session-item').count()) === 4, 'closing tab keeps session');
+  await page.screenshot({ path: path.join(artifacts, 'sessions-renamed.png') });
+  await reset('showcase');
+});
+
+await test('harness pause queues prompts with edit, clear, take and resume controls', async () => {
+  await fresh('empty');
+  await page.getByTestId('topbar-pause').click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="status-pill"]')
+      ?.textContent?.toLowerCase()
+      .includes('paused'),
+  );
+  assert(
+    (await page.getByTestId('composer-submit').innerText()).toLowerCase().includes('queue'),
+    'busy submit becomes queue',
+  );
+  await page.getByTestId('composer-input').fill('Queued while paused');
+  await page.getByTestId('composer-submit').click();
+  await page.locator('.queue-item').waitFor();
+  assert(
+    (await page.locator('.queue-item').innerText()).includes('Queued while paused'),
+    'queued text visible',
+  );
+  await page.getByTestId('queue-mode-toggle').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="queue-mode-toggle"]')?.getAttribute('aria-pressed') ===
+      'true',
+  );
+  assert(
+    (await page.getByTestId('queue-mode-toggle').innerText()).includes('Next round'),
+    'queue mode toggled',
+  );
+  await page.screenshot({ path: path.join(artifacts, 'queue-paused.png') });
+  const itemTestId = await page
+    .locator('[data-testid^="queue-item-"]')
+    .first()
+    .getAttribute('data-testid');
+  const queuedId = itemTestId.replace('queue-item-', '');
+  await page.getByTestId(`queue-edit-${queuedId}`).click();
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="composer-input"]')?.value === 'Queued while paused',
+  );
+  assert((await page.locator('.queue-item').count()) === 0, 'edit removes queue item');
+  await page.getByTestId('composer-submit').click();
+  await page.locator('.queue-item').waitFor();
+  await page.getByTestId('queue-clear').click();
+  await page.waitForFunction(() => !document.querySelector('.queue-item'));
+  await page.getByTestId('composer-input').fill('Take me');
+  await page.getByTestId('composer-submit').click();
+  await page.locator('.queue-item').waitFor();
+  await page.getByTestId('queue-take').click();
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="composer-input"]')?.value === 'Take me',
+  );
+  await page.getByTestId('composer-submit').click();
+  await page.locator('.queue-item').waitFor();
+  await page.getByTestId('topbar-pause').click();
+  await page.waitForFunction(() =>
+    document.querySelector('.transcript')?.textContent?.includes('Take me'),
+  );
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="status-pill"]')
+        ?.textContent?.toLowerCase()
+        .includes('complete'),
+    null,
+    { timeout: 8000 },
+  );
+  await reset('showcase');
+});
+
+await test('rewind, undo rewind and fork use confirmed conversation boundaries', async () => {
+  await fresh('showcase');
+  await page.getByTestId('rewind-0').click();
+  await page.getByTestId('rewind-dialog').waitFor();
+  assert(
+    (await page.getByTestId('rewind-dialog').innerText()).includes('The streamed parser'),
+    'rewind preview names the message',
+  );
+  await page.screenshot({ path: path.join(artifacts, 'rewind-dialog.png') });
+  await page.getByTestId('rewind-confirm').click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="block-note"]')
+      ?.textContent?.includes('Conversation rewound to message 0'),
+  );
+  assert(await page.getByTestId('rewind-undo').isVisible(), 'undo rewind button shown');
+  assert((await page.locator('article.cell').count()) === 0, 'later cells hidden');
+  await page.getByTestId('rewind-undo').click();
+  await page.getByTestId('cell-4').waitFor();
+  assert((await page.locator('article.cell').count()) === 5, 'rewind undo restores cells');
+  await page.getByTestId('rewind-0').click();
+  await page.getByTestId('rewind-dialog').waitFor();
+  await page.getByTestId('rewind-fork-confirm').click();
+  await page.waitForFunction(() =>
+    document.querySelector('[data-testid="session-title"]')?.textContent?.includes('(fork)'),
+  );
+  assert((await page.locator('.session-item').count()) === 6, 'fork creates a session');
+  await reset('showcase');
+});
+
+await test('goal panel sets, pauses, completes and clears the durable goal', async () => {
+  await fresh('showcase');
+  await page.getByTestId('inspector-tab-goal').click();
+  await page.getByTestId('goal-panel').waitFor();
+  await page.getByTestId('goal-empty').waitFor();
+  await page.getByTestId('goal-objective-input').fill('Ship SW-04');
+  await page.getByTestId('goal-tokens-input').fill('500');
+  await page.getByTestId('goal-turns-input').fill('8');
+  await page.getByTestId('goal-set').click();
+  await page.getByTestId('goal-summary').waitFor();
+  assert((await page.getByTestId('goal-summary').innerText()).includes('Ship SW-04'));
+  assert(
+    (await page.getByTestId('goal-status').innerText()).toLowerCase() === 'active',
+    'goal active',
+  );
+  await page.getByTestId('goal-pause').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+      'paused',
+  );
+  await page.getByTestId('goal-resume').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+      'active',
+  );
+  await page.getByTestId('goal-evidence-input').fill('targeted tests green');
+  await page.getByTestId('goal-complete').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+      'complete',
+  );
+  assert(
+    (await page.getByTestId('goal-summary').innerText()).includes('targeted tests green'),
+    'goal evidence visible',
+  );
+  await page.screenshot({ path: path.join(artifacts, 'goal-complete.png') });
+  await page.getByTestId('goal-clear').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="goal-empty"]'));
+  await page.getByTestId('composer-input').fill('/goal --tokens 200 --turns 4 finish docs');
+  await page.getByTestId('composer-submit').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="goal-status"]')?.textContent?.toLowerCase() ===
+      'active',
+  );
+  assert(
+    (await page.getByTestId('goal-summary').innerText()).includes('finish docs'),
+    'slash goal sets goal',
+  );
+  await reset('showcase');
+});
+
+await test('attachments upload, preview, list and remove with daemon store actions', async () => {
+  await fresh('showcase');
+  await page.getByTestId('attachment-file').setInputFiles({
+    name: 'note.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('hello attachment\nsecond line\n'),
+  });
+  await page.waitForFunction(() =>
+    document.querySelector('[data-testid="composer-input"]')?.value.includes('@attachment:'),
+  );
+  assert(
+    (await page.getByTestId('composer-input').inputValue()).includes('(note.txt)'),
+    'attachment mention includes name',
+  );
+  const previewButton = page.locator('[data-testid^="attachment-preview-"]').first();
+  const previewTestId = await previewButton.getAttribute('data-testid');
+  const attachmentId = previewTestId.replace('attachment-preview-', '');
+  await previewButton.click();
+  await page.getByTestId('attachment-preview').waitFor();
+  assert(
+    (await page.getByTestId('attachment-preview-content').innerText()).includes('hello attachment'),
+    'attachment preview content',
+  );
+  await page.screenshot({ path: path.join(artifacts, 'attachment-preview.png') });
+  await page.getByTestId('attachment-preview-close').click();
+  await page.getByTestId('composer-attachments').click();
+  await page.getByTestId('attachments-dialog').waitFor();
+  await page.getByTestId(`attachment-item-${attachmentId}`).waitFor();
+  await page.screenshot({ path: path.join(artifacts, 'attachments-dialog.png') });
+  await page.getByTestId('attachments-close').click();
+  await page.getByTestId(`attachment-remove-${attachmentId}`).click();
+  await page.waitForFunction(
+    () => !document.querySelector('[data-testid="composer-input"]')?.value.includes('@attachment:'),
+  );
+  await reset('showcase');
+});
+
+await test('transcript search and inspector graph, instructions, symbols and subagents', async () => {
+  await fresh('showcase');
+  await page.getByTestId('topbar-search').click();
+  await page.getByTestId('search-bar').waitFor();
+  assert(
+    await page.getByTestId('search-input').evaluate((el) => el === document.activeElement),
+    'search input focused',
+  );
+  await page.getByTestId('search-input').fill('Root cause');
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="search-count"]')?.textContent?.trim() === '1 / 1',
+  );
+  assert((await page.locator('.transcript-item').count()) === 1, 'search filters transcript');
+  await page.screenshot({ path: path.join(artifacts, 'search-filter.png') });
+  await page.getByTestId('search-input').fill('zzzz-no-match');
+  await page.getByTestId('search-empty').waitFor();
+  await page.getByTestId('search-input').fill('parser');
+  await page.waitForFunction(() => {
+    const text = document.querySelector('[data-testid="search-count"]')?.textContent || '';
+    const match = text.match(/\d+ \/ (\d+)/);
+    return Boolean(match) && Number(match[1]) >= 2;
+  });
+  const beforeSelected = await page
+    .locator('.search-selected')
+    .getAttribute('data-transcript-index');
+  await page.getByTestId('search-next').click();
+  const afterSelected = await page
+    .locator('.search-selected')
+    .getAttribute('data-transcript-index');
+  assert(beforeSelected !== afterSelected, 'search navigation moves selection');
+  await page.keyboard.press('Escape');
+  assert((await page.locator('[data-testid="search-bar"]').count()) === 0, 'search closed');
+  assert((await page.locator('.transcript-item').count()) > 5, 'all transcript restored');
+  await page.getByTestId('inspector-tab-graph').click();
+  await page.getByTestId('graph-panel').waitFor();
+  assert(
+    (await page.getByTestId('graph-count').innerText()).includes('4 / 4 nodes'),
+    'graph counts nodes',
+  );
+  assert(
+    (await page.getByTestId('graph-node-symbol:parser:feed').innerText()).includes('feed'),
+    'graph node visible',
+  );
+  await page.getByTestId('graph-filter').fill('src/stream');
+  await page.waitForFunction(() =>
+    document.querySelector('[data-testid="graph-count"]')?.textContent?.includes('3 / 4 nodes'),
+  );
+  await page.getByTestId('graph-filter').fill('zzzz');
+  await page.getByTestId('graph-no-match').waitFor();
+  await page.getByTestId('graph-filter').fill('');
+  await page.screenshot({ path: path.join(artifacts, 'graph-inspector.png') });
+  await page.getByTestId('inspector-tab-instructions').click();
+  assert(
+    (await page.getByTestId('instructions-panel').innerText()).includes('AGENTS.md'),
+    'instructions panel',
+  );
+  await page.getByTestId('inspector-tab-symbols').click();
+  assert(
+    (await page.getByTestId('symbols-panel').innerText()).includes('commit_ready'),
+    'symbols panel',
+  );
+  await page.getByTestId('inspector-tab-subagents').click();
+  assert(
+    (await page.getByTestId('subagents-panel').innerText()).includes('Inspect parser'),
+    'subagents panel',
+  );
+  await reset('showcase');
+});
+
+await test('operator question scenario answers options and records the answer', async () => {
+  await fresh('question');
+  await page.getByTestId('question-ask_demo').waitFor();
+  await page.getByTestId('question-option-ask_demo-0').click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="question-ask_demo"]')
+      ?.textContent?.includes('Question answered'),
+  );
+  assert(
+    (await page.getByTestId('question-ask_demo').innerText()).includes('Answer: Ship it'),
+    'selected answer recorded',
+  );
+  await page.screenshot({ path: path.join(artifacts, 'operator-question.png') });
+  await reset('showcase');
+});
+
+await test('i18n override catalog and lang readiness apply to rendered labels', async () => {
+  await fresh('showcase');
+  await page.evaluate(() => {
+    window.__automataI18n = { commands: 'Actions', send: 'Submit now' };
+    window.__automataLocale = 'fr';
+  });
+  await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'refresh' }),
+  });
+  await page.waitForFunction(() =>
+    document.querySelector('[data-testid="topbar-palette"]')?.textContent?.includes('Actions'),
+  );
+  assert((await page.locator('html').getAttribute('lang')) === 'fr', 'locale lang attribute');
+  assert(
+    (await page.getByTestId('composer-submit').innerText()).includes('Submit now'),
+    'translated composer label',
+  );
+  await page.evaluate(() => {
+    window.__automataI18n = {};
+    window.__automataLocale = 'en';
+  });
+  await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'refresh' }),
+  });
+  await page.waitForFunction(() =>
+    document.querySelector('[data-testid="topbar-palette"]')?.textContent?.includes('Commands'),
+  );
+});
+
+await test('offline banner keeps cached state, reconnect and failed action retry recover', async () => {
+  await fresh('showcase');
+  await page.waitForFunction(() => document.documentElement.dataset.stream === 'open');
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await page.getByTestId('connection-banner').waitFor();
+  assert(await page.getByTestId('reconnect').isVisible(), 'reconnect visible');
+  assert(await page.getByTestId('cell-4').isVisible(), 'cached transcript visible offline');
+  await page.screenshot({ path: path.join(artifacts, 'offline-banner.png') });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => !document.querySelector('[data-testid="connection-banner"]'));
+  await fresh('empty');
+  await context.setOffline(true);
+  await page.getByTestId('composer-input').fill('Retry after offline');
+  await page.getByTestId('composer-submit').click();
+  await page.getByTestId('error-banner').waitFor();
+  assert(await page.getByTestId('error-retry').isVisible(), 'retry action visible');
+  await page.screenshot({ path: path.join(artifacts, 'error-retry.png') });
+  await context.setOffline(false);
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="error-retry"]')?.click();
+  });
+  await page.waitForFunction(() =>
+    document.querySelector('.transcript')?.textContent?.includes('Retry after offline'),
+  );
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="status-pill"]')
+        ?.textContent?.toLowerCase()
+        .includes('complete'),
+    null,
+    { timeout: 8000 },
+  );
+  await reset('showcase');
+});
+
+await test('keyboard-only navigation, accessibility semantics, contrast and reduced motion', async () => {
+  await fresh('showcase');
+  await page.evaluate(() => document.body.focus());
+  await page.keyboard.press('Tab');
+  const firstFocus = await page.evaluate(() => ({
+    testid: document.activeElement?.getAttribute('data-testid'),
+    outline: getComputedStyle(document.activeElement).outlineStyle,
+  }));
+  assert(firstFocus.testid, 'Tab focuses a control');
+  assert(firstFocus.outline !== 'none', 'focus-visible outline present');
+  await page.keyboard.press('Control+k');
+  await page.getByTestId('command-palette').waitFor();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+f');
+  await page.getByTestId('search-bar').waitFor();
+  assert(
+    await page.getByTestId('search-input').evaluate((el) => el === document.activeElement),
+    'Ctrl+F focuses search',
+  );
+  await page.keyboard.type('parser');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('F1');
+  await page.getByTestId('help-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByTestId('session-rename-sess_parser').focus();
+  await page.keyboard.press('Enter');
+  await page.getByTestId('rename-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  const issues = await page.evaluate(() => {
+    const problems = [];
+    if (!document.documentElement.lang) problems.push('missing html lang');
+    for (const role of ['banner', 'main', 'complementary', 'navigation']) {
+      if (!document.querySelector(`[role="${role}"]`)) problems.push(`missing role ${role}`);
+    }
+    const ids = new Map();
+    for (const el of document.querySelectorAll('[id]')) {
+      if (ids.has(el.id)) problems.push(`duplicate id ${el.id}`);
+      ids.set(el.id, true);
+    }
+    for (const button of document.querySelectorAll('button')) {
+      const name = (button.getAttribute('aria-label') || button.textContent || '').trim();
+      if (!name) problems.push(`button without name ${button.outerHTML.slice(0, 80)}`);
+    }
+    for (const input of document.querySelectorAll('input, select, textarea')) {
+      const id = input.id;
+      const labelled =
+        (input.getAttribute('aria-label') || '').trim() ||
+        (id && document.querySelector(`label[for="${id}"]`)) ||
+        input.closest('label');
+      if (!labelled) problems.push(`unlabelled control ${input.outerHTML.slice(0, 80)}`);
+    }
+    return problems;
+  });
+  assert(issues.length === 0, `accessibility audit: ${issues.join('; ')}`);
+  const contrastFailures = await page.evaluate(() => {
+    function parse(color) {
+      const match = color.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+      if (!match) return null;
+      return [
+        Number(match[1]),
+        Number(match[2]),
+        Number(match[3]),
+        match[4] === undefined ? 1 : Number(match[4]),
+      ];
+    }
+    function luminance(rgb) {
+      const channels = rgb.slice(0, 3).map((value) => {
+        const scaled = value / 255;
+        return scaled <= 0.03928 ? scaled / 12.92 : Math.pow((scaled + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+    }
+    function backgroundOf(el) {
+      let node = el;
+      while (node) {
+        const colour = parse(getComputedStyle(node).backgroundColor);
+        if (colour && colour[3] > 0.5) return colour;
+        node = node.parentElement;
+      }
+      return [13, 16, 23, 1];
+    }
+    const selectors = [
+      '.topbar-brand',
+      '.session-name',
+      '.status-pill',
+      '.session-item-title',
+      '.session-item-meta',
+      '.block-user p',
+      '.say-markdown .md p',
+      '.composer-hint',
+      '.inspector-tab',
+      '.context-count',
+      '.say-title',
+      '.ui-tab',
+      '.search-count',
+    ];
+    const failures = [];
+    for (const selector of selectors) {
+      for (const el of document.querySelectorAll(selector)) {
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        if (!el.textContent.trim() && el.tagName !== 'TEXTAREA') continue;
+        const foreground = parse(style.color);
+        if (!foreground) continue;
+        const background = backgroundOf(el);
+        const a = luminance(foreground);
+        const b = luminance(background);
+        const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        if (ratio < 4.5) failures.push(`${selector} ratio ${ratio.toFixed(2)}`);
+      }
+    }
+    return failures;
+  });
+  assert(
+    contrastFailures.length === 0,
+    `contrast audit: ${[...new Set(contrastFailures)].join('; ')}`,
+  );
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const reduced = await page.evaluate(() => ({
+    matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    duration: getComputedStyle(document.querySelector('.send-button')).transitionDuration,
+  }));
+  assert(
+    reduced.matches && parseFloat(reduced.duration) <= 0.001,
+    `reduced motion ${JSON.stringify(reduced)}`,
+  );
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await reset('showcase');
+});
+
+await test('mobile touch matrix keeps controls at 44px, overlays accessible and no overflow', async () => {
+  await reset('showcase');
+  const mobileContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const mobilePage = await mobileContext.newPage();
+  const mobileErrors = [];
+  mobilePage.on('console', (msg) => {
+    if (msg.type() === 'error') mobileErrors.push(msg.text());
+  });
+  mobilePage.on('pageerror', (error) => mobileErrors.push(error.message));
+  await mobilePage.goto(base, { waitUntil: 'domcontentloaded' });
+  await mobilePage.getByTestId('session-title').waitFor();
+  assert(
+    !(await mobilePage.getByTestId('session-sidebar').isVisible()),
+    'sidebar collapsed on phone',
+  );
+  const smallTargets = await mobilePage.evaluate(() =>
+    [...document.querySelectorAll('button, label.attach-button, select, input, textarea')]
+      .filter((el) => {
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return (
+          !el.classList.contains('file-input-hidden') &&
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          style.opacity !== '0' &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      })
+      .map((el) => ({
+        name: (
+          el.getAttribute('data-testid') ||
+          el.getAttribute('aria-label') ||
+          el.textContent ||
+          ''
+        )
+          .trim()
+          .slice(0, 40),
+        height: el.getBoundingClientRect().height,
+      }))
+      .filter((item) => item.height < 43),
+  );
+  assert(
+    smallTargets.length === 0,
+    `small touch targets ${JSON.stringify(smallTargets.slice(0, 12))}`,
+  );
+  await mobilePage.getByTestId('topbar-menu').click();
+  assert(await mobilePage.getByTestId('session-sidebar').isVisible(), 'mobile sidebar opens');
+  await mobilePage.screenshot({ path: path.join(artifacts, 'mobile-390-menu.png') });
+  await mobilePage.keyboard.press('Escape');
+  assert(!(await mobilePage.getByTestId('session-sidebar').isVisible()), 'mobile sidebar closes');
+  await mobilePage.getByTestId('topbar-inspector').click();
+  await mobilePage.getByTestId('inspector').waitFor();
+  await mobilePage.screenshot({ path: path.join(artifacts, 'mobile-390-inspector.png') });
+  await mobilePage.getByTestId('inspector-close').click();
+  const metrics = await mobilePage.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth,
+  }));
+  assert(metrics.scrollWidth <= metrics.innerWidth, `mobile overflow ${JSON.stringify(metrics)}`);
+  await mobilePage.screenshot({ path: path.join(artifacts, 'mobile-390.png') });
+  assert(mobileErrors.length === 0, `mobile console errors ${mobileErrors.join('; ')}`);
+  await mobileContext.close();
+  await reset('showcase');
 });
 
 await browser.close();
