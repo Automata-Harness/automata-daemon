@@ -37,7 +37,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "result": {"bye": True}})
         break
     current = mode()
-    if method in ("tool.call", "ui.control", "ui.action"):
+    if method in ("tool.call", "ui.control", "ui.action", "command.invoke", "hook.event"):
         if current == "hang":
             time.sleep(30)
             continue
@@ -54,6 +54,21 @@ for line in sys.stdin:
             "panes": [{"id": "pane", "title": "Pane"}],
             "controls": [{"id": "c", "label": "Control"}],
             "keybindings": [{"id": name + ".act", "label": "Act", "keys": ["alt+x"], "context": "global"}],
+            "commands": [{
+                "id": name + ".status",
+                "title": "Fixture status",
+                "description": "Run fixture status",
+                "contexts": ["global", "palette", "slash"],
+                "surfaces": ["web"],
+                "palette": True,
+                "slash": "/status",
+                "keys": ["alt+y"]
+            }],
+            "event_subscriptions": [{
+                "topic": "session.finished",
+                "filters": {},
+                "delivery": "ordered"
+            }]
         }})
     elif method == "tool.call":
         send({"jsonrpc": "2.0", "id": ident, "result": {
@@ -63,6 +78,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "result": {"version": 2, "label": name + " control", "styles": [], "themes": []}})
     elif method == "ui.action":
         send({"jsonrpc": "2.0", "id": ident, "result": {"ok": True, "effects": [{"type": "notify", "text": "acted"}]}})
+    elif method == "command.invoke":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"ok": True, "effects": [{"type": "notify", "text": "command acted"}]}})
+    elif method == "hook.event":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"observed": "session.finished", "accepted": True}})
     else:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -1, "message": "unknown"}})
 "#;
@@ -79,7 +98,7 @@ fn install_fixture(workspace: &std::path::Path) {
     }
     fs::write(
         directory.join("plugin.toml"),
-        "name = \"fixture\"\nversion = \"0.1.0\"\nentry = \"fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"tool:register\"]\n\n[ui.web]\ncapabilities = [\"ui:pane\", \"ui:control\", \"ui:keys\"]\n",
+        "name = \"fixture\"\nversion = \"0.1.0\"\nentry = \"fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"tool:register\", \"command:register\", \"hook:observe\"]\n\n[ui.web]\ncapabilities = [\"ui:pane\", \"ui:control\", \"ui:keys\"]\n",
     )
     .expect("manifest");
 }
@@ -91,6 +110,82 @@ fn status(runtime: &PluginRuntime, name: &str) -> String {
         .and_then(|item| item["status"].as_str())
         .unwrap_or("")
         .to_owned()
+}
+
+#[test]
+fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
+    let dir = automata_testkit::TempDir::new("web-plugin-hung-command").expect("temp dir");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    install_fixture(&workspace);
+    let state_root = workspace.join(".automata/state");
+    let runtime = Arc::new(PluginRuntime::load_with_options(
+        &workspace,
+        Some(&state_root),
+        150,
+        None,
+    ));
+    let commands = runtime.command_projections(PluginTarget::Web);
+    assert!(
+        commands
+            .iter()
+            .any(|command| command["id"] == "fixture.status")
+    );
+    let plugin_dir = workspace.join(".automata/plugins/fixture");
+    fs::write(plugin_dir.join("behavior"), "hang").expect("hang");
+    let caller = Arc::clone(&runtime);
+    let hanging = std::thread::spawn(move || {
+        caller.invoke_command_any(
+            PluginTarget::Web,
+            "fixture.status",
+            json!({"token": "sk-command-secret"}),
+        )
+    });
+    let started = Instant::now();
+    let mut max_read = Duration::ZERO;
+    for _ in 0..12 {
+        let read_start = Instant::now();
+        let projection = runtime.projection_json();
+        assert!(projection["plugins"].is_array());
+        let _ = runtime.surface_plugins(PluginTarget::Web);
+        let _ = runtime.command_projections(PluginTarget::Web);
+        max_read = max_read.max(read_start.elapsed());
+        std::thread::yield_now();
+    }
+    assert!(
+        max_read < Duration::from_millis(50),
+        "cached render/command reads stalled: {max_read:?}"
+    );
+    let error = hanging
+        .join()
+        .expect("caller thread")
+        .expect_err("hung command times out");
+    assert!(matches!(error, PluginError::Timeout(150)));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(runtime.metrics().timeouts >= 1);
+    let audit = runtime.audit_records();
+    assert!(audit.iter().any(|record| {
+        record.kind == "action"
+            && record.plugin.as_deref() == Some("fixture")
+            && record.decision == "timeout"
+    }));
+    let audit_json = serde_json::to_string(&audit).expect("audit json");
+    assert!(!audit_json.contains("sk-command-secret"));
+
+    fs::remove_file(plugin_dir.join("behavior")).expect("clear hang");
+    runtime.reload();
+    let effects = runtime
+        .invoke_command("fixture", PluginTarget::Web, "fixture.status", json!({}))
+        .expect("recovered command");
+    assert!(effects.iter().any(|effect| {
+        matches!(effect, automata_plugins::HostEffect::Notify { text } if text == "command acted")
+    }));
+    let _ = runtime
+        .dispatch_event("session.finished", json!({"status": "complete"}))
+        .expect("event dispatch")
+        .wait();
+    let projection = runtime.projection_json();
+    assert!(projection["audit"].is_array());
 }
 
 #[test]

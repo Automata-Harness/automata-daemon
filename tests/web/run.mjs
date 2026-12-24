@@ -232,6 +232,36 @@ await test('plugin control document patches appear in the shared snapshot', asyn
   assert(restore.ok, 'restore plugin document state');
 });
 
+await test('plugin commands run from slash, palette and keybinding with validated effects', async () => {
+  await fresh('showcase');
+  const input = page.getByTestId('composer-input');
+  await input.fill('/status');
+  await input.press('Enter');
+  await page.getByTestId('notice-toast').waitFor();
+  assert(
+    (await page.getByTestId('notice-toast').innerText()).includes('Go ui-panels plugin active'),
+    'slash command notify effect: ' + (await page.getByTestId('notice-toast').innerText()),
+  );
+  await page.getByTestId('topbar-palette').click();
+  await page.getByTestId('command-palette').waitFor();
+  await page.getByTestId('palette-input').fill('Show Go plugin status');
+  const paletteCommand = page.getByTestId('palette-item-ui-panels.status');
+  await paletteCommand.waitFor();
+  await paletteCommand.click();
+  await page.getByTestId('notice-toast').waitFor();
+  await page.evaluate(() => {
+    const input = document.querySelector('[data-testid="composer-input"]');
+    input?.focus();
+  });
+  await page.keyboard.press('Alt+y');
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="notice-toast"]')
+        ?.textContent?.includes('Go ui-panels plugin active') === true,
+  );
+});
+
 await test('no page overflow and math fits at desktop/tablet/narrow widths', async () => {
   for (const width of [1440, 1280, 1024, 768, 500, 390]) {
     await page.setViewportSize({ width, height: width <= 500 ? 844 : 800 });

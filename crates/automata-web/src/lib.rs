@@ -431,7 +431,10 @@ impl WebState {
             }
             snapshot["plugin_control"] = control;
         }
+        snapshot["plugin_projection_revision"] = json!(self.plugins.revision());
         snapshot["plugin_projections"] = self.plugins.projection_json();
+        snapshot["plugin_commands"] = json!(self.plugins.command_projections(surface));
+        snapshot["plugin_event_cursor"] = json!(self.plugins.event_cursor());
     }
 
     /// Cheap epoch and revision pair for polling clients without a snapshot.
@@ -591,6 +594,108 @@ impl WebState {
         Some(document)
     }
 
+    fn apply_plugin_effects(
+        &self,
+        effects: &[automata_plugins::HostEffect],
+        surface: automata_core::Surface,
+        depth: usize,
+    ) -> Result<(), ActionError> {
+        if depth > 2 {
+            return Err(ActionError::new(
+                "plugin_effect_loop",
+                "plugin command dispatch depth exceeded",
+            ));
+        }
+        for effect in effects {
+            match effect {
+                automata_plugins::HostEffect::ApplyStyle { style } => {
+                    let _ = self.plugins.ui_control(
+                        "ui-panels",
+                        surface,
+                        json!({"type": "apply", "style": style}),
+                    );
+                    if self.daemon.is_none() {
+                        lock(&self.inner).style = style.clone();
+                    }
+                }
+                automata_plugins::HostEffect::ApplyTheme { theme } => {
+                    let _ = self.plugins.ui_control(
+                        "ui-panels",
+                        surface,
+                        json!({"type": "apply", "theme": theme}),
+                    );
+                    if self.daemon.is_none() {
+                        lock(&self.inner).theme = theme.clone();
+                    }
+                }
+                automata_plugins::HostEffect::Notify { text } => {
+                    if self.daemon.is_none() {
+                        lock(&self.inner).plugins.push(
+                            json!({"name": "ui-panels", "state": "notice", "description": text}),
+                        );
+                    }
+                }
+                automata_plugins::HostEffect::DispatchCommand { command } => {
+                    let (_, nested) = self
+                        .plugins
+                        .invoke_command_any(surface, command, json!({"context": "effect"}))
+                        .map_err(|error| {
+                            ActionError::new("plugin_effect_failed", error.to_string())
+                        })?;
+                    self.apply_plugin_effects(&nested, surface, depth + 1)?;
+                }
+                automata_plugins::HostEffect::NewSession => {
+                    self.apply_sync_for(&json!({"type": "new_session"}), surface)?;
+                }
+                automata_plugins::HostEffect::SelectSession { session } => {
+                    self.apply_sync_for(
+                        &json!({"type": "select_session", "session": session}),
+                        surface,
+                    )?;
+                }
+                automata_plugins::HostEffect::Cancel => {
+                    self.apply_sync_for(&json!({"type": "cancel"}), surface)?;
+                }
+                automata_plugins::HostEffect::GoalAction {
+                    action,
+                    objective,
+                    evidence,
+                    tokens,
+                    turns,
+                } => {
+                    let mut request = json!({"type": "goal_action", "action": action});
+                    if let Some(objective) = objective {
+                        request["objective"] = json!(objective);
+                    }
+                    if let Some(evidence) = evidence {
+                        request["evidence"] = json!(evidence);
+                    }
+                    if let Some(tokens) = tokens {
+                        request["tokens"] = json!(tokens);
+                    }
+                    if let Some(turns) = turns {
+                        request["turns"] = json!(turns);
+                    }
+                    if let Some(daemon) = &self.daemon {
+                        daemon.apply(&request)?;
+                    } else {
+                        apply_scenario_goal(
+                            &mut lock(&self.inner).goal,
+                            action.as_str(),
+                            objective.as_deref(),
+                            evidence.as_deref(),
+                            *tokens,
+                            *turns,
+                        );
+                    }
+                }
+                automata_plugins::HostEffect::OpenPane { .. }
+                | automata_plugins::HostEffect::PaletteCommand { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     fn commit(&self) -> Value {
         let snapshot = {
             let mut state = lock(&self.inner);
@@ -637,6 +742,33 @@ impl WebState {
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
         let naming_template = self.session_naming_template(surface);
+        if kind == "plugin_command" {
+            let id = action.get("id").and_then(Value::as_str).unwrap_or("");
+            let context = action
+                .get("context")
+                .cloned()
+                .unwrap_or_else(|| json!({"context": "global"}));
+            let (plugin, effects) = match self.plugins.invoke_command_any(surface, id, context) {
+                Ok(result) => result,
+                Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
+                    return Err(ActionError::new("unsupported_plugin_command", message));
+                }
+                Err(error) => {
+                    return Err(ActionError::new("plugin_command_failed", error.to_string()));
+                }
+            };
+            self.apply_plugin_effects(&effects, surface, 0)?;
+            let mut snapshot = if self.daemon.is_some() {
+                self.snapshot_for_surface(surface)
+            } else {
+                let mut snapshot = self.commit();
+                self.attach_plugin_controls(&mut snapshot, surface);
+                snapshot
+            };
+            snapshot["plugin_effects"] = json!(effects);
+            snapshot["plugin_command"] = json!({"id": id, "plugin": plugin});
+            return Ok(snapshot);
+        }
         if kind == "plugin_control" {
             if self.plugins.control_target_on(surface, None).is_none() {
                 return Err(ActionError::new(
@@ -685,76 +817,7 @@ impl WebState {
                     return Err(ActionError::new("plugin_action_failed", error.to_string()));
                 }
             };
-            let mut goal_error = None;
-            for effect in &effects {
-                match effect {
-                    automata_plugins::HostEffect::ApplyStyle { style } => {
-                        let _ = self.plugins.ui_control(
-                            "ui-panels",
-                            surface,
-                            json!({"type": "apply", "style": style}),
-                        );
-                        if self.daemon.is_none() {
-                            lock(&self.inner).style = style.clone();
-                        }
-                    }
-                    automata_plugins::HostEffect::ApplyTheme { theme } => {
-                        let _ = self.plugins.ui_control(
-                            "ui-panels",
-                            surface,
-                            json!({"type": "apply", "theme": theme}),
-                        );
-                        if self.daemon.is_none() {
-                            lock(&self.inner).theme = theme.clone();
-                        }
-                    }
-                    automata_plugins::HostEffect::Notify { text } => {
-                        if self.daemon.is_none() {
-                            lock(&self.inner).plugins.push(json!({"name": "ui-panels", "state": "notice", "description": text}));
-                        }
-                    }
-                    automata_plugins::HostEffect::GoalAction {
-                        action,
-                        objective,
-                        evidence,
-                        tokens,
-                        turns,
-                    } => {
-                        let mut request = json!({"type": "goal_action", "action": action});
-                        if let Some(objective) = objective {
-                            request["objective"] = json!(objective);
-                        }
-                        if let Some(evidence) = evidence {
-                            request["evidence"] = json!(evidence);
-                        }
-                        if let Some(tokens) = tokens {
-                            request["tokens"] = json!(tokens);
-                        }
-                        if let Some(turns) = turns {
-                            request["turns"] = json!(turns);
-                        }
-                        if let Some(daemon) = &self.daemon {
-                            if let Err(error) = daemon.apply(&request) {
-                                goal_error = Some(error);
-                            }
-                        } else {
-                            apply_scenario_goal(
-                                &mut lock(&self.inner).goal,
-                                action.as_str(),
-                                objective.as_deref(),
-                                evidence.as_deref(),
-                                *tokens,
-                                *turns,
-                            );
-                        }
-                    }
-                    automata_plugins::HostEffect::OpenPane { .. }
-                    | automata_plugins::HostEffect::PaletteCommand { .. } => {}
-                }
-            }
-            if let Some(error) = goal_error {
-                return Err(error);
-            }
+            self.apply_plugin_effects(&effects, surface, 0)?;
             let mut snapshot = if self.daemon.is_some() {
                 self.snapshot_for_surface(surface)
             } else {
@@ -1196,7 +1259,7 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
-        if matches!(kind, "plugin_control" | "plugin_action") {
+        if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command") {
             return self.apply_sync_for(action, surface);
         }
         if kind == "provider_connect" {
@@ -3453,6 +3516,66 @@ mod tests {
     }
 
     #[test]
+    fn plugin_commands_run_from_palette_slash_and_keys_with_effects_and_audit() {
+        let workspace = automata_testkit::TempDir::new("web-plugin-commands").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = web.snapshot();
+        let commands = snapshot["plugin_commands"]
+            .as_array()
+            .expect("plugin commands projected");
+        let status = commands
+            .iter()
+            .find(|command| command["id"] == "ui-panels.status")
+            .expect("ui-panels status command");
+        assert_eq!(status["plugin"], "ui-panels");
+        assert_eq!(status["title"], "Show Go plugin status");
+        assert_eq!(status["palette"], true);
+        assert_eq!(status["slash"], "/status");
+        assert_eq!(status["keys"], json!(["alt+y"]));
+        assert_eq!(
+            status["contexts"],
+            json!(["global", "palette", "slash"]),
+            "command contexts are projected for palette/slash/key clients"
+        );
+        let result = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_command",
+                    "id": "ui-panels.status",
+                    "context": {"token": "sk-context-secret"},
+                }),
+                automata_core::Surface::Web,
+            )
+            .expect("plugin command action");
+        assert_eq!(result["plugin_command"]["id"], "ui-panels.status");
+        assert_eq!(result["plugin_command"]["plugin"], "ui-panels");
+        assert!(
+            result["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects.iter().any(|effect| {
+                    effect["type"] == "notify"
+                        && effect["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("ui-panels"))
+                })),
+            "validated notify effect returned: {}",
+            result["plugin_effects"]
+        );
+        let audit_json =
+            serde_json::to_string(&result["plugin_projections"]["audit"]).expect("audit json");
+        assert!(audit_json.contains("ui-panels.status"));
+        assert!(!audit_json.contains("sk-context-secret"));
+        let refused = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.missing"}),
+                automata_core::Surface::Web,
+            )
+            .expect_err("unknown command must be refused");
+        assert_eq!(refused.code, "unsupported_plugin_command");
+    }
+
+    #[test]
     fn plugin_targets_and_config_narrow_surfaces_and_refuse_cross_surface_actions() {
         let workspace = automata_testkit::TempDir::new("web-surfaces").expect("fixture dir");
         build_todo_plugin(workspace.path());
@@ -3544,10 +3667,16 @@ entry = "automata-plugin-ui-panels"
 manifest_version = 2
 
 [runtime]
-capabilities = ["tool:register", "hook:observe"]
+capabilities = ["tool:register", "hook:observe", "command:register"]
+
+[ui.tui]
+capabilities = ["ui:block"]
 
 [ui.web]
 capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
+
+[ui.gui]
+capabilities = ["ui:block"]
 "#,
         )
         .expect("write v2 manifest");
@@ -3613,6 +3742,30 @@ capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
             )
             .expect_err("tui surface has no ui-panels UI contribution");
         assert_eq!(refused.code, "unsupported_plugin_action");
+        let command = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                automata_core::Surface::Web,
+            )
+            .expect("web plugin command runs on web");
+        assert!(
+            command["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| !effects.is_empty())
+        );
+        let refused_command = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                automata_core::Surface::Web,
+            )
+            .and_then(|_| {
+                web.apply_sync_for(
+                    &json!({"type": "plugin_command", "id": "ui-panels.not-registered"}),
+                    automata_core::Surface::Web,
+                )
+            })
+            .expect_err("unknown command refused on web");
+        assert_eq!(refused_command.code, "unsupported_plugin_command");
     }
 
     #[test]

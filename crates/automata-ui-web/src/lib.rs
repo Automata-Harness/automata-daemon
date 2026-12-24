@@ -123,6 +123,26 @@ struct Snapshot {
     error: Option<String>,
     #[serde(default)]
     plugin_pane: Option<Value>,
+    #[serde(default)]
+    plugin_commands: Vec<PluginCommandInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct PluginCommandInfo {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    palette: bool,
+    #[serde(default)]
+    slash: Option<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    contexts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -352,6 +372,7 @@ struct AppState {
     density_compact: bool,
     draft: String,
     error: Option<String>,
+    notice: Option<String>,
     mobile_init: bool,
     connected: bool,
 }
@@ -373,6 +394,7 @@ impl Default for AppState {
             density_compact: false,
             draft: String::new(),
             error: None,
+            notice: None,
             mobile_init: false,
             connected: false,
         }
@@ -506,6 +528,11 @@ fn post_action(action: Value) {
     spawn_local(async move {
         match fetch_json(&window, "/api/action", Some(action)).await {
             Ok(value) => {
+                let effects = value
+                    .get("plugin_effects")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 if value.get("epoch").is_none() {
                     if let Some(error) = value.get("error").and_then(Value::as_str) {
                         with_app(|app| app.error = Some(error.to_owned()));
@@ -514,9 +541,13 @@ fn post_action(action: Value) {
                     if accept_snapshot(snapshot) {
                         with_app(|app| {
                             app.error = None;
-                            if action_type == "submit" {
-                                app.draft.clear();
+                            app.notice = None;
+                            if action_type == "submit" || action_type == "plugin_command" {
+                                if action_type == "submit" || app.draft.trim().starts_with('/') {
+                                    app.draft.clear();
+                                }
                             }
+                            apply_plugin_effects(app, &effects);
                         });
                     }
                 }
@@ -530,6 +561,35 @@ fn post_action(action: Value) {
         }
         draw(&window, &document);
     });
+}
+
+fn apply_plugin_effects(app: &mut AppState, effects: &[Value]) {
+    for effect in effects {
+        match effect.get("type").and_then(Value::as_str).unwrap_or("") {
+            "notify" => {
+                if let Some(text) = effect.get("text").and_then(Value::as_str) {
+                    app.notice = Some(text.to_owned());
+                }
+            }
+            "apply_style" => {
+                if let (Some(name), Some(snapshot)) = (
+                    effect.get("style").and_then(Value::as_str),
+                    app.snapshot.as_mut(),
+                ) {
+                    snapshot.style = name.to_owned();
+                }
+            }
+            "apply_theme" => {
+                if let (Some(name), Some(snapshot)) = (
+                    effect.get("theme").and_then(Value::as_str),
+                    app.snapshot.as_mut(),
+                ) {
+                    snapshot.theme = name.to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue> {
@@ -646,6 +706,10 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
 }
 
 fn handle_click(window: &Window, action: &str) {
+    if let Some(id) = action.strip_prefix("plugin-command:") {
+        post_action(json!({"type": "plugin_command", "id": id}));
+        return;
+    }
     if let Some(action) = action.strip_prefix("ui-action:") {
         match action {
             "new_session" => post_action(json!({"type": "new_session"})),
@@ -794,12 +858,7 @@ fn handle_click(window: &Window, action: &str) {
     }
     match action {
         "new-session" => post_action(json!({"type": "new_session"})),
-        "submit" => {
-            let draft = with_app(|app| app.draft.trim().to_owned());
-            if !draft.is_empty() {
-                post_action(json!({"type": "submit", "text": draft}));
-            }
-        }
+        "submit" => submit_composer_draft(),
         "cancel" => post_action(json!({"type": "cancel"})),
         "refresh" => post_action(json!({"type": "refresh"})),
         "toggle-sidebar" => {
@@ -847,6 +906,30 @@ fn handle_click(window: &Window, action: &str) {
             redraw(window);
         }
         _ => {}
+    }
+}
+
+fn submit_composer_draft() {
+    let draft = with_app(|app| app.draft.trim().to_owned());
+    if draft.is_empty() {
+        return;
+    }
+    let plugin_command = with_app(|app| {
+        app.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .plugin_commands
+                .iter()
+                .find(|command| {
+                    command.slash.as_deref() == Some(draft.as_str())
+                        && command.contexts.iter().any(|context| context == "slash")
+                })
+                .map(|command| command.id.clone())
+        })
+    });
+    if let Some(id) = plugin_command {
+        post_action(json!({"type": "plugin_command", "id": id}));
+    } else {
+        post_action(json!({"type": "submit", "text": draft}));
     }
 }
 
@@ -901,10 +984,7 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
             && !event.shift_key()
         {
             event.prevent_default();
-            let draft = with_app(|app| app.draft.trim().to_owned());
-            if !draft.is_empty() {
-                post_action(json!({"type": "submit", "text": draft}));
-            }
+            submit_composer_draft();
             return;
         }
     }
@@ -928,10 +1008,10 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
                 }
             }
             "Enter" => {
-                if let Some((command, _, _)) =
+                if let Some(command) =
                     commands.get(app.palette_index.min(commands.len().saturating_sub(1)))
                 {
-                    chosen = Some((*command).to_owned());
+                    chosen = Some(command.action.clone());
                     app.palette_open = false;
                     app.palette_query.clear();
                 }
@@ -939,16 +1019,93 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
             _ => {}
         });
         if let Some(command) = chosen {
-            handle_click(window, &format!("palette-cmd:{command}"));
+            handle_click(window, &command);
             return;
         }
         redraw(window);
+        return;
+    }
+    if let Some(command_id) = plugin_command_for_key(event, &key) {
+        event.prevent_default();
+        post_action(json!({"type": "plugin_command", "id": command_id}));
     }
 }
 
-fn filtered_commands() -> Vec<(&'static str, &'static str, &'static str)> {
+fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let lower = spec.to_lowercase();
+    let parts: Vec<&str> = lower.split('+').collect();
+    let Some((last, modifiers)) = parts.split_last() else {
+        return false;
+    };
+    let (mut spec_ctrl, mut spec_alt, mut spec_shift) = (false, false, false);
+    for modifier in modifiers {
+        match *modifier {
+            "ctrl" | "control" => spec_ctrl = true,
+            "alt" | "meta" => spec_alt = true,
+            "shift" => spec_shift = true,
+            _ => return false,
+        }
+    }
+    if spec_ctrl != ctrl || spec_alt != alt {
+        return false;
+    }
+    if last.len() > 1 && spec_shift != shift {
+        return false;
+    }
+    let key_lower = key.to_lowercase();
+    if last.len() == 1 {
+        key_lower == *last
+    } else {
+        match *last {
+            "esc" | "escape" => key_lower == "escape",
+            other => key_lower == other,
+        }
+    }
+}
+
+fn plugin_command_for_key(event: &KeyboardEvent, key: &str) -> Option<String> {
+    let ctrl = event.ctrl_key() || event.meta_key();
+    let alt = event.alt_key();
+    let shift = event.shift_key();
+    with_app(|app| {
+        app.snapshot
+            .as_ref()?
+            .plugin_commands
+            .iter()
+            .find_map(|command| {
+                let contexts_ok = command
+                    .contexts
+                    .iter()
+                    .any(|context| context == "global" || context == "conversation");
+                if !contexts_ok {
+                    return None;
+                }
+                command
+                    .keys
+                    .iter()
+                    .any(|spec| key_spec_matches(spec, key, ctrl, alt, shift))
+                    .then(|| command.id.clone())
+            })
+    })
+}
+
+#[derive(Debug, Clone)]
+struct PaletteCommand {
+    action: String,
+    testid: String,
+    label: String,
+    description: String,
+}
+
+fn filtered_commands() -> Vec<PaletteCommand> {
     let query = with_app(|app| app.palette_query.to_lowercase());
-    let commands = vec![
+    let plugin_commands = with_app(|app| {
+        app.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.plugin_commands.clone())
+            .unwrap_or_default()
+    });
+    let builtins = [
         ("new-session", "New session", "Create a fresh session"),
         (
             "toggle-inspector",
@@ -966,14 +1123,44 @@ fn filtered_commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ("stop", "Stop current run", "Cancel the active turn"),
         ("help", "Keyboard shortcuts", "Open help"),
     ];
-    commands
+    let mut commands: Vec<PaletteCommand> = builtins
         .into_iter()
-        .filter(|(_, label, description)| {
-            query.is_empty()
-                || label.to_lowercase().contains(&query)
-                || description.to_lowercase().contains(&query)
+        .map(|(id, label, description)| PaletteCommand {
+            action: format!("palette-cmd:{id}"),
+            testid: format!("palette-item-{id}"),
+            label: label.to_owned(),
+            description: description.to_owned(),
         })
-        .collect()
+        .collect();
+    for command in plugin_commands.into_iter().filter(|command| {
+        command.palette && command.contexts.iter().any(|context| context == "palette")
+    }) {
+        let mut description = command.description;
+        if let Some(slash) = command.slash.filter(|slash| !slash.is_empty()) {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(&format!("({slash})"));
+        }
+        if !command.keys.is_empty() {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(&format!("[{}]", command.keys.join(", ")));
+        }
+        commands.push(PaletteCommand {
+            action: format!("plugin-command:{}", command.id),
+            testid: format!("palette-item-{}", command.id),
+            label: format!("Plugin command: {}", command.title),
+            description,
+        });
+    }
+    commands.retain(|command| {
+        query.is_empty()
+            || command.label.to_lowercase().contains(&query)
+            || command.description.to_lowercase().contains(&query)
+    });
+    commands
 }
 
 fn redraw(window: &Window) {
@@ -1005,6 +1192,7 @@ fn draw(window: &Window, document: &Document) {
         density,
         draft,
         error,
+        notice,
         connected,
     ) = with_app(|app| {
         (
@@ -1020,6 +1208,7 @@ fn draw(window: &Window, document: &Document) {
             app.density_compact,
             app.draft.clone(),
             app.error.clone(),
+            app.notice.clone(),
             app.connected,
         )
     });
@@ -1078,6 +1267,12 @@ fn draw(window: &Window, document: &Document) {
     body_html.push_str("</div>");
     if let Some(error) = error.as_ref().or(snapshot.error.as_ref()) {
         body_html.push_str(&format!("<div class=\"error-banner\" role=\"alert\" data-testid=\"error-banner\"><span>{}</span><button class=\"icon-button\" data-act=\"dismiss-error\" data-testid=\"error-dismiss\" aria-label=\"Dismiss error\">×</button></div>", escape_html(error)));
+    }
+    if let Some(notice) = notice.as_ref() {
+        body_html.push_str(&format!(
+            "<div class=\"status-toast\" role=\"status\" data-testid=\"notice-toast\">{}</div>",
+            escape_html(notice)
+        ));
     }
     if snapshot.status == "permission" {
         body_html.push_str("<div class=\"status-toast\">Waiting for permission</div>");
@@ -2049,12 +2244,22 @@ fn render_plugins_panel(snapshot: &Snapshot) -> String {
 
 fn render_palette(query: &str, index: usize) -> String {
     let commands = filtered_commands();
-    let items = commands.iter().enumerate().map(|(item_index, (id, label, description))| {
-        let selected = if item_index == index { " selected" } else { "" };
-        format!("<button class=\"palette-item{selected}\" data-act=\"palette-cmd:{id}\" data-testid=\"palette-item-{id}\"><span class=\"palette-item-title\">{label}</span><span class=\"palette-item-desc\">{description}</span></button>")
-    }).collect::<String>();
+    let items = commands
+        .iter()
+        .enumerate()
+        .map(|(item_index, command)| {
+            let selected = if item_index == index { " selected" } else { "" };
+            format!(
+                r#"<button class="palette-item{selected}" data-act="{}" data-testid="{}"><span class="palette-item-title">{}</span><span class="palette-item-desc">{}</span></button>"#,
+                escape_html(&command.action),
+                escape_html(&command.testid),
+                escape_html(&command.label),
+                escape_html(&command.description),
+            )
+        })
+        .collect::<String>();
     format!(
-        "<div class=\"modal-layer\" role=\"presentation\"><div class=\"modal-backdrop\" data-act=\"close-palette\"></div><div class=\"command-palette\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Command palette\" data-testid=\"command-palette\"><div class=\"palette-search\"><span aria-hidden=\"true\">⌕</span><input data-testid=\"palette-input\" aria-label=\"Search commands\" placeholder=\"Search commands…\" value=\"{}\" autofocus /></div><div class=\"palette-list\">{items}</div><div class=\"palette-footer\">↑↓ navigate · Enter run · Esc close</div></div></div>",
+        r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="close-palette"></div><div class="command-palette" role="dialog" aria-modal="true" aria-label="Command palette" data-testid="command-palette"><div class="palette-search"><span aria-hidden="true">⌕</span><input data-testid="palette-input" aria-label="Search commands" placeholder="Search commands…" value="{}" autofocus /></div><div class="palette-list">{items}</div><div class="palette-footer">↑↓ navigate · Enter run · Esc close</div></div></div>"#,
         escape_html(query)
     )
 }
