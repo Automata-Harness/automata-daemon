@@ -263,4 +263,45 @@ mod tests {
         assert!(hub.grant_for(session, &request, 2_000).is_none());
         Ok(())
     }
+    #[test]
+    fn concurrent_permission_answers_accept_exactly_one_once_answer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Barrier};
+
+        let root = automata_testkit::TempDir::new("permission-hub-race")?;
+        let request = Request::parse("fs.write", "allowed.txt", root.path())?;
+        let hub = Arc::new(PermissionHub::new());
+        let session = SessionId::generate();
+        let ask = hub.open(
+            session,
+            request.action(),
+            request.resource().clone(),
+            60_000,
+        );
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let hub = Arc::clone(&hub);
+            let barrier = Arc::clone(&barrier);
+            let ask = ask.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                hub.answer(&ask, PermissionAnswer::AllowOnce, 1_000)
+            }));
+        }
+        let accepted: u32 = handles
+            .into_iter()
+            .map(|handle| u32::from(handle.join().expect("answer thread")))
+            .sum();
+        assert_eq!(accepted, 1, "one ask accepts exactly one answer");
+        assert!(
+            !hub.answer(&ask, PermissionAnswer::Deny, 1_100),
+            "a late duplicate answer is refused"
+        );
+        assert!(
+            hub.grant_for(session, &request, 1_200).is_none(),
+            "a once answer persists no session grant"
+        );
+        Ok(())
+    }
 }
