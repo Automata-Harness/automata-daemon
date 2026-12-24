@@ -3797,5 +3797,33 @@ capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
         );
         let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
         assert!(gui_snapshot.get("plugin_pane").is_none());
+        let web_effect = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action",
+                    "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Web,
+            )
+            .expect("web surface runs ui-panels action");
+        assert!(
+            web_effect["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+        let refused = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action",
+                    "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Tui,
+            )
+            .expect_err("tui surface has no ui-panels UI contribution");
+        assert_eq!(refused.code, "unsupported_plugin_action");
     }
 }
