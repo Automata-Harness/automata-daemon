@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Supervisor for the workspace daemon with restart backoff and health state.
 //!
 //! The supervisor starts the daemon as a child process, records a bounded

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! automata support: write a redacted diagnostics bundle.
 //!
 //! A bundle is a new directory with version, environment summary (names and

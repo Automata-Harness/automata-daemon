@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! automata update: report version and run an opt-in update check.
 //!
 //! No background download runs by default. The local command prints version,
