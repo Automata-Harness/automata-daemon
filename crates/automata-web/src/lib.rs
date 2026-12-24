@@ -3051,6 +3051,29 @@ pub fn test_state(step_ms: u64) -> WebState {
     WebState::new(step_ms)
 }
 
+/// Advertise the shared UI document intrinsics supported by the web backend.
+#[must_use]
+pub fn ui_document_capabilities() -> automata_ui::document::CapabilityReport {
+    automata_ui::document::SurfaceFeatures::new(automata_ui::document::UiSurface::Web)
+        .capability_report()
+}
+
+/// Parse and validate one shared UI document and resolve it for the web backend.
+///
+/// # Errors
+///
+/// Returns a named document diagnostic when the document is malformed.
+pub fn resolve_ui_document(
+    input: &str,
+    snapshot: &serde_json::Value,
+) -> Result<automata_ui::document::ResolvedDocument, automata_ui::document::DocumentError> {
+    let document = automata_ui::document::UiDocument::parse_str(input)?;
+    document.resolve(
+        snapshot,
+        &automata_ui::document::SurfaceFeatures::new(automata_ui::document::UiSurface::Web),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3631,27 +3654,4 @@ mod tests {
                     .any(|effect| effect["type"] == "apply_theme"))
         );
     }
-}
-
-/// Advertise the shared UI document intrinsics supported by the web backend.
-#[must_use]
-pub fn ui_document_capabilities() -> automata_ui::document::CapabilityReport {
-    automata_ui::document::SurfaceFeatures::new(automata_ui::document::UiSurface::Web)
-        .capability_report()
-}
-
-/// Parse and validate one shared UI document and resolve it for the web backend.
-///
-/// # Errors
-///
-/// Returns a named document diagnostic when the document is malformed.
-pub fn resolve_ui_document(
-    input: &str,
-    snapshot: &serde_json::Value,
-) -> Result<automata_ui::document::ResolvedDocument, automata_ui::document::DocumentError> {
-    let document = automata_ui::document::UiDocument::parse_str(input)?;
-    document.resolve(
-        snapshot,
-        &automata_ui::document::SurfaceFeatures::new(automata_ui::document::UiSurface::Web),
-    )
 }
