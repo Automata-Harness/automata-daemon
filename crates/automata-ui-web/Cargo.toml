@@ -42,7 +42,7 @@ web-sys = { version = "0.3.83", features = [
   "EventSource",
   "MessageEvent",
 ] }
-automata-ui = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "721e1828d98111dc13e27bfe1f953bdca1ca4fc1" }
+automata-ui = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "96fc218339f3333cf7f5622d3878dc954b9fcbb5" }
 
 [lints]
 workspace = true

@@ -229,7 +229,7 @@ const VERBS: &[Verb] = &[
     },
     Verb {
         name: "plugins",
-        summary: "build source Go plugins into the ignored cache (plugins build [name])",
+        summary: "list, show, validate, build or print Go plugin schema",
         later: None,
         run: Some(plugins_verb),
     },
@@ -363,9 +363,12 @@ fn permissions_verb(args: &[String]) -> ExitCode {
 }
 
 fn plugins_verb(args: &[String]) -> ExitCode {
-    if !matches!(args.first().map(String::as_str), Some("build")) {
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("build" | "list" | "show" | "validate" | "schema")
+    ) {
         output::err(&format!(
-            "automata plugins: use `automata plugins build [name]`\n\n{}",
+            "automata plugins: use `automata plugins list|show|validate|build [name]|schema`\n\n{}",
             extensions::USAGE
         ));
         return ExitCode::from(2);

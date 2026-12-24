@@ -39,7 +39,7 @@ usage: automata extensions <surface|migrate> <verb> [options]
 surfaces and verbs:
   skills  list|show <name>|validate
   tools   list|show <name>|validate
-  plugins list|show <name>|validate|build [name]
+  plugins list|show <name>|validate|build [name]|schema
   mcp     list|show <name>|validate
   migrate <legacy-skill-dir>
 
@@ -234,7 +234,7 @@ fn tools_command(args: &[String]) -> ExitCode {
 
 fn plugins_command(args: &[String]) -> ExitCode {
     let Some((verb, rest)) = args.split_first() else {
-        return usage_error("plugins needs a verb: list, show or validate");
+        return usage_error("plugins needs a verb: list, show, validate, build or schema");
     };
     let parsed = match parse_options(rest) {
         Ok(parsed) => parsed,
@@ -304,6 +304,13 @@ fn plugins_command(args: &[String]) -> ExitCode {
             exit_for(!catalog.refused().is_empty() || invalid)
         }
         "build" => plugins_build(&parsed.root, &parsed.positional),
+        "schema" => {
+            if !parsed.positional.is_empty() || surface.is_some() {
+                return usage_error("plugins schema takes no arguments");
+            }
+            output::out(&automata_plugins::schema::plugin_schema_json());
+            ExitCode::from(OK)
+        }
         other => usage_error(&format!("unknown plugins verb '{other}'")),
     }
 }

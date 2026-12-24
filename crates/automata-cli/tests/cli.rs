@@ -1546,3 +1546,95 @@ fn vault_show_prints_the_note_as_written() -> Result<(), Box<dyn std::error::Err
     );
     Ok(())
 }
+
+#[test]
+fn plugins_validate_cli_accepts_v2_manifest_and_refuses_unknown_capability()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("plugins-cli")?;
+    let root = dir.path().join("repo");
+    let home = dir.path().join("config-home");
+    let bundled = dir.path().join("bundled-empty");
+    std::fs::create_dir_all(root.join(".automata/plugins/valid"))?;
+    std::fs::create_dir_all(root.join(".automata/plugins/bad"))?;
+    std::fs::create_dir_all(home.join(".automata"))?;
+    std::fs::create_dir_all(&bundled)?;
+    std::fs::write(
+        root.join(".automata/plugins/valid/plugin.toml"),
+        "manifest_version = 2\nname = \"valid\"\nversion = \"0.1.0\"\nentry = \"valid\"\n\n[runtime]\ncapabilities = [\"command:register\", \"hook:observe\"]\n\n[ui.tui]\ncapabilities = [\"ui:pane\", \"ui:keys\"]\n",
+    )?;
+    std::fs::write(root.join(".automata/plugins/valid/valid"), "#!/bin/sh\n")?;
+    std::fs::write(
+        root.join(".automata/plugins/bad/plugin.toml"),
+        "manifest_version = 2\nname = \"bad\"\nversion = \"0.1.0\"\nentry = \"bad\"\n\n[runtime]\ncapabilities = [\"unknown:cap\"]\n",
+    )?;
+    std::fs::write(root.join(".automata/plugins/bad/bad"), "#!/bin/sh\n")?;
+
+    let run = |args: &[&str]| -> Result<Output, Box<dyn std::error::Error>> {
+        Ok(Command::new(BIN)
+            .args(args)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("AUTOMATA_BUNDLED_PLUGINS", &bundled)
+            .output()?)
+    };
+    let root_arg = root.to_string_lossy().into_owned();
+    let validate = run(&["plugins", "validate", "--root", &root_arg])?;
+    assert_eq!(code(&validate)?, 1, "{}", stderr(&validate));
+    let text = stdout(&validate);
+    assert!(
+        text.contains("ok\tvalid\tproject/plugins\ttargets=tui"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "runtime.capabilities contains unknown runtime capability \u{0060}unknown:cap\u{0060}"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("1 ok, 0 shadowed, 1 refused"), "{text}");
+
+    let list = run(&["plugins", "list", "--root", &root_arg])?;
+    assert_eq!(code(&list)?, 1, "{}", stderr(&list));
+    assert!(
+        stdout(&list).contains("valid\tproject\tproject/plugins"),
+        "{}",
+        stdout(&list)
+    );
+    assert!(stderr(&list).is_empty(), "{}", stderr(&list));
+
+    let show = run(&[
+        "plugins",
+        "show",
+        "valid",
+        "--root",
+        &root_arg,
+        "--surface",
+        "tui",
+    ])?;
+    assert_eq!(code(&show)?, 0, "{}", stderr(&show));
+    assert!(
+        stdout(&show).contains("capabilities: command:register, hook:observe, ui:pane, ui:keys"),
+        "{}",
+        stdout(&show)
+    );
+
+    let schema = run(&["plugins", "schema"])?;
+    assert_eq!(code(&schema)?, 0, "{}", stderr(&schema));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&schema))?;
+    assert_eq!(parsed["manifest_current"], 2);
+    assert_eq!(
+        parsed["runtime_capabilities"].as_array().map(Vec::len),
+        Some(6)
+    );
+
+    std::fs::remove_dir_all(root.join(".automata/plugins/bad"))?;
+    let clean = run(&["plugins", "validate", "--root", &root_arg])?;
+    assert_eq!(code(&clean)?, 0, "{}", stdout(&clean));
+    assert!(
+        stdout(&clean).contains("1 ok, 0 shadowed, 0 refused"),
+        "{}",
+        stdout(&clean)
+    );
+    Ok(())
+}
