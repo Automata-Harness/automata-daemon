@@ -2749,7 +2749,12 @@ fn mount_repl_mcp(
         .map_err(|error| RunError::Capability(format!("the MCP sandbox launcher: {error}")))?;
     let launcher = automata_mcp::Launcher::at(launcher_path)
         .map_err(|error| RunError::Capability(format!("the MCP sandbox launcher: {error}")))?;
+    let managed = automata_config::managed_policy_for_root(workspace.root())
+        .map_err(|error| RunError::Capability(format!("managed policy: {error}")))?;
     for server in catalog.list() {
+        if !managed.allows_mcp_server(server.name()) {
+            continue;
+        }
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
                 let command = server.command().ok_or_else(|| {

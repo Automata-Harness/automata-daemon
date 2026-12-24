@@ -1440,6 +1440,15 @@ fn run(invocation: &Invocation) -> ExitCode {
 /// test names a temporary file so it never reads or writes the operator's
 /// record.
 fn run_with_trust(invocation: &Invocation, trust_path: Option<&std::path::Path>) -> ExitCode {
+    run_with_layers(invocation, trust_path, None)
+}
+
+/// The same run with an explicit layer set (embedding and managed-policy tests).
+fn run_with_layers(
+    invocation: &Invocation,
+    trust_path: Option<&std::path::Path>,
+    layers: Option<Layers>,
+) -> ExitCode {
     let session = match session_id(&invocation.session) {
         Ok(session) => session,
         Err(error) => {
@@ -1453,7 +1462,8 @@ fn run_with_trust(invocation: &Invocation, trust_path: Option<&std::path::Path>)
     // One resolve, then the entry is passed down. Reading the layers again
     // inside `execute` would let the provider a run admits disagree with the
     // provider it calls.
-    let resolved = match resolve(&layers_for(invocation)) {
+    let layers = layers.unwrap_or_else(|| layers_for(invocation));
+    let resolved = match resolve(&layers) {
         Ok(resolved) => resolved,
         Err(error) => {
             output::err(&format!(
@@ -1470,6 +1480,36 @@ fn run_with_trust(invocation: &Invocation, trust_path: Option<&std::path::Path>)
         return ExitCode::from(2);
     }
     let config = resolved.config();
+    let managed = &config.managed;
+    let managed_label = resolved.managed_source().map_or_else(
+        || String::from("managed policy"),
+        |path| format!("managed policy {}", path.display()),
+    );
+    if !managed.allows_provider(&invocation.provider) {
+        let allowed = managed
+            .allowed_providers
+            .as_ref()
+            .map_or_else(String::new, |list| list.join(", "));
+        output::err(&format!(
+            "automata run: provider `{}` is refused by {managed_label}; allowed providers are [{allowed}]\n",
+            invocation.provider
+        ));
+        return ExitCode::from(2);
+    }
+    if managed.require_sandbox && std::env::var_os("AUTOMATA_SANDBOX_EXEC").is_some() {
+        output::err(&format!(
+            "automata run: {managed_label} requires the sandbox launcher; AUTOMATA_SANDBOX_EXEC override is refused\n"
+        ));
+        return ExitCode::from(2);
+    }
+    if managed.require_audit
+        && std::env::var_os("AUTOMATA_GUARDRAILS").is_some_and(|value| value == "off")
+    {
+        output::err(&format!(
+            "automata run: {managed_label} requires kernel audit logging; AUTOMATA_GUARDRAILS=off is refused\n"
+        ));
+        return ExitCode::from(2);
+    }
     let Some(entry) = config.providers.catalog.get(&invocation.provider) else {
         output::err(&format!(
             "automata run: {}\n",
@@ -1534,6 +1574,16 @@ fn run_with_trust(invocation: &Invocation, trust_path: Option<&std::path::Path>)
             return ExitCode::from(2);
         }
     };
+    if !managed.allows_model(&model) {
+        let allowed = managed
+            .allowed_models
+            .as_ref()
+            .map_or_else(String::new, |list| list.join(", "));
+        output::err(&format!(
+            "automata run: model `{model}` is refused by {managed_label}; allowed models are [{allowed}]\n"
+        ));
+        return ExitCode::from(2);
+    }
     let route = Route {
         admitted,
         entry: entry.clone(),
@@ -7713,6 +7763,67 @@ sys.stdin.read()\n";
         assert_eq!(vertex.name(), "authorization");
         assert_eq!(vertex.format("token-value"), "Bearer token-value");
         assert!(!format!("{vertex:?}").contains("token-value"));
+        Ok(())
+    }
+    #[test]
+    fn managed_policy_refuses_headless_provider_and_model_before_a_session() -> Fallible {
+        let root = automata_testkit::TempDir::new("run-managed-policy")?;
+        let marker = root.path().join(WORKSPACE_MARKER);
+        std::fs::create_dir_all(&marker)?;
+        std::fs::write(
+            marker.join("config.toml"),
+            "schema_version = 1\n\n[providers.catalog.mock]\nkind = \"mock\"\n\n[routing]\napproved = [\"mock\"]\n",
+        )?;
+        let managed = root.path().join("managed");
+        std::fs::create_dir_all(&managed)?;
+        let record = automata_testkit::TempDir::new("run-managed-trust")?;
+        let trust = record.path().join("trust.toml");
+        let mut gate = automata_config::TrustGate::new(root.path(), &trust)?;
+        for artifact in automata_config::inventory(root.path())? {
+            gate.accept(&artifact, "2026-01-01T00:00:00Z")?;
+        }
+        let root_text = root.path().to_string_lossy().into_owned();
+        let invocation = parse_args(&["say hi", "--provider", "mock", "--root", &root_text])?
+            .ok_or("the invocation must parse")?;
+        let layers = || {
+            automata_config::Layers::new()
+                .with_workspace(root.path().join(WORKSPACE_MARKER))
+                .with_managed(&managed)
+        };
+        std::fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallowed_providers = [\"other\"]\n",
+        )?;
+        assert_eq!(
+            run_with_layers(&invocation, Some(&trust), Some(layers())),
+            ExitCode::from(2),
+            "managed provider allowlist refuses the run"
+        );
+        assert!(
+            !root
+                .path()
+                .join(WORKSPACE_MARKER)
+                .join("sessions/headless/events.sqlite")
+                .exists(),
+            "managed refusal creates no session log"
+        );
+        std::fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallowed_providers = [\"mock\"]\nallowed_models = [\"other\"]\n",
+        )?;
+        assert_eq!(
+            run_with_layers(&invocation, Some(&trust), Some(layers())),
+            ExitCode::from(2),
+            "managed model allowlist refuses the run"
+        );
+        assert!(
+            !root
+                .path()
+                .join(WORKSPACE_MARKER)
+                .join("sessions/headless/events.sqlite")
+                .exists(),
+            "managed model refusal creates no session log"
+        );
         Ok(())
     }
 }

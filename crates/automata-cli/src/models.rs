@@ -854,6 +854,11 @@ fn open_endpoint(
     provider: &str,
 ) -> Result<DiscoveryEndpoint, String> {
     let config = resolved.config();
+    if !config.managed.allows_provider(provider) {
+        return Err(format!(
+            "provider `{provider}` is refused by managed policy; add it to managed.allowed_providers"
+        ));
+    }
     let entry = config
         .providers
         .catalog
@@ -1222,8 +1227,9 @@ pub fn discover_main(args: &[String]) -> ExitCode {
             }
         }
     }
+    declarations.retain(|declaration| resolved.config().managed.allows_model(&declaration.id));
     if declarations.is_empty() {
-        output::err("automata models discover: the endpoint returned no models\n");
+        output::err("automata models discover: the endpoint returned no allowed models\n");
         return ExitCode::from(1);
     }
     let now = unix_now();
@@ -1338,6 +1344,13 @@ pub fn probe_main(args: &[String]) -> ExitCode {
     let config = resolved.config();
     let mut failed = 0;
     for target in &targets {
+        if !resolved.config().managed.allows_model(target) {
+            output::err(&format!(
+                "automata models probe: {target}: model refused by managed policy; add it to managed.allowed_models\n"
+            ));
+            failed += 1;
+            continue;
+        }
         let mut declaration = match listed
             .iter()
             .find(|declaration| declaration.id == *target)
@@ -1885,6 +1898,32 @@ mod tests {
         assert!(!admitted);
         assert!(report.contains("approved        no"), "{report}");
         assert!(report.contains("routing.approved"), "{report}");
+        Ok(())
+    }
+    #[test]
+    fn managed_policy_refuses_provider_and_model_before_live_requests() -> Fallible {
+        let root = automata_testkit::TempDir::new("models-managed-policy")?;
+        configure(&root, "llama", "local", &["llama"])?;
+        let managed = root.path().join("managed");
+        std::fs::create_dir_all(&managed)?;
+        std::fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallowed_providers = [\"other\"]\n",
+        )?;
+        let layers = automata_config::Layers::discover(root.path(), None).with_managed(&managed);
+        let resolved = automata_config::resolve(&layers)?;
+        let error = super::open_endpoint(&resolved, "llama")
+            .err()
+            .ok_or("managed provider allowlist must refuse discovery/probe")?;
+        assert!(error.contains("managed policy"), "{error}");
+        std::fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallowed_providers = [\"llama\"]\nallowed_models = [\"m2\"]\n",
+        )?;
+        let resolved = automata_config::resolve(&layers)?;
+        assert!(super::open_endpoint(&resolved, "llama").is_ok());
+        assert!(!resolved.config().managed.allows_model("m1"));
+        assert!(resolved.config().managed.allows_model("m2"));
         Ok(())
     }
 }

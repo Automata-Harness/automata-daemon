@@ -277,7 +277,7 @@ fn scope_name(layer: &automata_config::PermissionLayer, layers: &Layers) -> Stri
 
 fn scope_for_layer(layer: &automata_config::PermissionLayer, layers: &Layers) -> Scope {
     match &layer.origin {
-        Origin::Builtin => Scope::Global,
+        Origin::Builtin | Origin::Managed(_) => Scope::Global,
         Origin::SessionFlag { .. } => Scope::Session,
         Origin::File(path) => {
             if let Some(project) = layers.project_dir()

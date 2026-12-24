@@ -3430,7 +3430,7 @@ impl Registry {
     fn overrides_workspace(&self, origin: &Origin) -> bool {
         match origin {
             Origin::Builtin => false,
-            Origin::SessionFlag { .. } => true,
+            Origin::Managed(_) | Origin::SessionFlag { .. } => true,
             Origin::File(path) => self
                 .layers
                 .project_dir()
@@ -4421,6 +4421,15 @@ impl Backend for Registry {
             session_model,
             allow_ask,
         ) = prompt_identity(&self.sessions, params.session)?;
+        let resolved = self.resolved()?;
+        let selected_model = session_model.clone().unwrap_or_else(|| self.model.clone());
+        if !resolved.config().managed.allows_model(&selected_model) {
+            return Err(Refusal::permission_denied(
+                "model.call",
+                &selected_model,
+                "model is refused by managed policy; add it to managed.allowed_models",
+            ));
+        }
         if self.control_for(params.session).paused() {
             return Err(Refusal::invalid_request(
                 "the harness is paused; resume it before sending a prompt",
@@ -4686,6 +4695,7 @@ impl Backend for Registry {
         let resolved = self.resolved()?;
         let config = resolved.config();
         let routing = &config.routing;
+        let managed = &config.managed;
         let current = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone())
@@ -4713,6 +4723,18 @@ impl Backend for Registry {
                     "model `{requested}` is not in routing.models"
                 )));
             };
+            let allowed = managed.allows_model(&key)
+                || target
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| managed.allows_model(model));
+            if !allowed {
+                return Err(Refusal::permission_denied(
+                    "model.call",
+                    &key,
+                    "model is refused by managed policy; add it to managed.allowed_models",
+                ));
+            }
             if let (Some(serving), Some(target_provider)) = (&current_provider, &target.provider)
                 && serving != target_provider
             {
@@ -10704,6 +10726,18 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+/// The MCP servers visible after the managed server allowlist.
+fn managed_mcp_servers<'a>(
+    catalog: &'a automata_repl_mcp::Config,
+    managed: &automata_config::EffectiveManaged,
+) -> Vec<&'a automata_repl_mcp::Server> {
+    catalog
+        .list()
+        .into_iter()
+        .filter(|server| managed.allows_mcp_server(server.name()))
+        .collect()
+}
+
 fn mount_repl_mcp(mcp: &automata_tools::mcp::Mcp, workspace: &Workspace) -> Result<(), String> {
     check_repl_tool_trust(workspace)?;
     let catalog = automata_repl_mcp::Config::load(&automata_repl_mcp::Discovery::for_workspace(
@@ -10713,12 +10747,15 @@ fn mount_repl_mcp(mcp: &automata_tools::mcp::Mcp, workspace: &Workspace) -> Resu
         eprintln!("automatad: repl-mcp declaration refused: {error}");
         mcp_lifecycle(workspace, "config", "config", "refused", &error.to_string());
     }
-    if catalog.list().is_empty() {
+    let managed = automata_config::managed_policy_for_root(workspace.root())
+        .map_err(|error| format!("managed policy: {error}"))?;
+    let servers = managed_mcp_servers(&catalog, &managed);
+    if servers.is_empty() {
         return Ok(());
     }
     let launcher_path = automata_sandbox::launcher::path()?;
     let launcher = automata_mcp::Launcher::at(launcher_path)?;
-    for server in catalog.list() {
+    for server in servers {
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
                 let command = server
@@ -27924,6 +27961,76 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         assert_eq!(finished.items.len(), 0);
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
+        Ok(())
+    }
+    #[test]
+    fn managed_policy_blocks_model_and_filters_mcp_servers() -> Result<(), Box<dyn Error>> {
+        struct Silent;
+        impl Publisher for Silent {
+            fn publish(&self, _event: PendingEvent) -> Result<u64, automata_proto::error::Refusal> {
+                Ok(0)
+            }
+            fn head(&self) -> u64 {
+                0
+            }
+        }
+        let root = automata_testkit::TempDir::new("managed-turn")?;
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(WORKSPACE_MARKER))?;
+        std::fs::write(
+            workspace.join(WORKSPACE_MARKER).join("config.toml"),
+            "schema_version = 1\n\n[mcp.servers.allowed]\ntransport = \"stdio\"\ncommand = \"notes\"\n\n[mcp.servers.blocked]\ntransport = \"stdio\"\ncommand = \"other\"\n",
+        )?;
+        let managed = root.path().join("managed");
+        std::fs::create_dir_all(&managed)?;
+        std::fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallowed_models = [\"allowed-model\"]\nallowed_mcp_servers = [\"allowed\"]\n",
+        )?;
+        let layers = automata_config::Layers::discover(&workspace, None).with_managed(&managed);
+        let registry = Registry::with_layers(Arc::new(NoKernels), &workspace, layers.clone());
+        let ctx = CallContext {
+            events: Arc::new(Silent),
+            client: None,
+        };
+        let created = Backend::session_create(
+            &registry,
+            &ctx,
+            SessionCreate {
+                title: None,
+                agent: None,
+            },
+        )?;
+        let refusal = Backend::session_prompt(
+            &registry,
+            &ctx,
+            SessionPrompt {
+                session: created.session,
+                text: String::from("hello"),
+            },
+        )
+        .err()
+        .ok_or("managed model allowlist must refuse the prompt")?;
+        assert_eq!(refusal.code, automata_proto::error::Code::PermissionDenied);
+        assert!(
+            refusal.message.contains("managed policy"),
+            "{}",
+            refusal.message
+        );
+        assert!(lock(&registry.runs).is_empty(), "no run may be minted");
+        let resolved = resolve(&layers)?;
+        let catalog = automata_repl_mcp::Config::load(
+            &automata_repl_mcp::Discovery::for_workspace(&workspace),
+        );
+        let names: Vec<&str> = managed_mcp_servers(&catalog, &resolved.config().managed)
+            .iter()
+            .map(|server| server.name())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["allowed"],
+            "only the managed MCP allowlist mounts"
+        );
         Ok(())
     }
 }

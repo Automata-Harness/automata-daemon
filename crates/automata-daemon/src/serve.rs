@@ -179,6 +179,11 @@ pub enum ServeError {
         /// The record's refusal, which names the file.
         message: String,
     },
+    /// Organization-managed policy refused a daemon option.
+    Policy {
+        /// The actionable reason.
+        message: String,
+    },
     /// `workspace.state_dir` carries a `~` this build cannot expand: no home
     /// directory is known, or the form is `~user`, which is not supported.
     Unexpandable {
@@ -281,6 +286,7 @@ impl std::fmt::Display for ServeError {
             ServeError::Trust { message } => {
                 write!(f, "cannot check the workspace's trust record: {message}")
             }
+            ServeError::Policy { message } => write!(f, "managed policy refused start: {message}"),
             ServeError::Unexpandable { value } => write!(
                 f,
                 "`{value}` starts with `~`, which this build expands only as `~/...` with a \
@@ -347,7 +353,8 @@ impl std::error::Error for ServeError {
             | ServeError::SharedDirectory { .. }
             | ServeError::SocketPathTooLong { .. }
             | ServeError::Untrusted { .. }
-            | ServeError::Trust { .. } => None,
+            | ServeError::Trust { .. }
+            | ServeError::Policy { .. } => None,
         }
     }
 }
@@ -530,6 +537,9 @@ fn start_with_trust(
     // second `discover` call would be a second answer to "which layer is this".
     let layers = Layers::discover(root, None);
     let resolved = resolve(&layers).map_err(|source| ServeError::Config { source })?;
+    if let Some(message) = managed_start_refusal(resolved.config(), &ask_policy) {
+        return Err(ServeError::Policy { message });
+    }
     for warning in resolved.warnings() {
         eprintln!("automatad: warning: {warning}");
     }
@@ -655,6 +665,32 @@ impl Transport for MockTransport {
     }
 }
 
+/// The managed-policy refusal for one daemon start, when one applies.
+fn managed_start_refusal(
+    config: &automata_config::Effective,
+    ask_policy: &AskPolicy,
+) -> Option<String> {
+    let managed = &config.managed;
+    if !managed.allow_bypass && matches!(ask_policy, AskPolicy::Operator(_)) {
+        return Some(String::from(
+            "operator auto-answer (--answer) is disabled by managed.allow_bypass = false; use --headless or wait mode",
+        ));
+    }
+    if managed.require_sandbox && std::env::var_os("AUTOMATA_SANDBOX_EXEC").is_some() {
+        return Some(String::from(
+            "managed.require_sandbox refuses the AUTOMATA_SANDBOX_EXEC launcher override",
+        ));
+    }
+    if managed.require_audit
+        && std::env::var_os("AUTOMATA_GUARDRAILS").is_some_and(|value| value == "off")
+    {
+        return Some(String::from(
+            "managed.require_audit refuses AUTOMATA_GUARDRAILS=off",
+        ));
+    }
+    None
+}
+
 /// The provider a served session runs against, or the sentence saying why none.
 ///
 /// This is the seam R2.15 was meant to close and did not: the transport landed
@@ -682,6 +718,10 @@ fn served_provider(
     // `[routing.approved]` is the owner's fallback order, so the first entry
     // that admits is the provider a run would pick first.
     for name in &resolved.routing.approved {
+        if !resolved.managed.allows_provider(name) {
+            eprintln!("automatad: provider {name} is refused by managed policy");
+            continue;
+        }
         // A provider declared by the checkout is an endpoint change: it may
         // receive a global credential, so it stays out until the trust record
         // accepts its current bytes. A global or built-in provider has no
@@ -716,6 +756,12 @@ fn served_provider(
                 .filter(|model| !model.is_empty())
                 .unwrap_or(MOCK_MODEL)
                 .to_owned();
+            if !resolved.managed.allows_model(&model) {
+                eprintln!(
+                    "automatad: model {model} for provider {name} is refused by managed policy"
+                );
+                continue;
+            }
             let provider = Routed::new(&admitted, MockTransport, MOCK_BASE_URL, &model);
             return Some((Arc::new(provider), model));
         }
@@ -729,6 +775,10 @@ fn served_provider(
             eprintln!("automatad: provider {name} names no default_model; trying the next one");
             continue;
         };
+        if !resolved.managed.allows_model(model) {
+            eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
+            continue;
+        }
         let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.is_empty()) else {
             eprintln!("automatad: provider {name} names no base_url; trying the next one");
             continue;
@@ -1298,6 +1348,100 @@ mod tests {
         SOCKET_BASE, SOCKET_LIMIT, SocketClient, cleanup, config_registry, connect, drain, hello,
         listen, refusal_code, registry, registry_with_layers, scratch, socket_in, subscribe,
     };
+
+    #[test]
+    fn managed_policy_blocks_disallowed_provider_and_model() -> Result<(), Box<dyn Error>> {
+        let directory = scratch("managed-served-provider")?;
+        settings_file(
+            &directory,
+            "config.toml",
+            "schema_version = 1\n\n\
+             [providers.catalog.mock]\nkind = \"mock\"\n\
+             default_model = \"m1\"\n\n\
+             [routing]\napproved = [\"mock\"]\n",
+        )?;
+        let managed = directory.join("managed");
+        fs::create_dir_all(&managed)?;
+        let state = directory.join(WORKSPACE_MARKER).join("state");
+        fs::create_dir_all(&state)?;
+        let trust = automata_testkit::TempDir::new("managed-served-trust")?;
+        let trust_path = trust.path().join("trust.toml");
+        let mut gate = automata_config::TrustGate::new(&directory, &trust_path)?;
+        for artifact in automata_config::inventory(&directory)? {
+            gate.accept(&artifact, "2026-01-01T00:00:00Z")?;
+        }
+        let resolve_with = |text: &str| -> Result<automata_config::Resolved, Box<dyn Error>> {
+            fs::write(managed.join("config.toml"), text)?;
+            let layers = Layers::discover(&directory, None).with_managed(&managed);
+            Ok(resolve(&layers)?)
+        };
+        let denied_provider = resolve_with("[managed]\nallowed_providers = [\"other\"]\n")?;
+        assert!(
+            served_provider(
+                &directory,
+                Some(&trust_path),
+                denied_provider.config(),
+                &state,
+                &Broker::new(),
+            )
+            .is_none(),
+            "managed allowed_providers must block the workspace catalogue"
+        );
+        let denied_model =
+            resolve_with("[managed]\nallowed_providers = [\"mock\"]\nallowed_models = [\"m2\"]\n")?;
+        assert!(
+            served_provider(
+                &directory,
+                Some(&trust_path),
+                denied_model.config(),
+                &state,
+                &Broker::new(),
+            )
+            .is_none(),
+            "managed allowed_models must block the provider default model"
+        );
+        let allowed =
+            resolve_with("[managed]\nallowed_providers = [\"mock\"]\nallowed_models = [\"m1\"]\n")?;
+        let (provider, model) = served_provider(
+            &directory,
+            Some(&trust_path),
+            allowed.config(),
+            &state,
+            &Broker::new(),
+        )
+        .ok_or("managed policy must admit the allowed provider and model")?;
+        assert_eq!(model, "m1");
+        assert!(
+            provider.capabilities(&model).is_ok(),
+            "the allowed provider answers capabilities"
+        );
+        cleanup(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_policy_refuses_operator_auto_answer_bypass() -> Result<(), Box<dyn Error>> {
+        let directory = scratch("managed-bypass")?;
+        settings_file(&directory, "config.toml", "schema_version = 1\n")?;
+        let managed = directory.join("managed");
+        fs::create_dir_all(&managed)?;
+        fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallow_bypass = false\n",
+        )?;
+        let layers = Layers::discover(&directory, None).with_managed(&managed);
+        let resolved = resolve(&layers)?;
+        let refusal =
+            managed_start_refusal(resolved.config(), &AskPolicy::Operator(String::from("yes")))
+                .ok_or("managed allow_bypass = false must refuse --answer")?;
+        assert!(refusal.contains("allow_bypass"), "{refusal}");
+        assert!(
+            managed_start_refusal(resolved.config(), &AskPolicy::Wait).is_none(),
+            "wait mode is not a bypass"
+        );
+        cleanup(&directory);
+        Ok(())
+    }
 
     #[test]
     fn the_served_registry_admits_a_provider_so_a_prompt_is_not_refused_by_name()
