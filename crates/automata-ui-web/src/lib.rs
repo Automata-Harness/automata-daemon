@@ -73,6 +73,9 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use automata_ui::ThemeCatalog;
+use automata_ui::custom_pane::{
+    CustomPaneSpec, PanePrimitive, PaneRender, parse_custom_pane, sandbox_html_document,
+};
 use automata_ui::document::{
     ActionId, Intrinsic, ResolvedItem, ResolvedNode, Scalar, SurfaceFeatures, UiDocument, UiSurface,
 };
@@ -2255,6 +2258,103 @@ fn render_run_panel(snapshot: &Snapshot) -> String {
     )
 }
 
+fn custom_pane_actions_html(spec: &CustomPaneSpec) -> String {
+    if spec.actions.is_empty() {
+        return String::new();
+    }
+    let nodes: String = spec
+        .actions
+        .iter()
+        .map(|action| {
+            format!(
+                r#"<button type="button" class="custom-pane-action" data-pane-action="{action}" data-custom-pane="{pane}" aria-label="{action}">{action}</button>"#,
+                action = escape_html(action),
+                pane = escape_html(&spec.id),
+            )
+        })
+        .collect();
+    format!(
+        r#"<div class="custom-pane-actions" role="toolbar" aria-label="Pane actions">{nodes}</div>"#
+    )
+}
+
+fn render_custom_pane_scene(spec: &CustomPaneSpec, primitives: &[PanePrimitive]) -> String {
+    let mut body = String::new();
+    for primitive in primitives {
+        match primitive {
+            PanePrimitive::Text { x, y, text } => body.push_str(&format!(
+                r#"<text x="{x}" y="{y}" font-size="1.4" fill="currentColor">{}</text>"#,
+                escape_html(text)
+            )),
+            PanePrimitive::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => body.push_str(&format!(
+                r#"<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="currentColor" fill-opacity="0.12" stroke="currentColor"/>"#
+            )),
+            PanePrimitive::Line { x1, y1, x2, y2 } => body.push_str(&format!(
+                r#"<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="currentColor"/>"#
+            )),
+        }
+    }
+    format!(
+        r#"<figure class="custom-pane custom-pane-scene" data-custom-pane="{id}" data-pane-kind="scene" role="figure" aria-label="{title}"><figcaption>{title}</figcaption><svg role="img" aria-label="{title}" viewBox="0 0 {w} {h}" width="{w}" height="{h}">{body}</svg>{actions}</figure>"#,
+        id = escape_html(&spec.id),
+        title = escape_html(&spec.title),
+        w = spec.max_width,
+        h = spec.max_height,
+        actions = custom_pane_actions_html(spec),
+    )
+}
+
+fn render_custom_pane_web(raw: &Value) -> String {
+    let spec = match parse_custom_pane(raw) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return format!(
+                r#"<div class="custom-pane custom-pane-fallback" role="note" data-custom-pane-error="{code}">Custom pane unavailable: {code}</div>"#,
+                code = error.code(),
+            );
+        }
+    };
+    if !spec.supports(UiSurface::Web) {
+        return format!(
+            r#"<div class="custom-pane custom-pane-fallback" role="note" data-custom-pane="{id}" data-pane-kind="fallback">{fallback}</div>"#,
+            id = escape_html(&spec.id),
+            fallback = escape_html(spec.fallback_text()),
+        );
+    }
+    match &spec.render {
+        PaneRender::Canvas(canvas) => {
+            let rows: String = canvas
+                .rows
+                .iter()
+                .map(|row| escape_html(row))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                r#"<figure class="custom-pane custom-pane-canvas" data-custom-pane="{id}" data-pane-kind="canvas" role="img" aria-label="{title}"><figcaption>{title}</figcaption><pre aria-hidden="true">{rows}</pre>{actions}</figure>"#,
+                id = escape_html(&spec.id),
+                title = escape_html(&spec.title),
+                actions = custom_pane_actions_html(&spec),
+            )
+        }
+        PaneRender::Scene(scene) => render_custom_pane_scene(&spec, &scene.primitives),
+        PaneRender::Html(html) => {
+            let document = sandbox_html_document(&html.html);
+            format!(
+                r#"<figure class="custom-pane custom-pane-sandbox-wrap" data-custom-pane="{id}" data-pane-kind="sandbox"><figcaption>{title}</figcaption><iframe class="custom-pane custom-pane-sandbox" data-custom-pane="{id}" title="{title}" sandbox="" csp="default-src 'none'; style-src 'unsafe-inline'; img-src data:" referrerpolicy="no-referrer" srcdoc="{srcdoc}"></iframe>{actions}</figure>"#,
+                id = escape_html(&spec.id),
+                title = escape_html(&spec.title),
+                srcdoc = escape_html(&document),
+                actions = custom_pane_actions_html(&spec),
+            )
+        }
+    }
+}
+
 fn render_plugins_panel(snapshot: &Snapshot) -> String {
     let plugins = snapshot.plugins.iter().map(|plugin| {
         format!("<div class=\"plugin-row\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>", escape_html(&plugin.state), escape_html(&plugin.name), escape_html(&plugin.description))
@@ -2278,6 +2378,9 @@ fn render_plugins_panel(snapshot: &Snapshot) -> String {
                         escape_html(text)
                     ));
                 }
+            }
+            if let Some(custom) = pane.get("custom_pane") {
+                html.push_str(&render_custom_pane_web(custom));
             }
             html.push_str("</div>");
             html
@@ -2743,5 +2846,131 @@ mod tests {
         assert!(html.contains("Suggestions"), "{html}");
         assert!(!html.contains("Questions"), "{html}");
         assert!(!html.contains("{\"summary\""), "{html}");
+    }
+    #[test]
+    fn custom_pane_renders_canvas_scene_sandbox_and_fallbacks_safely() {
+        let mut snapshot = document_snapshot(None);
+        snapshot.plugin_pane = Some(json!({
+            "custom_pane": {
+                "schema_version": 1,
+                "id": "sample.chart",
+                "title": "Activity <chart>",
+                "targets": ["web"],
+                "actions": ["focus", "toggle"],
+                "update_rate_hz": 5,
+                "max_width": 24,
+                "max_height": 10,
+                "fallback": "Chart fallback",
+                "render": {"kind": "canvas", "width": 8, "height": 2, "rows": ["  ▃  ▅  ", "<script>"]}
+            }
+        }));
+        let html = super::render_plugins_panel(&snapshot);
+        assert!(
+            html.contains(r#"data-custom-pane="sample.chart""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"data-pane-kind="canvas""#), "{html}");
+        assert!(html.contains("Activity &lt;chart&gt;"), "{html}");
+        assert!(!html.contains("<script>"), "canvas HTML escaped: {html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(html.contains(r#"data-pane-action="focus""#), "{html}");
+        assert!(html.contains(r#"data-pane-action="toggle""#), "{html}");
+
+        snapshot.plugin_pane = Some(json!({
+            "custom_pane": {
+                "schema_version": 1,
+                "id": "sample.scene",
+                "title": "Scene pane",
+                "targets": ["web"],
+                "fallback": "Scene fallback",
+                "max_width": 16,
+                "max_height": 6,
+                "render": {"kind": "scene", "primitives": [
+                    {"kind": "rect", "x": 0, "y": 0, "width": 6, "height": 3},
+                    {"kind": "text", "x": 1, "y": 1, "text": "75% chart"}
+                ]}
+            }
+        }));
+        let html = super::render_plugins_panel(&snapshot);
+        assert!(html.contains(r#"data-pane-kind="scene""#), "{html}");
+        assert!(html.contains("75% chart"), "{html}");
+        assert!(html.contains("<svg"), "{html}");
+
+        snapshot.plugin_pane = Some(json!({
+            "custom_pane": {
+                "schema_version": 1,
+                "id": "sample.html",
+                "title": "Static diagram",
+                "targets": ["web"],
+                "actions": ["focus"],
+                "fallback": "Diagram fallback",
+                "render": {"kind": "html", "html": "<div class=\"diagram\"><svg viewBox=\"0 0 40 20\"><rect x=\"1\" y=\"1\" width=\"8\" height=\"8\" fill=\"#4488aa\"/></svg></div>"}
+            }
+        }));
+        let html = super::render_plugins_panel(&snapshot);
+        assert!(html.contains(r#"sandbox="""#), "{html}");
+        assert!(html.contains("srcdoc="), "{html}");
+        assert!(
+            html.to_ascii_lowercase()
+                .contains("content-security-policy")
+        );
+        assert!(html.contains("sandbox=\"\""), "{html}");
+        assert!(html.contains("referrerpolicy=\"no-referrer\""), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+
+        for (id, render, code) in [
+            (
+                "html-script",
+                json!({"kind": "html", "html": "<script>alert(1)</script>"}),
+                "pane.forbidden_html",
+            ),
+            (
+                "html-fetch",
+                json!({"kind": "html", "html": "<div style=\"background:url(https://evil.test/x)\">x</div>"}),
+                "pane.forbidden_html",
+            ),
+            (
+                "html-big",
+                json!({"kind": "html", "html": format!("<div>{}</div>", "x".repeat(20_000))}),
+                "pane.oversized",
+            ),
+            (
+                "bad-kind",
+                json!({"kind": "script", "body": "x"}),
+                "pane.invalid_schema",
+            ),
+        ] {
+            snapshot.plugin_pane = Some(json!({
+                "custom_pane": {
+                    "schema_version": 1,
+                    "id": id,
+                    "title": "Bad",
+                    "targets": ["web"],
+                    "fallback": "Fallback",
+                    "render": render
+                }
+            }));
+            let html = super::render_plugins_panel(&snapshot);
+            assert!(
+                html.contains(&format!(r#"data-custom-pane-error="{code}""#)),
+                "{id}: {html}"
+            );
+            assert!(!html.contains("<script>"), "{id}: {html}");
+            assert!(!html.contains("https://evil.test"), "{id}: {html}");
+        }
+
+        snapshot.plugin_pane = Some(json!({
+            "custom_pane": {
+                "schema_version": 1,
+                "id": "sample.web",
+                "title": "Web only",
+                "targets": ["tui", "gui"],
+                "fallback": "No web view",
+                "render": {"kind": "scene", "primitives": []}
+            }
+        }));
+        let html = super::render_plugins_panel(&snapshot);
+        assert!(html.contains(r#"data-pane-kind="fallback""#), "{html}");
+        assert!(html.contains("No web view"), "{html}");
     }
 }
