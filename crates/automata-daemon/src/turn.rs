@@ -6098,7 +6098,7 @@ impl Backend for Registry {
                     .default_model
                     .clone()
                     .unwrap_or_else(|| "-".to_owned()),
-                key: crate::key_presence::presence(&self.secrets, name),
+                key: crate::key_presence::presence_with_entry(&self.secrets, name, Some(entry)),
             })
             .collect();
         let mut notes = Vec::new();

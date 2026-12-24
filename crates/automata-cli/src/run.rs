@@ -1242,6 +1242,12 @@ pub fn credential_entry(
     entry: Option<&automata_config::ProviderEntry>,
 ) -> ProviderEntry {
     let base = ProviderEntry::new(provider);
+    if let Some(variable) = entry
+        .and_then(|entry| entry.env.as_deref())
+        .filter(|variable| !variable.is_empty())
+    {
+        return base.with_env(variable);
+    }
     let Some(reference) = entry
         .and_then(|entry| entry.credential.as_deref())
         .filter(|reference| !reference.is_empty())
@@ -7478,6 +7484,7 @@ sys.stdin.read()\n";
             base_url: Some(String::from("https://api.example/v1")),
             default_model: Some(String::from("m")),
             credential: Some(String::from("SYNTHETIC_API_KEY")),
+            env: None,
         };
         let env = credential_entry("synthetic", Some(&entry));
         assert_eq!(env.environment(), "SYNTHETIC_API_KEY");
@@ -7486,6 +7493,10 @@ sys.stdin.read()\n";
         let broker = credential_entry("synthetic", Some(&entry));
         assert_eq!(broker.provider(), "provider.synthetic");
         assert_eq!(broker.environment(), "");
+        entry.env = Some(String::from("DECLARED_TOKEN"));
+        let declared = credential_entry("synthetic", Some(&entry));
+        assert_eq!(declared.provider(), "synthetic");
+        assert_eq!(declared.environment(), "DECLARED_TOKEN");
         let plain = credential_entry("synthetic", None);
         assert_eq!(plain.provider(), "synthetic");
         assert_eq!(plain.environment(), "");

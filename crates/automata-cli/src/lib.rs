@@ -51,6 +51,7 @@ pub mod improve;
 mod init;
 mod launcher;
 pub mod models;
+mod oauth_cli;
 mod options;
 mod output;
 mod permissions;

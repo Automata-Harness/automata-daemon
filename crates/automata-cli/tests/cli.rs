@@ -1638,3 +1638,252 @@ fn plugins_validate_cli_accepts_v2_manifest_and_refuses_unknown_capability()
     );
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end OAuth flow covers login, refresh and logout against the fake server"
+)]
+fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn read_http_request(stream: &mut TcpStream) -> Result<(String, String), std::io::Error> {
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof before headers",
+                ));
+            }
+            data.extend_from_slice(&chunk[..read]);
+            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&data[..header_end]).into_owned();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while data.len() < header_end + length {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..read]);
+        }
+        let body = String::from_utf8_lossy(&data[header_end..]).into_owned();
+        let target = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+            .to_owned();
+        Ok((target, body))
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let server_thread = std::thread::spawn(move || -> Result<(), String> {
+        for _ in 0..3 {
+            let (mut stream, _) = server.accept().map_err(|error| error.to_string())?;
+            let (target, body) =
+                read_http_request(&mut stream).map_err(|error| error.to_string())?;
+            recorded
+                .lock()
+                .map_err(|_| "requests lock poisoned".to_owned())?
+                .push((target.clone(), body.clone()));
+            let response_body = if target == "/token"
+                && body.contains("grant_type=authorization_code")
+            {
+                r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600,"token_type":"Bearer","scope":"openid"}"#
+            } else if target == "/token" && body.contains("grant_type=refresh_token") {
+                r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600,"token_type":"Bearer"}"#
+            } else if target == "/revoke" {
+                "{}"
+            } else {
+                return Err(format!("unexpected OAuth request {target}: {body}"));
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .map_err(|error| error.to_string())?;
+            stream.flush().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    });
+
+    let dir = TempDir::new("auth-oauth")?;
+    let home = dir.path();
+    std::fs::create_dir_all(home.join(".automata"))?;
+    let login_args = vec![
+        "auth".to_owned(),
+        "login".to_owned(),
+        "demo".to_owned(),
+        "--client-id".to_owned(),
+        "client-1".to_owned(),
+        "--authorize-url".to_owned(),
+        format!("http://127.0.0.1:{port}/authorize"),
+        "--token-url".to_owned(),
+        format!("http://127.0.0.1:{port}/token"),
+        "--revoke-url".to_owned(),
+        format!("http://127.0.0.1:{port}/revoke"),
+        "--redirect-uri".to_owned(),
+        "http://127.0.0.1:0/callback".to_owned(),
+        "--scope".to_owned(),
+        "openid".to_owned(),
+        "--scope".to_owned(),
+        "offline_access".to_owned(),
+    ];
+    let mut child = Command::new(BIN)
+        .args(&login_args)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("child stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut lines = Vec::new();
+    let mut auth_url = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        lines.push(line.clone());
+        if line.trim_start().starts_with("http://") {
+            auth_url = line.trim().to_owned();
+            break;
+        }
+    }
+    assert!(auth_url.contains("code_challenge="), "{auth_url}");
+    assert!(
+        auth_url.contains("code_challenge_method=S256"),
+        "{auth_url}"
+    );
+    let query = auth_url.split_once('?').ok_or("authorization query")?.1;
+    let mut params = std::collections::BTreeMap::new();
+    for pair in query.split('&') {
+        if let Some((name, value)) = pair.split_once('=') {
+            params.insert(
+                automata_secrets::oauth::percent_decode(name)?,
+                automata_secrets::oauth::percent_decode(value)?,
+            );
+        }
+    }
+    let redirect_uri = params.get("redirect_uri").ok_or("redirect_uri")?;
+    let state = params.get("state").ok_or("state")?;
+    let challenge = params.get("code_challenge").ok_or("challenge")?;
+    let authority = redirect_uri
+        .strip_prefix("http://")
+        .ok_or("loopback redirect")?
+        .split('/')
+        .next()
+        .ok_or("redirect authority")?;
+    let mut callback = TcpStream::connect(authority)?;
+    write!(
+        callback,
+        "GET /callback?code=code-123&state={state} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    )?;
+    callback.flush()?;
+    let mut callback_reply = String::new();
+    callback.read_to_string(&mut callback_reply)?;
+    assert!(
+        callback_reply.starts_with("HTTP/1.1 200"),
+        "{callback_reply}"
+    );
+
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let printed = lines.join("");
+    assert!(output.status.success(), "login failed: {stderr}");
+    assert!(!printed.contains("access-1") && !printed.contains("refresh-1"));
+    assert!(!stderr.contains("access-1") && !stderr.contains("refresh-1"));
+    let requests_snapshot = requests.lock().map_err(|_| "requests lock")?.clone();
+    let (_, login_form) = &requests_snapshot[0];
+    let verifier = login_form
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code_verifier="))
+        .ok_or("code_verifier")?;
+    assert_eq!(
+        automata_secrets::oauth::pkce_challenge(verifier),
+        *challenge
+    );
+    assert!(login_form.contains("code=code-123"), "{login_form}");
+
+    let credentials = std::fs::read_to_string(home.join(".automata/credentials.toml"))?;
+    assert!(credentials.contains("access-1"), "{credentials}");
+    let metadata = std::fs::read_to_string(home.join(".automata/oauth-tokens.toml"))?;
+    assert!(metadata.contains("refresh-1"), "{metadata}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(home.join(".automata/oauth-tokens.toml"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let refresh = Command::new(BIN)
+        .args(["auth", "refresh", "demo"])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .output()?;
+    assert!(
+        refresh.status.success(),
+        "refresh failed: {}",
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&refresh.stdout).contains("access-2"));
+    let credentials = std::fs::read_to_string(home.join(".automata/credentials.toml"))?;
+    assert!(credentials.contains("access-2"), "{credentials}");
+    let metadata = std::fs::read_to_string(home.join(".automata/oauth-tokens.toml"))?;
+    assert!(metadata.contains("refresh-2"), "{metadata}");
+
+    let logout = Command::new(BIN)
+        .args(["auth", "logout", "demo"])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .output()?;
+    assert!(
+        logout.status.success(),
+        "logout failed: {}",
+        String::from_utf8_lossy(&logout.stderr)
+    );
+    let credentials = std::fs::read_to_string(home.join(".automata/credentials.toml"))?;
+    assert!(!credentials.contains("access-2"), "{credentials}");
+    let metadata = std::fs::read_to_string(home.join(".automata/oauth-tokens.toml"))?;
+    assert!(!metadata.contains("refresh-2"), "{metadata}");
+
+    server_thread
+        .join()
+        .map_err(|_| "OAuth server thread panicked")?
+        .map_err(|error| format!("OAuth server failed: {error}"))?;
+    let requests_snapshot = requests.lock().map_err(|_| "requests lock")?.clone();
+    assert_eq!(requests_snapshot.len(), 3);
+    assert!(requests_snapshot[1].1.contains("grant_type=refresh_token"));
+    assert!(requests_snapshot[1].1.contains("refresh_token=refresh-1"));
+    assert_eq!(requests_snapshot[2].0, "/revoke");
+    assert!(requests_snapshot[2].1.contains("token=refresh-2"));
+    Ok(())
+}

@@ -33,15 +33,22 @@
 //! `Absent`; it is the file and the declared environment variable that decide.
 
 use automata_proto::method::{KeyPresence, KeySource};
-use automata_secrets::{Broker, ProviderEntry, SecretError, Source};
+use automata_secrets::{Broker, SecretError, Source};
 
 /// Resolve `provider` through `broker` and answer presence only.
 pub fn presence(broker: &Broker, provider: &str) -> KeyPresence {
-    // `ProviderEntry::new` declares no environment variable: an environment
-    // variable is named by the provider entry, never derived from the name, and
-    // the config catalogue does not declare one yet. The environment source is
-    // still mapped below for the daemon that gains one.
-    match broker.resolve(&ProviderEntry::new(provider)) {
+    presence_with_entry(broker, provider, None)
+}
+
+/// Resolve presence using the provider catalogue's declared env/keyring
+/// reference, never deriving an environment variable from the provider name.
+pub fn presence_with_entry(
+    broker: &Broker,
+    provider: &str,
+    entry: Option<&automata_config::ProviderEntry>,
+) -> KeyPresence {
+    let secret_entry = automata_cli::credential_entry(provider, entry);
+    match broker.resolve(&secret_entry) {
         Ok(resolved) => KeyPresence::Present {
             source: source(resolved.source()),
         },
