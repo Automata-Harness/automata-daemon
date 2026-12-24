@@ -71,7 +71,7 @@ use automata_config::{ConfigError, Layers, ProviderKind, Resolved, resolve};
 use automata_core::WORKSPACE_MARKER;
 use automata_plugins::{Discovery as PluginDiscovery, validate_manifest};
 use automata_provider::AdapterKind;
-use automata_sandbox::Profile;
+use automata_sandbox::{Profile, capabilities, current_platform, wsl_host_check};
 use automata_secrets::{Broker, CredentialsFile, REQUIRED_MODE, current_uid};
 use automata_tools::{Capability, Registry};
 
@@ -897,6 +897,25 @@ fn check_sandbox(root: &Path) -> Sandbox {
             workspace.display()
         ));
     }
+    let platform = current_platform();
+    let backend = capabilities(platform);
+    if !backend.available {
+        return Sandbox::skipped(format!(
+            "no sandbox backend for platform {}: {}; a process that cannot be confined does not \
+             run (configured profile would not be enforced)",
+            platform.as_str(),
+            backend.detail
+        ));
+    }
+    if backend.requires_host_check && !wsl_host_check() {
+        return Sandbox::skipped(format!(
+            "platform {} backend {} host check failed: {}; run inside WSL2 with WSL_DISTRO_NAME \
+             or a Microsoft kernel release, then rerun automata doctor --sandbox",
+            platform.as_str(),
+            backend.backend.as_str(),
+            backend.detail
+        ));
+    }
     let runtime = crate::launcher::runtime(&root);
     let read_roots: Vec<&Path> = runtime.iter().map(PathBuf::as_path).collect();
     let profile = match Profile::kernel_with_roots(&root, &state, &read_roots) {
@@ -967,7 +986,13 @@ fn check_sandbox(root: &Path) -> Sandbox {
         .lines()
         .find_map(|line| line.strip_prefix("landlock abi: "))
         .map_or("unknown", str::trim);
-    let detail = sandbox_detail(&root, &profile, abi);
+    let detail = sandbox_detail(
+        &root,
+        &profile,
+        abi,
+        platform.as_str(),
+        backend.backend.as_str(),
+    );
     Sandbox {
         finding: if profile.absorbed().is_empty() {
             Finding::ok("sandbox", detail)
@@ -1033,10 +1058,16 @@ fn report_refusals(profile: &Profile, stdout: &str) -> Option<Sandbox> {
 }
 
 /// The detail line for a profile that applied in the probe.
-fn sandbox_detail(root: &Path, profile: &Profile, abi: &str) -> String {
+fn sandbox_detail(
+    root: &Path,
+    profile: &Profile,
+    abi: &str,
+    platform: &str,
+    backend: &str,
+) -> String {
     let mut detail = format!(
         "{} grant(s) in force, `{LAUNCHER} --explain` listed every one, and the ruleset applied in \
-         a probe (landlock abi {abi}, network {})",
+         a probe (backend {backend} on {platform}, landlock abi {abi}, network {})",
         profile.grants().len(),
         profile.network_mode().wire()
     );
@@ -1170,8 +1201,9 @@ fn action_args(profile: &Profile, action: &[OsString]) -> Vec<OsString> {
 /// failure, because it names a report the launcher could not build rather than
 /// a host that cannot confine.
 fn host_cannot_confine(stderr: &str) -> bool {
-    stderr.contains(automata_sandbox::LANDLOCK_FAILED)
-        && (stderr.contains("no landlock") || stderr.contains("ABI 1 is the floor"))
+    (stderr.contains(automata_sandbox::LANDLOCK_FAILED)
+        && (stderr.contains("no landlock") || stderr.contains("ABI 1 is the floor")))
+        || stderr.contains(automata_sandbox::BACKEND_UNAVAILABLE)
 }
 
 /// The workspace directory exists.
@@ -2051,6 +2083,10 @@ mod tests {
         assert!(host_cannot_confine(
             "automata-sandbox-exec: sandbox.landlock_failed: this kernel reports landlock ABI 0, and \
              ABI 1 is the floor; a process that cannot be confined does not run"
+        ));
+        assert!(host_cannot_confine(
+            "automata-sandbox-exec: sandbox.backend_unavailable: platform windows backend \
+             windows-appcontainer refused the sandbox profile: native Windows sandbox is unavailable"
         ));
         assert!(
             !host_cannot_confine(
