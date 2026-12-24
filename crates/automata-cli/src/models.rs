@@ -828,6 +828,7 @@ fn open_endpoint(
         .ok_or_else(|| format!("provider `{provider}` names no `base_url`"))?;
     let protocol = match kind {
         AdapterKind::Anthropic => Protocol::Messages,
+        AdapterKind::Gemini => Protocol::Gemini,
         _ => Protocol::ChatCompletions,
     };
     let state_dir = automata_config::state_dir(resolved).map_err(|error| error.to_string())?;
@@ -842,7 +843,7 @@ fn open_endpoint(
         .map_err(|error| error.to_string())?;
     let transport = match credential {
         Some(credential) => {
-            let auth = kind.auth().ok_or_else(|| {
+            let auth = crate::run::provider_auth(kind, &entry).ok_or_else(|| {
                 format!("the `{}` adapter has no credential header", kind.label())
             })?;
             let secret = Arc::new(credential);

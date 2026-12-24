@@ -941,6 +941,7 @@ pub fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
     match kind {
         ProviderKind::Openai => Ok(AdapterKind::Openai),
         ProviderKind::Anthropic => Ok(AdapterKind::Anthropic),
+        ProviderKind::Gemini => Ok(AdapterKind::Gemini),
         ProviderKind::Local => Ok(AdapterKind::Local),
         ProviderKind::Mock => Ok(AdapterKind::Mock),
     }
@@ -951,6 +952,7 @@ pub fn config_kind_label(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Openai => "openai",
         ProviderKind::Anthropic => "anthropic",
+        ProviderKind::Gemini => "gemini",
         ProviderKind::Local => "local",
         ProviderKind::Mock => "mock",
     }
@@ -991,10 +993,43 @@ pub fn admit_entry(
 /// sentence ([`StartError::NoEndpoint`]).
 pub fn has_live_transport(kind: AdapterKind) -> bool {
     match kind {
-        AdapterKind::Mock | AdapterKind::Openai | AdapterKind::Anthropic | AdapterKind::Local => {
-            true
-        }
+        AdapterKind::Mock
+        | AdapterKind::Openai
+        | AdapterKind::Anthropic
+        | AdapterKind::Gemini
+        | AdapterKind::Local => true,
     }
+}
+
+/// The auth header a provider entry declares, with gateway profiles and
+/// explicit header/scheme overrides. Credentials are never embedded here.
+pub fn provider_auth(
+    kind: AdapterKind,
+    entry: &automata_config::ProviderEntry,
+) -> Option<automata_provider::Auth> {
+    if let Some(header) = entry
+        .auth_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+    {
+        return Some(automata_provider::Auth::with_scheme(
+            header,
+            entry.auth_scheme.as_deref(),
+        ));
+    }
+    if let Some(profile) = entry.gateway {
+        return match profile {
+            automata_config::GatewayProfile::Azure => {
+                Some(automata_provider::Auth::header("api-key"))
+            }
+            automata_config::GatewayProfile::Vertex | automata_config::GatewayProfile::Bedrock => {
+                Some(automata_provider::Auth::bearer())
+            }
+            automata_config::GatewayProfile::Custom => kind.auth(),
+        };
+    }
+    kind.auth()
 }
 
 /// The transport line `automata models explain` prints for a kind.
@@ -1138,9 +1173,8 @@ fn live_transport_with_timeout(
     // The adapter names the header; a live kind that declares none has nothing
     // to authenticate with, and that is a build fact rather than a user's
     // missing command. Today only `mock` answers `None`, and it returned above.
-    let auth = kind
-        .auth()
-        .ok_or_else(|| StartError::NoAuth { kind: kind.label() })?;
+    let auth =
+        provider_auth(kind, entry).ok_or_else(|| StartError::NoAuth { kind: kind.label() })?;
     let resolved = resolve_credential(kind, provider, Some(entry), broker)?.map(Arc::new);
     // This run's id is minted here because this is where the body directory is
     // created, and the directory is named after it. The event log records the
@@ -7485,6 +7519,9 @@ sys.stdin.read()\n";
             default_model: Some(String::from("m")),
             credential: Some(String::from("SYNTHETIC_API_KEY")),
             env: None,
+            gateway: None,
+            auth_header: None,
+            auth_scheme: None,
         };
         let env = credential_entry("synthetic", Some(&entry));
         assert_eq!(env.environment(), "SYNTHETIC_API_KEY");
@@ -7500,6 +7537,45 @@ sys.stdin.read()\n";
         let plain = credential_entry("synthetic", None);
         assert_eq!(plain.provider(), "synthetic");
         assert_eq!(plain.environment(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn gateway_profiles_and_gemini_select_auth_and_admission() -> Fallible {
+        let mut entry = automata_config::ProviderEntry {
+            kind: Some(ProviderKind::Gemini),
+            base_url: Some(String::from(
+                "https://generativelanguage.googleapis.com/v1beta",
+            )),
+            default_model: Some(String::from("gemini-test")),
+            credential: None,
+            env: Some(String::from("GEMINI_API_KEY")),
+            gateway: None,
+            auth_header: None,
+            auth_scheme: None,
+        };
+        let admitted = admit_entry("gemini", Some(&entry), &[String::from("gemini")])
+            .map_err(|error| error.to_string())?;
+        assert_eq!(admitted.kind, automata_provider::AdapterKind::Gemini);
+        let auth =
+            provider_auth(automata_provider::AdapterKind::Gemini, &entry).ok_or("gemini auth")?;
+        assert_eq!(auth.name(), "x-goog-api-key");
+        assert_eq!(auth.format("token-value"), "token-value");
+
+        entry.gateway = Some(automata_config::GatewayProfile::Azure);
+        let azure =
+            provider_auth(automata_provider::AdapterKind::Openai, &entry).ok_or("azure auth")?;
+        assert_eq!(azure.name(), "api-key");
+        assert_eq!(azure.format("token-value"), "token-value");
+
+        entry.gateway = Some(automata_config::GatewayProfile::Vertex);
+        entry.auth_header = Some(String::from("authorization"));
+        entry.auth_scheme = Some(String::from("Bearer"));
+        let vertex =
+            provider_auth(automata_provider::AdapterKind::Gemini, &entry).ok_or("vertex auth")?;
+        assert_eq!(vertex.name(), "authorization");
+        assert_eq!(vertex.format("token-value"), "Bearer token-value");
+        assert!(!format!("{vertex:?}").contains("token-value"));
         Ok(())
     }
 }

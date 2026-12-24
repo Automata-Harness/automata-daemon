@@ -767,7 +767,8 @@ fn served_provider(
         }
         let net = match credential {
             Some(credential) => {
-                let auth = admitted.kind.auth().unwrap_or_else(Auth::bearer);
+                let auth =
+                    automata_cli::provider_auth(admitted.kind, entry).unwrap_or_else(Auth::bearer);
                 let secret = Arc::new(credential);
                 net.with_credential(auth, move |client| {
                     let registered = client.with_credential(secret.secret());

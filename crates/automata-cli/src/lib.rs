@@ -62,7 +62,7 @@ mod run;
 // The daemon admits its provider through the same function `automata run` uses, so
 // the two cannot disagree about whether a catalogue entry is usable. Only that
 // one function is exported: the seam is the admission question, not the verb.
-pub use run::{admit_entry, credential_entry};
+pub use run::{admit_entry, credential_entry, provider_auth};
 pub mod selection;
 mod serve;
 mod session;

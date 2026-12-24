@@ -3622,6 +3622,7 @@ fn provider_kind(kind: automata_config::ProviderKind) -> &'static str {
     match kind {
         automata_config::ProviderKind::Openai => "openai",
         automata_config::ProviderKind::Anthropic => "anthropic",
+        automata_config::ProviderKind::Gemini => "gemini",
         automata_config::ProviderKind::Local => "local",
         automata_config::ProviderKind::Mock => "mock",
     }
