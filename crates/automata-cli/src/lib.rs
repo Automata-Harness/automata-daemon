@@ -69,6 +69,7 @@ pub use run::{admit_entry, credential_entry, provider_auth};
 pub mod selection;
 mod serve;
 mod session;
+pub mod session_archive;
 pub mod skills;
 pub mod spend;
 pub mod supervise;
@@ -242,6 +243,12 @@ const VERBS: &[Verb] = &[
         run: Some(remote_verb),
     },
     Verb {
+        name: "session",
+        summary: "export, import and inspect redacted session archives",
+        later: None,
+        run: Some(session_archive_verb),
+    },
+    Verb {
         name: "trust",
         summary: "list, accept and decline the checkout's executable artifacts",
         later: None,
@@ -388,6 +395,7 @@ adapters! {
     addons_verb => addons::main,
     run_verb => run::main,
     replay_verb => replay::main,
+    session_archive_verb => session_archive::main,
     cost_verb => cost::main,
 }
 

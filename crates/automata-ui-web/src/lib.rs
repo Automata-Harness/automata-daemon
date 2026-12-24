@@ -152,6 +152,8 @@ struct Snapshot {
     plugin_projections: Value,
     #[serde(default)]
     automations: Value,
+    #[serde(default)]
+    presence: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -510,19 +512,50 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
     APP.with(|cell| f(&mut cell.borrow_mut()))
 }
 
+fn update_presence_indicator(presence: &Value) {
+    let count = presence.get("count").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(window) = web_sys::window()
+        && let Some(document) = window.document()
+        && let Some(element) = document
+            .query_selector("[data-testid='presence-count']")
+            .ok()
+            .flatten()
+    {
+        element.set_text_content(Some(&format!(" | {count} connected")));
+    }
+}
+
 fn accept_snapshot(snapshot: Snapshot) -> bool {
-    with_app(|app| {
+    let presence_update = with_app(|app| {
         if let Some(current) = &app.snapshot {
             if snapshot.epoch < current.epoch
-                || (snapshot.epoch == current.epoch && snapshot.revision <= current.revision)
+                || (snapshot.epoch == current.epoch && snapshot.revision < current.revision)
             {
-                return false;
+                return None;
+            }
+            if snapshot.epoch == current.epoch && snapshot.revision == current.revision {
+                if snapshot.presence == current.presence {
+                    return None;
+                }
+                let presence = snapshot.presence.clone();
+                if let Some(snapshot) = app.snapshot.as_mut() {
+                    snapshot.presence = presence.clone();
+                }
+                return Some(presence);
             }
         }
         app.snapshot = Some(snapshot);
         app.connected = true;
-        true
-    })
+        Some(Value::Null)
+    });
+    match presence_update {
+        Some(presence) if !presence.is_null() => {
+            update_presence_indicator(&presence);
+            false
+        }
+        Some(_) => true,
+        None => false,
+    }
 }
 
 #[wasm_bindgen(start)]
@@ -2695,7 +2728,14 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
             meta = escape_html(&meta),
         ));
     }
-    html.push_str("</nav><div class=\"sidebar-footer\"><span class=\"connection-dot online\"></span> Rust web backend</div></aside>");
+    let clients = snapshot
+        .presence
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    html.push_str(&format!(
+        "</nav><div class=\"sidebar-footer\"><span class=\"connection-dot online\"></span> Rust web backend <span data-testid=\"presence-count\"> | {clients} connected</span></div></aside>"
+    ));
     html
 }
 

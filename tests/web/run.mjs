@@ -1342,6 +1342,203 @@ await test('mobile touch matrix keeps controls at 44px, overlays accessible and 
   await reset('showcase');
 });
 
+await test('presence reports multiple connected clients and returns to one after close', async () => {
+  await fresh('showcase');
+  await page.waitForFunction(() => document.documentElement.dataset.stream === 'open');
+  const second = await context.newPage();
+  const secondErrors = [];
+  second.on('console', (msg) => {
+    if (msg.type() === 'error') secondErrors.push(msg.text());
+  });
+  second.on('pageerror', (error) => secondErrors.push(error.message));
+  await second.goto(base, { waitUntil: 'domcontentloaded' });
+  await second.getByTestId('session-title').waitFor();
+  await second.waitForFunction(() => document.documentElement.dataset.stream === 'open');
+  await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'refresh' }),
+  });
+  await page.waitForFunction(() =>
+    (document.querySelector('[data-testid="presence-count"]')?.textContent || '').includes(
+      '2 connected',
+    ),
+  );
+  await second.waitForFunction(() =>
+    (document.querySelector('[data-testid="presence-count"]')?.textContent || '').includes(
+      '2 connected',
+    ),
+  );
+  assert(secondErrors.length === 0, 'second page console errors: ' + secondErrors.join('; '));
+  await page.screenshot({ path: path.join(artifacts, 'presence-two-clients.png') });
+  await second.close();
+  await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'refresh' }),
+  });
+  await page.waitForFunction(() =>
+    (document.querySelector('[data-testid="presence-count"]')?.textContent || '').includes(
+      '1 connected',
+    ),
+  );
+  await reset('showcase');
+});
+
+await test('duplicate action ids replay one result and refuse conflicting payloads', async () => {
+  await fresh('showcase');
+  const before = await (await fetch(`${base}/api/state`)).json();
+  const first = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'new_session',
+      title: 'Idempotent session',
+      action_id: 'e2e-idem-1',
+    }),
+  });
+  assert(first.ok, `first action_id failed ${first.status}`);
+  const firstBody = await first.json();
+  const replay = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'new_session',
+      title: 'Idempotent session',
+      action_id: 'e2e-idem-1',
+    }),
+  });
+  assert(replay.ok, `replay action_id failed ${replay.status}`);
+  const replayBody = await replay.json();
+  assert(replayBody.epoch === firstBody.epoch, 'replay epoch');
+  assert(replayBody.revision === firstBody.revision, 'replay revision');
+  const after = await (await fetch(`${base}/api/state`)).json();
+  assert(
+    after.sessions.length === before.sessions.length + 1,
+    'duplicate action id must create only one session',
+  );
+  const conflict = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'new_session',
+      title: 'Different payload',
+      action_id: 'e2e-idem-1',
+    }),
+  });
+  assert(conflict.status === 409, `conflict status ${conflict.status}`);
+  const conflictBody = await conflict.json();
+  assert(conflictBody.code === 'action_id_conflict', JSON.stringify(conflictBody));
+  await reset('showcase');
+});
+
+await test('read-only share redacts, expires/revokes and exposes no approval controls', async () => {
+  await fresh('showcase');
+  await page.getByTestId('composer-input').fill('remember sk-canary-share-secret for review');
+  await page.getByTestId('composer-submit').click();
+  await page.waitForFunction(
+    () => document.body.innerText.includes('sk-canary-share-secret'),
+  );
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="status-pill"]')
+        ?.textContent?.toLowerCase()
+        .includes('complete'),
+    null,
+    { timeout: 8000 },
+  );
+  const create = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'share_create', ttl_seconds: 60, redact: true }),
+  });
+  assert(create.ok, `share_create failed ${create.status}`);
+  const created = await create.json();
+  const share = created.share;
+  assert(share.read_only === true, 'share is read-only');
+  assert(share.redacted === true, 'share redacted by default');
+  assert(share.redacted_fields >= 1, 'share redacted fields count');
+  assert(share.url.startsWith('/share/'), 'share url');
+  const htmlResponse = await fetch(`${base}${share.url}`);
+  assert(htmlResponse.status === 200, `share html status ${htmlResponse.status}`);
+  assert(
+    (htmlResponse.headers.get('content-security-policy') || '').includes("default-src 'none'"),
+    'share CSP default-src none',
+  );
+  assert(htmlResponse.headers.get('cache-control') === 'no-store', 'share no-store');
+  assert(htmlResponse.headers.get('x-frame-options') === 'DENY', 'share frame deny');
+  const html = await htmlResponse.text();
+  assert(!html.includes('sk-canary-share-secret'), 'share html leaks secret');
+  assert(!html.toLowerCase().includes('<button'), 'share html has no buttons');
+  assert(!html.toLowerCase().includes('<form'), 'share html has no forms');
+  assert(!html.toLowerCase().includes('<script'), 'share html has no scripts');
+  assert(!html.includes('data-act'), 'share html has no action handlers');
+  assert(html.includes('read-only snapshot'), 'share html read-only notice');
+  await page.screenshot({ path: path.join(artifacts, 'showcase-after-share.png') });
+  const stateResponse = await fetch(`${base}${share.state_url}`);
+  assert(stateResponse.status === 200, 'share state status');
+  const state = await stateResponse.json();
+  assert(state.share.read_only === true, 'share state read-only');
+  assert(!JSON.stringify(state).includes('sk-canary-share-secret'), 'share state leaks secret');
+  const list = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'share_list' }),
+  });
+  const listed = await list.json();
+  const entry = listed.shares.find((item) => item.id === share.id);
+  assert(entry && entry.views >= 1, 'share view count audited: ' + JSON.stringify(listed));
+  assert(
+    entry.audit.some((item) => item.action === 'create'),
+    'share create audited',
+  );
+  assert(
+    entry.audit.some((item) => item.action === 'view' && item.outcome === 'ok'),
+    'share view audited',
+  );
+  const revoke = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({ type: 'share_revoke', id: share.id }),
+  });
+  assert(revoke.ok, 'share_revoke status');
+  const revoked = await fetch(`${base}${share.url}`);
+  assert(revoked.status === 410, `revoked share status ${revoked.status}`);
+  const revokedState = await fetch(`${base}${share.state_url}`);
+  assert(revokedState.status === 410, `revoked share state status ${revokedState.status}`);
+  const listedAfter = await (
+    await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      body: JSON.stringify({ type: 'share_list' }),
+    })
+  ).json();
+  const revokedEntry = listedAfter.shares.find((item) => item.id === share.id);
+  assert(revokedEntry.revoked === true, 'share revoked in list');
+  assert(
+    revokedEntry.audit.some(
+      (item) => item.action === 'view' && item.outcome === 'refused' && item.reason === 'revoked',
+    ),
+    'revoked view audited',
+  );
+  await fresh('permission');
+  const permShare = await (
+    await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      body: JSON.stringify({ type: 'share_create', ttl_seconds: 60 }),
+    })
+  ).json();
+  const permHtml = await (await fetch(`${base}${permShare.share.url}`)).text();
+  assert(!permHtml.toLowerCase().includes('approve once'), 'share exposes no approval control');
+  assert(!permHtml.toLowerCase().includes('deny'), 'share exposes no deny control');
+  assert(permHtml.includes('Permission: pending'), 'share shows read-only permission state');
+  const unknown = await fetch(`${base}/share/not-a-real-token`);
+  assert(unknown.status === 404, `unknown share status ${unknown.status}`);
+  await reset('showcase');
+});
+
 await test('web E2E matrix recorded no unexpected console or page errors', async () => {
   assert(consoleErrors.length === 0, 'console errors: ' + consoleErrors.join('; '));
 });

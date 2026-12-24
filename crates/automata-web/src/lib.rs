@@ -71,15 +71,16 @@
     clippy::useless_let_if_seq
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use automata_provider::discovery::ModelDeclaration;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::{Query, State as AxumState};
+use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -204,6 +205,64 @@ pub struct WebState {
     goal_control: Arc<Mutex<Option<(String, Value)>>>,
     url: Arc<Mutex<Option<String>>>,
     action_rate: Arc<Mutex<ActionWindow>>,
+    presence: Arc<Mutex<BTreeMap<u64, ClientPresence>>>,
+    next_client: Arc<AtomicU64>,
+    recent_actions: Arc<Mutex<VecDeque<RecentAction>>>,
+    shares: Arc<Mutex<BTreeMap<String, ShareRecord>>>,
+}
+
+#[derive(Debug, Clone)]
+struct ClientPresence {
+    surface: String,
+    connected_at_ms: i64,
+}
+
+#[derive(Debug)]
+struct RecentAction {
+    key: String,
+    fingerprint: String,
+    response: Option<Value>,
+}
+
+#[derive(Debug)]
+enum ActionClaim {
+    New,
+    Replay(Value),
+    Conflict,
+    InProgress,
+}
+
+#[derive(Debug, Clone)]
+struct ShareRecord {
+    id: String,
+    token_hash: String,
+    created_at_ms: i64,
+    expires_at_ms: i64,
+    revoked: bool,
+    views: u64,
+    view: Value,
+    audit: Vec<Value>,
+}
+
+struct PresenceGuard {
+    web: WebState,
+    id: u64,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .web
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id)
+            .is_some();
+        if removed {
+            let snapshot = self.web.snapshot_for_surface(automata_core::Surface::Web);
+            let _ = self.web.updates.send(snapshot);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -285,6 +344,10 @@ impl WebState {
                 DEFAULT_ACTION_LIMIT,
                 DEFAULT_ACTION_WINDOW,
             ))),
+            presence: Arc::new(Mutex::new(BTreeMap::new())),
+            next_client: Arc::new(AtomicU64::new(1)),
+            recent_actions: Arc::new(Mutex::new(VecDeque::new())),
+            shares: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -336,6 +399,10 @@ impl WebState {
                 DEFAULT_ACTION_LIMIT,
                 DEFAULT_ACTION_WINDOW,
             ))),
+            presence: Arc::new(Mutex::new(BTreeMap::new())),
+            next_client: Arc::new(AtomicU64::new(1)),
+            recent_actions: Arc::new(Mutex::new(VecDeque::new())),
+            shares: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -378,6 +445,10 @@ impl WebState {
                 DEFAULT_ACTION_LIMIT,
                 DEFAULT_ACTION_WINDOW,
             ))),
+            presence: Arc::new(Mutex::new(BTreeMap::new())),
+            next_client: Arc::new(AtomicU64::new(1)),
+            recent_actions: Arc::new(Mutex::new(VecDeque::new())),
+            shares: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -435,6 +506,7 @@ impl WebState {
         if surface == automata_core::Surface::Web && snapshot.get("ui_document").is_none() {
             snapshot["ui_document"] = default_ui_document();
         }
+        self.attach_presence(&mut snapshot);
         snapshot
     }
 
@@ -451,6 +523,7 @@ impl WebState {
             lock(&self.inner).snapshot()
         };
         self.attach_plugin_controls(&mut snapshot, automata_core::Surface::Tui);
+        self.attach_presence(&mut snapshot);
         snapshot
     }
 
@@ -2113,6 +2186,9 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
+        if matches!(kind, "share_create" | "share_revoke" | "share_list") {
+            return self.apply_share_action(action, surface);
+        }
         if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command")
             || kind.starts_with("automation_")
         {
@@ -3660,6 +3736,8 @@ pub fn router(web: WebState) -> Router {
         .route("/api/tui/state", get(tui_state))
         .route("/api/tui/context", get(tui_context))
         .route("/api/events", get(events))
+        .route("/share/{token}", get(share_public))
+        .route("/share/{token}/state", get(share_state))
         .route("/api/action", post(action))
         .layer(DefaultBodyLimit::max(MAX_ACTION_BODY_BYTES))
         .with_state(web)
@@ -3944,6 +4022,9 @@ pub const UI_ACTIONS: &[&str] = &[
     "attachment_list",
     "attachment_get",
     "attachment_gc",
+    "share_create",
+    "share_revoke",
+    "share_list",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4047,32 +4128,34 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
         Ok(surface) => surface,
         Err((status, body)) => return json_response(status, &body),
     };
+    let presence = web.connect_client(surface);
     let initial = web.snapshot_for_surface(surface);
     let receiver = web.updates.subscribe();
     let stream = stream::unfold(
-        (Some(initial), receiver, web, surface),
-        |(initial, mut receiver, web, surface)| async move {
+        (Some(initial), receiver, web, surface, presence),
+        |(initial, mut receiver, web, surface, presence)| async move {
             if let Some(snapshot) = initial {
                 let data = snapshot.to_string();
                 return Some((
                     Ok::<Event, Infallible>(Event::default().data(data)),
-                    (None, receiver, web, surface),
+                    (None, receiver, web, surface, presence),
                 ));
             }
             match receiver.recv().await {
                 Ok(mut snapshot) => {
                     web.attach_plugin_controls(&mut snapshot, surface);
+                    web.attach_presence(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
-                        (None, receiver, web, surface),
+                        (None, receiver, web, surface, presence),
                     ))
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let snapshot = json!({"type": "lagged"});
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(snapshot.to_string())),
-                        (None, receiver, web, surface),
+                        (None, receiver, web, surface, presence),
                     ))
                 }
                 Err(broadcast::error::RecvError::Closed) => None,
@@ -4082,6 +4165,577 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+async fn share_public(
+    AxumState(web): AxumState<WebState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    web.share_public_response(&token, wall_clock_ms(), false)
+}
+
+async fn share_state(
+    AxumState(web): AxumState<WebState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    web.share_public_response(&token, wall_clock_ms(), true)
+}
+
+impl WebState {
+    fn attach_presence(&self, snapshot: &mut Value) {
+        snapshot["presence"] = self.presence_snapshot();
+    }
+
+    fn presence_snapshot(&self) -> Value {
+        let clients = self
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let items: Vec<Value> = clients
+            .iter()
+            .map(|(id, client)| {
+                json!({
+                    "id": format!("client-{id}"),
+                    "surface": client.surface,
+                    "connected_at_ms": client.connected_at_ms,
+                })
+            })
+            .collect();
+        json!({"count": items.len(), "clients": items})
+    }
+
+    fn connect_client(&self, surface: automata_core::Surface) -> PresenceGuard {
+        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        self.presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                ClientPresence {
+                    surface: surface.as_str().to_owned(),
+                    connected_at_ms: wall_clock_ms(),
+                },
+            );
+        PresenceGuard {
+            web: self.clone(),
+            id,
+        }
+    }
+
+    fn claim_action(&self, key: &str, fingerprint: &str) -> ActionClaim {
+        let mut recent = self
+            .recent_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = recent.iter().find(|entry| entry.key == key) {
+            if existing.fingerprint != fingerprint {
+                return ActionClaim::Conflict;
+            }
+            return match &existing.response {
+                Some(response) => ActionClaim::Replay(response.clone()),
+                None => ActionClaim::InProgress,
+            };
+        }
+        recent.push_back(RecentAction {
+            key: key.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            response: None,
+        });
+        while recent.len() > 128 {
+            if recent.front().is_some_and(|entry| entry.response.is_some()) {
+                let _ = recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        ActionClaim::New
+    }
+
+    fn finish_action(&self, key: &str, response: &Value) {
+        let mut recent = self
+            .recent_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = recent.iter_mut().find(|entry| entry.key == key) {
+            entry.response = Some(response.clone());
+        }
+    }
+
+    fn abort_action(&self, key: &str) {
+        let mut recent = self
+            .recent_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recent.retain(|entry| entry.key != key);
+    }
+
+    fn share_workspace_path(&self) -> PathBuf {
+        if let Some(daemon) = &self.daemon {
+            return daemon.workspace().to_path_buf();
+        }
+        PathBuf::from(lock(&self.inner).workspace_path.clone())
+    }
+
+    fn append_share_audit(&self, share_id: &str, action: &str, outcome: &str, reason: &str) {
+        let path = self
+            .share_workspace_path()
+            .join(automata_core::WORKSPACE_MARKER)
+            .join("state")
+            .join("share-audit.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let line = format!(
+            "{}\n",
+            json!({
+                "ts_ms": wall_clock_ms(),
+                "action": action,
+                "share_id": share_id,
+                "outcome": outcome,
+                "reason": reason,
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    fn apply_share_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let now = wall_clock_ms();
+        match kind {
+            "share_create" => {
+                let ttl_seconds = action
+                    .get("ttl_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3600);
+                if ttl_seconds == 0 || ttl_seconds > 7 * 24 * 3600 {
+                    return Err(ActionError::new(
+                        "invalid_request",
+                        "ttl_seconds must be between 1 and 604800",
+                    ));
+                }
+                let redact = action
+                    .get("redact")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snapshot = self.snapshot_for_surface(surface);
+                let mut view = json!({
+                    "exported_at_ms": now,
+                    "session": snapshot.get("session").cloned().unwrap_or(Value::Null),
+                    "workspace": snapshot.get("workspace").cloned().unwrap_or(Value::Null),
+                    "status": snapshot.get("status").cloned().unwrap_or(Value::Null),
+                    "transcript": snapshot.get("transcript").cloned().unwrap_or(json!([])),
+                    "goal": snapshot.get("goal").cloned().unwrap_or(Value::Null),
+                    "context": snapshot.get("context").cloned().unwrap_or(Value::Null),
+                    "run": snapshot.get("run").cloned().unwrap_or(Value::Null),
+                });
+                let policy = automata_proto::archive::RedactionPolicy {
+                    redact_secrets: redact,
+                    include_attachments: false,
+                };
+                let redacted_fields = automata_proto::archive::redact_value(&mut view, &policy);
+                let token =
+                    random_hex(32).map_err(|error| ActionError::new("share_failed", error))?;
+                let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+                let id = format!("share_{}", &token_hash[..16]);
+                let expires_at_ms =
+                    now.saturating_add(i64::try_from(ttl_seconds * 1000).unwrap_or(i64::MAX));
+                let audit = json!({
+                    "ts_ms": now,
+                    "action": "create",
+                    "outcome": "ok",
+                    "reason": "created",
+                });
+                let record = ShareRecord {
+                    id: id.clone(),
+                    token_hash: token_hash.clone(),
+                    created_at_ms: now,
+                    expires_at_ms,
+                    revoked: false,
+                    views: 0,
+                    view,
+                    audit: vec![audit],
+                };
+                self.append_share_audit(&id, "create", "ok", "created");
+                self.shares
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(token_hash, record);
+                Ok(json!({
+                    "share": {
+                        "id": id,
+                        "token": token,
+                        "url": format!("/share/{token}"),
+                        "state_url": format!("/share/{token}/state"),
+                        "read_only": true,
+                        "redacted": redact,
+                        "redacted_fields": redacted_fields,
+                        "created_at_ms": now,
+                        "expires_at_ms": expires_at_ms,
+                    }
+                }))
+            }
+            "share_revoke" => {
+                let id = action
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "share id is required"))?;
+                let mut shares = self
+                    .shares
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(record) = shares.values_mut().find(|record| record.id == id) else {
+                    return Err(ActionError::new(
+                        "unknown_share",
+                        "that share does not exist",
+                    ));
+                };
+                record.revoked = true;
+                record.audit.push(json!({
+                    "ts_ms": now,
+                    "action": "revoke",
+                    "outcome": "ok",
+                    "reason": "revoked",
+                }));
+                let revoked_at_ms = now;
+                let share_id = record.id.clone();
+                drop(shares);
+                self.append_share_audit(&share_id, "revoke", "ok", "revoked");
+                Ok(json!({
+                    "share": {"id": id, "revoked": true, "revoked_at_ms": revoked_at_ms}
+                }))
+            }
+            "share_list" => {
+                let shares = self
+                    .shares
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let items: Vec<Value> = shares
+                    .values()
+                    .map(|record| {
+                        json!({
+                            "id": record.id,
+                            "created_at_ms": record.created_at_ms,
+                            "expires_at_ms": record.expires_at_ms,
+                            "expires_in_ms": record.expires_at_ms.saturating_sub(now).max(0),
+                            "expired": now >= record.expires_at_ms,
+                            "revoked": record.revoked,
+                            "views": record.views,
+                            "read_only": true,
+                            "audit": record.audit,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"shares": items}))
+            }
+            _ => Err(ActionError::new("unknown_action", "unknown share action")),
+        }
+    }
+
+    fn share_public_response(&self, token: &str, now: i64, json_mode: bool) -> Response {
+        let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+        let mut shares = self
+            .shares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = shares
+            .values_mut()
+            .find(|record| record.token_hash == token_hash)
+        else {
+            drop(shares);
+            self.append_share_audit("-", "view", "refused", "unknown_share");
+            return share_error_response(StatusCode::NOT_FOUND, json_mode, "unknown_share");
+        };
+        let share_id = record.id.clone();
+        if record.revoked {
+            record.audit.push(json!({
+                "ts_ms": now,
+                "action": "view",
+                "outcome": "refused",
+                "reason": "revoked",
+            }));
+            drop(shares);
+            self.append_share_audit(&share_id, "view", "refused", "revoked");
+            return share_error_response(StatusCode::GONE, json_mode, "share_revoked");
+        }
+        if now >= record.expires_at_ms {
+            record.audit.push(json!({
+                "ts_ms": now,
+                "action": "view",
+                "outcome": "refused",
+                "reason": "expired",
+            }));
+            drop(shares);
+            self.append_share_audit(&share_id, "view", "refused", "expired");
+            return share_error_response(StatusCode::GONE, json_mode, "share_expired");
+        }
+        record.views = record.views.saturating_add(1);
+        let views = record.views;
+        let expires_at_ms = record.expires_at_ms;
+        let view = record.view.clone();
+        record.audit.push(json!({
+            "ts_ms": now,
+            "action": "view",
+            "outcome": "ok",
+            "reason": "viewed",
+        }));
+        if record.audit.len() > 64 {
+            let drop = record.audit.len() - 64;
+            record.audit.drain(..drop);
+        }
+        drop(shares);
+        self.append_share_audit(&share_id, "view", "ok", "viewed");
+        if json_mode {
+            let body = json!({
+                "share": {
+                    "id": share_id,
+                    "read_only": true,
+                    "views": views,
+                    "expires_at_ms": expires_at_ms,
+                },
+                "view": view,
+            });
+            let mut response = (StatusCode::OK, body.to_string()).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            apply_share_security_headers(&mut response);
+            response
+        } else {
+            let html = render_share_html(&share_id, &view, views, expires_at_ms);
+            let mut response = (StatusCode::OK, html).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            apply_share_security_headers(&mut response);
+            response
+        }
+    }
+}
+
+fn share_error_response(status: StatusCode, json_mode: bool, code: &str) -> Response {
+    let mut response = if json_mode {
+        let mut response =
+            (status, json!({"error": code, "code": code}).to_string()).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        response
+    } else {
+        let html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Automata share unavailable</title></head><body><main><h1>Share unavailable</h1><p>{}</p></main></body></html>",
+            html_escape(code)
+        );
+        let mut response = (status, html).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response
+    };
+    apply_share_security_headers(&mut response);
+    response
+}
+
+fn apply_share_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    let _ = headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let _ = headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    let _ = headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    let _ = headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    let _ = headers.insert(
+        "X-Robots-Tag",
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    let _ = headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_share_html(share_id: &str, view: &Value, views: u64, expires_at_ms: i64) -> String {
+    let session = view.get("session").cloned().unwrap_or(Value::Null);
+    let title = session
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Shared session");
+    let status = view
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let goal = view
+        .get("goal")
+        .and_then(|goal| goal.get("objective"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut body = String::new();
+    body.push_str("<h1>");
+    body.push_str(&html_escape(title));
+    body.push_str("</h1><p class=\"meta\">Read-only shared session ");
+    body.push_str(&html_escape(
+        &session.get("id").and_then(Value::as_str).unwrap_or("-"),
+    ));
+    body.push_str(" &middot; status ");
+    body.push_str(&html_escape(status));
+    body.push_str(" &middot; views ");
+    body.push_str(&views.to_string());
+    body.push_str(" &middot; expires at ");
+    body.push_str(&expires_at_ms.to_string());
+    body.push_str(" ms UTC</p>");
+    if !goal.is_empty() {
+        body.push_str("<p class=\"goal\">Goal: ");
+        body.push_str(&html_escape(goal));
+        body.push_str("</p>");
+    }
+    body.push_str("<p class=\"notice\">This page is a read-only snapshot. It contains no approval, prompt or tool execution controls.</p>");
+    if let Some(blocks) = view.get("transcript").and_then(Value::as_array) {
+        for block in blocks {
+            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "user" | "say" | "closing" | "note" | "thought" => {
+                    let label = match kind {
+                        "user" => "You",
+                        "say" => "Assistant",
+                        "closing" => "Closing",
+                        "thought" => "Thought",
+                        _ => "Note",
+                    };
+                    let title = block.get("title").and_then(Value::as_str).unwrap_or("");
+                    let text = block
+                        .get("text")
+                        .or_else(|| block.get("summary"))
+                        .or_else(|| block.get("prose"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    body.push_str("<article class=\"block\"><h2>");
+                    body.push_str(label);
+                    if !title.is_empty() {
+                        body.push_str(": ");
+                        body.push_str(&html_escape(title));
+                    }
+                    body.push_str("</h2><pre>");
+                    body.push_str(&html_escape(text));
+                    body.push_str("</pre></article>");
+                }
+                "cell" => {
+                    let n = block.get("n").and_then(Value::as_u64).unwrap_or(0);
+                    let state = block.get("state").and_then(Value::as_str).unwrap_or("");
+                    let code = block.get("code").and_then(Value::as_str).unwrap_or("");
+                    let stdout = block.get("stdout").and_then(Value::as_str).unwrap_or("");
+                    let result = block.get("result").and_then(Value::as_str).unwrap_or("");
+                    body.push_str(&format!(
+                        "<article class=\"block\"><h2>Cell {n} ({})</h2><pre>{}</pre>",
+                        html_escape(state),
+                        html_escape(code)
+                    ));
+                    if !stdout.is_empty() {
+                        body.push_str("<pre>");
+                        body.push_str(&html_escape(stdout));
+                        body.push_str("</pre>");
+                    }
+                    if !result.is_empty() {
+                        body.push_str("<pre>=&gt; ");
+                        body.push_str(&html_escape(result));
+                        body.push_str("</pre>");
+                    }
+                    body.push_str("</article>");
+                }
+                "permission" => {
+                    let state = block.get("state").and_then(Value::as_str).unwrap_or("");
+                    let ask = block
+                        .get("ask")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Request");
+                    body.push_str("<article class=\"block\"><h2>Permission: ");
+                    body.push_str(&html_escape(state));
+                    body.push_str("</h2><p>");
+                    body.push_str(&html_escape(ask));
+                    body.push_str(
+                        "</p><p>No action is available from this read-only share.</p></article>",
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>Automata shared session</title></head><body><main data-share-id=\"{}\" data-read-only=\"true\">{}</main></body></html>",
+        html_escape(share_id),
+        body
+    )
+}
+
+fn wall_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn random_hex(bytes: usize) -> Result<String, String> {
+    let mut raw = vec![0u8; bytes];
+    getrandom::fill(&mut raw).map_err(|error| format!("cannot read OS randomness: {error}"))?;
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in raw {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
 }
 
 impl WebState {
@@ -4111,12 +4765,61 @@ async fn action(
         Ok(surface) => surface,
         Err((status, body)) => return json_response(status, &body),
     };
+    let action_key = payload.get("action_id").and_then(|value| match value {
+        Value::String(text) if !text.is_empty() => Some(format!("s:{text}")),
+        Value::Number(number) => Some(format!("n:{number}")),
+        _ => None,
+    });
+    let mut fingerprint = None;
+    if let Some(key) = &action_key {
+        let mut cleaned = payload.clone();
+        if let Some(object) = cleaned.as_object_mut() {
+            let _ = object.remove("action_id");
+        }
+        let canonical = serde_json::to_vec(&cleaned).unwrap_or_default();
+        let hash = blake3::hash(&canonical).to_hex().to_string();
+        match web.claim_action(key, &hash) {
+            ActionClaim::Replay(response) => {
+                return json_response(StatusCode::OK, &response);
+            }
+            ActionClaim::Conflict => {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": "action_id was already used with a different payload",
+                        "code": "action_id_conflict"
+                    }),
+                );
+            }
+            ActionClaim::InProgress => {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": "the same action_id is still in progress",
+                        "code": "action_in_progress"
+                    }),
+                );
+            }
+            ActionClaim::New => fingerprint = Some(hash),
+        }
+    }
+    let _ = fingerprint;
     match web.apply_for_surface(&payload, surface).await {
-        Ok(snapshot) => json_response(StatusCode::OK, &snapshot),
-        Err(error) => json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({"error": error.message, "code": error.code}),
-        ),
+        Ok(snapshot) => {
+            if let Some(key) = &action_key {
+                web.finish_action(key, &snapshot);
+            }
+            json_response(StatusCode::OK, &snapshot)
+        }
+        Err(error) => {
+            if let Some(key) = &action_key {
+                web.abort_action(key);
+            }
+            json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": error.message, "code": error.code}),
+            )
+        }
     }
 }
 
@@ -5676,5 +6379,117 @@ capabilities = ["ui:block"]
             .apply_sync(&json!({"type": "rewind_undo"}))
             .expect("rewind undo");
         assert!(undone["hidden_transcript"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn action_claims_are_idempotent_conflict_on_change_and_presence_tracks_clients() {
+        let web = WebState::new(0);
+        assert!(matches!(
+            web.claim_action("idem-1", "fp-a"),
+            ActionClaim::New
+        ));
+        assert!(matches!(
+            web.claim_action("idem-1", "fp-a"),
+            ActionClaim::InProgress
+        ));
+        assert!(matches!(
+            web.claim_action("idem-1", "fp-b"),
+            ActionClaim::Conflict
+        ));
+        let response = json!({"epoch": 1, "revision": 1});
+        web.finish_action("idem-1", &response);
+        match web.claim_action("idem-1", "fp-a") {
+            ActionClaim::Replay(value) => assert_eq!(value, response),
+            other => panic!("expected replay, got {other:?}"),
+        }
+        let before = web.snapshot()["presence"]["count"].as_u64().unwrap_or(0);
+        let guard = web.connect_client(automata_core::Surface::Web);
+        let during = web.snapshot_for_surface(automata_core::Surface::Web);
+        assert_eq!(during["presence"]["count"], before + 1);
+        assert_eq!(during["presence"]["clients"][0]["surface"], "web");
+        drop(guard);
+        let after = web.snapshot_for_surface(automata_core::Surface::Web);
+        assert_eq!(after["presence"]["count"], before);
+    }
+
+    #[test]
+    fn share_actions_redact_expire_revoke_and_audit_without_action_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-share")?;
+        let web = WebState::new(0);
+        lock(&web.inner).workspace_path = workspace.path().display().to_string();
+        let transcript = json!([
+            {"type": "user", "id": "u1", "text": "use sk-canary-secret-value safely"},
+            {"type": "permission", "id": "p1", "action": "fs.write", "resource": "a.txt", "ask": "<script>alert(1)</script> Approve?", "state": "pending"}
+        ]);
+        lock(&web.inner).sessions[0].transcript =
+            transcript.as_array().cloned().unwrap_or_default();
+        let rt = tokio::runtime::Runtime::new()?;
+        let created = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "share_create", "ttl_seconds": 60}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let share = &created["share"];
+        assert_eq!(share["read_only"], true);
+        let token = share["token"].as_str().ok_or("share token")?.to_owned();
+        let id = share["id"].as_str().ok_or("share id")?.to_owned();
+        assert!(share["redacted_fields"].as_u64().unwrap_or(0) >= 1);
+        let response = web.share_public_response(&token, wall_clock_ms(), true);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = rt.block_on(axum::body::to_bytes(response.into_body(), usize::MAX))?;
+        let text = String::from_utf8(body.to_vec())?;
+        assert!(!text.contains("sk-canary-secret-value"), "{text}");
+        assert!(text.contains("read_only"), "{text}");
+        let view = json!({"session": {"id": "sess_test", "title": "Share test"}, "status": "permission", "transcript": [{"type": "permission", "id": "p1", "ask": "<script>alert(1)</script> Approve?", "state": "pending"}]});
+        let html = render_share_html(&id, &view, 1, wall_clock_ms());
+        let lowered = html.to_lowercase();
+        assert!(lowered.contains("read-only"), "{html}");
+        assert!(!lowered.contains("<script"), "{html}");
+        assert!(!lowered.contains("<button"), "{html}");
+        assert!(!lowered.contains("<form"), "{html}");
+        assert!(!lowered.contains("data-act"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        let listed = rt
+            .block_on(
+                web.apply_for_surface(&json!({"type": "share_list"}), automata_core::Surface::Web),
+            )
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(listed["shares"][0]["id"], id);
+        assert_eq!(listed["shares"][0]["views"], 1);
+        assert!(
+            listed["shares"][0]["audit"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["action"] == "view"))
+        );
+        let audit_path = workspace.path().join(".automata/state/share-audit.log");
+        let audit = std::fs::read_to_string(&audit_path)?;
+        assert!(audit.contains(&id), "{audit}");
+        assert!(
+            !audit.contains(&token),
+            "token must not enter audit log: {audit}"
+        );
+        let revoked = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "share_revoke", "id": id}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(revoked["share"]["revoked"], true);
+        let refused = web.share_public_response(&token, wall_clock_ms(), true);
+        assert_eq!(refused.status(), StatusCode::GONE);
+        {
+            let mut shares = web
+                .shares
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let record = shares.values_mut().next().ok_or("share record")?;
+            record.revoked = false;
+            record.expires_at_ms = 1;
+        }
+        let expired = web.share_public_response(&token, wall_clock_ms(), true);
+        assert_eq!(expired.status(), StatusCode::GONE);
+        Ok(())
     }
 }
