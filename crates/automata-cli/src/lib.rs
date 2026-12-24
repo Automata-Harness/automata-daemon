@@ -39,6 +39,7 @@
 pub mod addons;
 mod auth;
 pub mod automations;
+pub mod backup;
 pub mod board;
 mod capability;
 pub mod config;
@@ -69,6 +70,7 @@ mod serve;
 mod session;
 pub mod skills;
 pub mod spend;
+pub mod supervise;
 mod support;
 mod trust;
 pub mod update;
@@ -189,6 +191,24 @@ const VERBS: &[Verb] = &[
         summary: "write a redacted diagnostics support bundle",
         later: None,
         run: Some(support_verb),
+    },
+    Verb {
+        name: "backup",
+        summary: "write a verified backup of persistent workspace state",
+        later: None,
+        run: Some(backup_verb),
+    },
+    Verb {
+        name: "restore",
+        summary: "verify a backup and atomically restore workspace state",
+        later: None,
+        run: Some(restore_verb),
+    },
+    Verb {
+        name: "supervise",
+        summary: "supervise the workspace daemon with restart backoff and health",
+        later: None,
+        run: Some(supervise::main),
     },
     Verb {
         name: "serve",
@@ -386,6 +406,14 @@ fn permissions_verb(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn backup_verb(args: &[String]) -> ExitCode {
+    backup::backup_main(args)
+}
+
+fn restore_verb(args: &[String]) -> ExitCode {
+    backup::restore_main(args)
 }
 
 fn plugins_verb(args: &[String]) -> ExitCode {
