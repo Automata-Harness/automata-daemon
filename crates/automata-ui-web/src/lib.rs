@@ -73,7 +73,10 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use automata_ui::ThemeCatalog;
-use serde::Deserialize;
+use automata_ui::document::{
+    ActionId, Intrinsic, ResolvedItem, ResolvedNode, Scalar, SurfaceFeatures, UiDocument, UiSurface,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -98,6 +101,12 @@ struct Snapshot {
     session: SessionInfo,
     #[serde(default)]
     sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    open_sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    workspace: WorkspaceInfo,
+    #[serde(default)]
+    ui_document: Option<Value>,
     #[serde(default)]
     transcript: Vec<Block>,
     #[serde(default)]
@@ -132,7 +141,7 @@ struct SessionInfo {
     effort: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 struct SessionSummary {
     #[serde(default)]
     id: String,
@@ -144,6 +153,20 @@ struct SessionSummary {
     cells: usize,
     #[serde(default)]
     active: bool,
+    #[serde(default)]
+    branch: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    agent: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+struct WorkspaceInfo {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -623,6 +646,28 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
 }
 
 fn handle_click(window: &Window, action: &str) {
+    if let Some(action) = action.strip_prefix("ui-action:") {
+        match action {
+            "new_session" => post_action(json!({"type": "new_session"})),
+            "cancel" => post_action(json!({"type": "cancel"})),
+            "submit" => {
+                let draft = with_app(|app| app.draft.trim().to_owned());
+                if !draft.is_empty() {
+                    post_action(json!({"type": "submit", "text": draft}));
+                }
+            }
+            "toggle" => {
+                with_app(|app| app.inspector_open = !app.inspector_open);
+                redraw(window);
+            }
+            "dismiss" => {
+                with_app(|app| app.error = None);
+                redraw(window);
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(style) = action.strip_prefix("style:") {
         post_action(json!({"type": "set_style", "style": style}));
         return;
@@ -1020,6 +1065,7 @@ fn draw(window: &Window, document: &Document) {
     body_html.push_str(&render_sidebar(&snapshot));
     body_html.push_str("<div class=\"side-backdrop\" data-act=\"close-sidebar\"></div>");
     body_html.push_str("<main class=\"main\" role=\"main\">");
+    body_html.push_str(&render_ui_document(&snapshot));
     body_html.push_str("<div class=\"transcript-wrap\"><div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\">");
     for block in &snapshot.transcript {
         body_html.push_str(&render_block(block));
@@ -1192,6 +1238,301 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
     }
     html.push_str("</nav><div class=\"sidebar-footer\"><span class=\"connection-dot online\"></span> Rust web backend</div></aside>");
     html
+}
+
+fn binding_snapshot(snapshot: &Snapshot) -> Value {
+    json!({
+        "sessions": snapshot.sessions,
+        "open_sessions": snapshot.open_sessions,
+        "workspace": snapshot.workspace,
+    })
+}
+
+fn render_ui_document_error(report: &str, code: &str, message: &str) -> String {
+    format!(
+        r#"<section class="ui-document ui-document-error" role="region" aria-label="Shared UI document" data-testid="ui-document"><pre class="ui-capabilities" data-testid="ui-document-capabilities" hidden>{report}</pre><div class="ui-document-error-banner" role="alert" data-testid="ui-document-error" data-error-code="{code}">{message}</div></section>"#,
+        report = escape_html(report),
+        code = escape_html(code),
+        message = escape_html(message),
+    )
+}
+
+fn render_ui_document(snapshot: &Snapshot) -> String {
+    let features = SurfaceFeatures::new(UiSurface::Web);
+    let report = serde_json::to_string(&features.capability_report()).unwrap_or_default();
+    let parsed = snapshot.ui_document.as_ref().map_or_else(
+        || UiDocument::parse_str(automata_ui::document::fixtures::RESPONSIVE_PANELS),
+        UiDocument::parse_value,
+    );
+    let document = match parsed {
+        Ok(document) => document,
+        Err(error) => {
+            return render_ui_document_error(&report, error.code(), &error.to_string());
+        }
+    };
+    let resolved = match document.resolve(&binding_snapshot(snapshot), &features) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return render_ui_document_error(&report, error.code(), &error.to_string());
+        }
+    };
+    let label = match &resolved.root {
+        ResolvedNode::Rendered {
+            title: Some(title), ..
+        } => title.clone(),
+        _ => String::from("Workspace panels"),
+    };
+    let root_html = render_resolved_node(&resolved.root);
+    format!(
+        r#"<section class="ui-document" role="region" aria-label="{label}" data-testid="ui-document" data-surface="web" data-schema-version="{schema}" data-fallback-count="{fallback_count}"><pre class="ui-capabilities" data-testid="ui-document-capabilities" hidden>{report}</pre>{root_html}</section>"#,
+        label = escape_html(&label),
+        schema = resolved.schema_version,
+        fallback_count = resolved.fallback_count(),
+        report = escape_html(&report),
+        root_html = root_html,
+    )
+}
+
+fn prop_text(props: &std::collections::BTreeMap<String, Scalar>, key: &str) -> Option<String> {
+    props.get(key).map(Scalar::as_text)
+}
+
+fn default_role(kind: Intrinsic) -> Option<&'static str> {
+    match kind {
+        Intrinsic::Button => Some("button"),
+        Intrinsic::TabStrip => Some("tablist"),
+        Intrinsic::HoverCard => Some("tooltip"),
+        Intrinsic::Toast => Some("status"),
+        Intrinsic::Progress => Some("progressbar"),
+        Intrinsic::Separator => Some("separator"),
+        Intrinsic::List => Some("list"),
+        Intrinsic::Tree => Some("tree"),
+        Intrinsic::Table => Some("table"),
+        Intrinsic::Modal => Some("dialog"),
+        Intrinsic::Card => Some("article"),
+        _ => None,
+    }
+}
+
+fn render_ui_items(items: &[ResolvedItem], in_tabs: bool) -> String {
+    if in_tabs {
+        items
+            .iter()
+            .map(|item| {
+                let active = if item.active { " active" } else { "" };
+                format!(
+                    r#"<button type="button" role="tab" class="ui-tab{active}" aria-selected="{selected}" data-act="session:{id}" data-ui-item="{id}" data-testid="ui-tab-{id}">{text}</button>"#,
+                    selected = item.active,
+                    id = escape_html(&item.id),
+                    text = escape_html(&item.text),
+                )
+            })
+            .collect()
+    } else {
+        items
+            .iter()
+            .map(|item| {
+                let active = if item.active { " active" } else { "" };
+                format!(
+                    r#"<li class="ui-list-item{active}" data-ui-item="{id}" data-testid="ui-item-{id}">{text}</li>"#,
+                    id = escape_html(&item.id),
+                    text = escape_html(&item.text),
+                )
+            })
+            .collect()
+    }
+}
+
+fn render_resolved_node(node: &ResolvedNode) -> String {
+    let ResolvedNode::Rendered {
+        id,
+        kind,
+        text,
+        title,
+        action,
+        hints,
+        props,
+        children,
+        items,
+    } = node
+    else {
+        if let ResolvedNode::Fallback { id, kind, text } = node {
+            return format!(
+                r#"<div class="ui-node ui-fallback" role="note" data-ui-node="{id}" data-ui-kind="{kind}" data-testid="ui-node-{id}">{text}</div>"#,
+                id = escape_html(id),
+                kind = escape_html(kind.as_str()),
+                text = escape_html(text),
+            );
+        }
+        return String::new();
+    };
+    render_rendered_node(
+        id,
+        *kind,
+        text.as_deref(),
+        title.as_deref(),
+        *action,
+        hints,
+        props,
+        children,
+        items,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rendered_node(
+    id: &str,
+    kind: Intrinsic,
+    text: Option<&str>,
+    title: Option<&str>,
+    action: Option<ActionId>,
+    hints: &std::collections::BTreeMap<String, String>,
+    props: &std::collections::BTreeMap<String, Scalar>,
+    children: &[ResolvedNode],
+    items: &[ResolvedItem],
+) -> String {
+    let node_id = escape_html(id);
+    let role = hints
+        .get("web.role")
+        .map(String::as_str)
+        .or_else(|| default_role(kind));
+    let role_attr = role.map_or_else(String::new, |role| {
+        format!(r#" role="{}""#, escape_html(role))
+    });
+    let label = hints
+        .get("web.aria-label")
+        .map(String::as_str)
+        .or(title)
+        .or(text)
+        .unwrap_or(id);
+    let aria_attr = if label.is_empty() {
+        String::new()
+    } else {
+        format!(r#" aria-label="{}""#, escape_html(label))
+    };
+    let text_html = escape_html(text.unwrap_or(""));
+    let title_html = title
+        .filter(|value| !value.is_empty())
+        .map_or_else(String::new, |title| {
+            format!(r#"<span class="ui-title">{}</span>"#, escape_html(title))
+        });
+    let children_html: String = children.iter().map(render_resolved_node).collect();
+    let action_attr = action.map_or_else(String::new, |action| {
+        format!(r#" data-act="ui-action:{}""#, action.as_str())
+    });
+    let testid = format!(
+        r#" data-ui-node="{node_id}" data-ui-kind="{kind}" data-testid="ui-node-{node_id}""#,
+        kind = escape_html(kind.as_str()),
+    );
+    match kind {
+        Intrinsic::Stack
+        | Intrinsic::Row
+        | Intrinsic::Column
+        | Intrinsic::Box
+        | Intrinsic::Border => {
+            let class = match kind {
+                Intrinsic::Stack => "ui-stack",
+                Intrinsic::Row => "ui-row",
+                Intrinsic::Column => "ui-col",
+                Intrinsic::Box => "ui-box",
+                _ => "ui-border",
+            };
+            format!(
+                r#"<div class="ui-node {class}"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
+            )
+        }
+        Intrinsic::Text => format!(
+            r#"<p class="ui-node ui-text"{testid}{role_attr}{aria_attr}>{title_html}{text_html}</p>"#
+        ),
+        Intrinsic::Markdown => format!(
+            r#"<div class="ui-node ui-markdown md"{testid}{role_attr}{aria_attr}>{title_html}<div>{}</div></div>"#,
+            markdown_to_html(text.unwrap_or("")),
+        ),
+        Intrinsic::Code => format!(
+            r#"<pre class="ui-node ui-code"{testid}{role_attr}{aria_attr}><code>{text_html}</code></pre>"#
+        ),
+        Intrinsic::Diff => format!(
+            r#"<pre class="ui-node ui-diff"{testid}{role_attr}{aria_attr}>{text_html}</pre>"#
+        ),
+        Intrinsic::Separator => {
+            format!(r#"<hr class="ui-node ui-separator"{testid}{role_attr}{aria_attr} />"#)
+        }
+        Intrinsic::Progress => {
+            let max = prop_text(props, "max")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(100)
+                .max(1);
+            let value = prop_text(props, "value")
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| text.and_then(|value| value.parse::<u64>().ok()))
+                .unwrap_or(0)
+                .min(max);
+            format!(
+                r#"<progress class="ui-node ui-progress"{testid}{role_attr}{aria_attr} max="{max}" value="{value}">{text_html}</progress>"#
+            )
+        }
+        Intrinsic::List => {
+            let items_html = render_ui_items(items, false);
+            format!(
+                r#"<div class="ui-node ui-list-wrap"{testid}{role_attr}{aria_attr}>{title_html}<ul class="ui-list">{items_html}</ul>{children_html}</div>"#
+            )
+        }
+        Intrinsic::TabStrip => {
+            let tabs_html = render_ui_items(items, true);
+            format!(
+                r#"<div class="ui-node ui-tab-strip"{testid}{role_attr}{aria_attr}>{title_html}<div class="ui-tabs">{tabs_html}{children_html}</div></div>"#
+            )
+        }
+        Intrinsic::HoverCard => format!(
+            r#"<div class="ui-node ui-hover-card"{testid}{role_attr}{aria_attr}>{title_html}<span class="ui-hover-text">{text_html}</span>{children_html}</div>"#
+        ),
+        Intrinsic::Card => format!(
+            r#"<article class="ui-node ui-card"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}{action_attr}</article>"#
+        ),
+        Intrinsic::Button => format!(
+            r#"<button type="button" class="ui-node ui-button"{testid}{role_attr}{aria_attr}{action_attr}>{title_html}{text_html}</button>"#
+        ),
+        Intrinsic::Input => {
+            let input_type = prop_text(props, "type").unwrap_or_else(|| String::from("text"));
+            let placeholder = prop_text(props, "placeholder").unwrap_or_default();
+            format!(
+                r#"<input class="ui-node ui-input" type="{input_type}" value="{text_html}" placeholder="{placeholder}"{testid}{role_attr}{aria_attr} />"#,
+                input_type = escape_html(&input_type),
+                placeholder = escape_html(&placeholder),
+            )
+        }
+        Intrinsic::Select => format!(
+            r#"<select class="ui-node ui-select"{testid}{role_attr}{aria_attr}><option>{text_html}</option></select>"#
+        ),
+        Intrinsic::Toggle => {
+            let checked =
+                prop_text(props, "checked").is_some_and(|value| value == "true" || value == "1");
+            format!(
+                r#"<button type="button" class="ui-node ui-toggle" role="switch" aria-checked="{checked}"{testid}{aria_attr}{action_attr}>{title_html}{text_html}</button>"#
+            )
+        }
+        Intrinsic::Overlay => format!(
+            r#"<div class="ui-node ui-overlay"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
+        ),
+        Intrinsic::Modal => format!(
+            r#"<div class="ui-node ui-modal" aria-modal="true"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
+        ),
+        Intrinsic::Toast => format!(
+            r#"<div class="ui-node ui-toast"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
+        ),
+        Intrinsic::Table => format!(
+            r#"<div class="ui-node ui-table"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
+        ),
+        Intrinsic::Tree => {
+            let items_html = render_ui_items(items, false);
+            format!(
+                r#"<div class="ui-node ui-tree"{testid}{role_attr}{aria_attr}>{title_html}<ul class="ui-list">{items_html}</ul>{text_html}{children_html}</div>"#
+            )
+        }
+        Intrinsic::SceneRef => format!(
+            r#"<div class="ui-node ui-fallback"{testid}{role_attr}{aria_attr}>{text_html}</div>"#
+        ),
+    }
 }
 
 fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
@@ -1825,7 +2166,98 @@ fn parse_block_value(value: &Value) -> Block {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, render_block};
+    use super::{Block, Snapshot, render_block, render_ui_document};
+    use serde_json::{Value, json};
+
+    fn document_snapshot(document: Option<Value>) -> Snapshot {
+        serde_json::from_value(json!({
+            "open_sessions": [
+                {"id": "a", "title": "First", "status": "complete", "active": false},
+                {"id": "b", "title": "Review", "status": "permission", "active": true}
+            ],
+            "sessions": [
+                {"id": "a", "title": "First", "status": "complete", "active": false},
+                {"id": "b", "title": "Review", "status": "permission", "active": true}
+            ],
+            "workspace": {"name": "automata", "path": "/workspace/automata"},
+            "ui_document": document
+        }))
+        .expect("document snapshot")
+    }
+
+    #[test]
+    fn shared_document_renders_accessible_tabs_hover_and_fallback() {
+        let snapshot = document_snapshot(None);
+        let html = render_ui_document(&snapshot);
+        assert!(html.contains(r#"data-testid="ui-document""#), "{html}");
+        assert!(html.contains(r#"role="tablist""#), "{html}");
+        assert!(html.contains(r#"aria-label="Session tabs""#), "{html}");
+        assert!(html.contains(r#"data-act="session:a""#), "{html}");
+        assert!(html.contains(r#"data-testid="ui-tab-b""#), "{html}");
+        assert!(
+            html.contains(r#"aria-selected="true" data-act="session:b""#),
+            "active tab selected: {html}"
+        );
+        assert!(
+            html.contains(r#"data-act="ui-action:new_session""#),
+            "new session button: {html}"
+        );
+        assert!(
+            html.contains(r#"role="tooltip""#) && html.contains("Review - permission"),
+            "hover card: {html}"
+        );
+        assert!(
+            html.contains(r#"data-ui-kind="scene-ref""#)
+                && html.contains("Embedded scene unavailable"),
+            "explicit scene fallback: {html}"
+        );
+        assert!(
+            html.contains("&quot;surface&quot;:&quot;web&quot;")
+                && html.contains("&quot;unsupported&quot;:[&quot;scene-ref&quot;]"),
+            "capability report: {html}"
+        );
+    }
+
+    #[test]
+    fn shared_document_escapes_text_patches_override_and_rejects_unknown_node() {
+        let snapshot = document_snapshot(Some(json!({
+            "schema_version": 1,
+            "root": {
+                "id": "root",
+                "kind": "stack",
+                "children": [{
+                    "id": "text.bad",
+                    "kind": "text",
+                    "text": "<img src=x onerror=alert(1)>"
+                }, {
+                    "id": "surface.scene",
+                    "kind": "scene-ref",
+                    "fallback": "Override fallback"
+                }]
+            }
+        })));
+        let html = render_ui_document(&snapshot);
+        assert!(!html.contains("<img src=x"), "{html}");
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "{html}"
+        );
+        assert!(html.contains("Override fallback"), "{html}");
+
+        let invalid = document_snapshot(Some(json!({
+            "schema_version": 1,
+            "root": {"id": "root", "kind": "script"}
+        })));
+        let error = render_ui_document(&invalid);
+        assert!(
+            error.contains(r#"data-testid="ui-document-error""#),
+            "{error}"
+        );
+        assert!(
+            error.contains(r#"data-error-code="document.invalid_intrinsic""#),
+            "{error}"
+        );
+    }
 
     #[test]
     fn an_operator_question_renders_options_and_free_text_controls() {

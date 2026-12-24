@@ -235,6 +235,16 @@ try {
 
   await test('daemon-backed web opens with real automatad session', async () => {
     assert(await page.getByTestId('composer-input').isVisible(), 'composer visible');
+    assert(await page.getByTestId('ui-document').isVisible(), 'shared document visible');
+    assert(
+      (await page.getByRole('tablist', { name: 'Session tabs' }).count()) === 1,
+      'shared document tabs use daemon snapshot',
+    );
+    assert(
+      (await page.getByTestId('ui-node-surface.scene').innerText()) ===
+        'Embedded scene unavailable',
+      'shared document fallback rendered',
+    );
     assert(errors.length === 0, 'console errors: ' + errors.join('; '));
     await page.screenshot({ path: path.join(artifacts, 'daemon-showcase.png') });
   });

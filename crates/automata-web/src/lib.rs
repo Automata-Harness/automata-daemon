@@ -339,6 +339,9 @@ impl WebState {
             lock(&self.inner).snapshot()
         };
         self.attach_plugin_controls(&mut snapshot, surface);
+        if surface == automata_core::Surface::Web && snapshot.get("ui_document").is_none() {
+            snapshot["ui_document"] = default_ui_document();
+        }
         snapshot
     }
 
@@ -1739,6 +1742,7 @@ struct State {
     effort: Effort,
     goal: Value,
     plugins: Vec<Value>,
+    ui_document: Option<Value>,
 }
 
 struct Session {
@@ -1901,6 +1905,7 @@ impl State {
                 json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
                 json!({"name": "go-ui-panels", "state": "active", "description": "Go UI plugin: custom inspector panels rendered through scene fragments."}),
             ],
+            ui_document: None,
         }
     }
 
@@ -1910,6 +1915,11 @@ impl State {
             "empty" => Ok(Self::empty()),
             "permission" => Ok(Self::permission_scenario()),
             "long" => Ok(Self::long()),
+            "document_override" => {
+                let mut state = Self::showcase();
+                state.ui_document = Some(document_override_fixture());
+                Ok(state)
+            }
             other => Err(ActionError::new(
                 "unknown_scenario",
                 format!("unknown scenario `{other}`"),
@@ -1955,6 +1965,7 @@ impl State {
             plugins: vec![
                 json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
             ],
+            ui_document: None,
         }
     }
 
@@ -2089,9 +2100,55 @@ impl State {
                 "status": "ready",
             },
             "plugins": self.plugins,
+            "ui_document": self.ui_document.clone().unwrap_or_else(default_ui_document),
             "error": Value::Null,
         })
     }
+}
+
+fn default_ui_document() -> Value {
+    serde_json::from_str(automata_ui::document::fixtures::RESPONSIVE_PANELS).unwrap_or(Value::Null)
+}
+
+fn document_override_fixture() -> Value {
+    let mut document = default_ui_document();
+    let Some(root) = document.get_mut("root").and_then(Value::as_object_mut) else {
+        return document;
+    };
+    root.insert(String::from("title"), json!("Workspace panels override"));
+    let Some(children) = root.get_mut("children").and_then(Value::as_array_mut) else {
+        return document;
+    };
+    children.insert(
+        0,
+        json!({
+            "id": "override.banner",
+            "kind": "text",
+            "text": "Document override active",
+            "hints": {"web.role": "status", "gui.role": "status"},
+            "fallback": "Override"
+        }),
+    );
+    for child in children.iter_mut() {
+        match child.get("id").and_then(Value::as_str) {
+            Some("session_tabs") => {
+                child["bind"]["take"] = json!(2);
+                if let Some(new_tab) = child
+                    .get_mut("children")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|tabs| tabs.first_mut())
+                {
+                    new_tab["text"] = json!("New override session");
+                    new_tab["hints"]["web.aria-label"] = json!("New override session");
+                }
+            }
+            Some("surface.scene") => {
+                child["fallback"] = json!("Scene override fallback");
+            }
+            _ => {}
+        }
+    }
+    document
 }
 
 /// Apply one goal command to the scenario backend's active goal, mirroring the
@@ -3091,6 +3148,31 @@ mod tests {
         assert_eq!(
             ThemeCatalog::bundled().get("ayu-dark").unwrap().name,
             "ayu-dark"
+        );
+        assert_eq!(snapshot["ui_document"]["schema_version"], 1);
+        assert_eq!(snapshot["ui_document"]["root"]["id"], "surface.panels");
+    }
+
+    #[test]
+    fn document_override_scenario_patches_shared_snapshot_document() {
+        let web = WebState::new(0);
+        let default_snapshot = web.snapshot();
+        let overridden = web
+            .apply_sync(&json!({"type": "reset", "scenario": "document_override"}))
+            .expect("document override scenario");
+        let document = &overridden["ui_document"];
+        assert_eq!(document["root"]["title"], "Workspace panels override");
+        assert_eq!(document["root"]["children"][0]["id"], "override.banner");
+        assert_eq!(document["root"]["children"][1]["bind"]["take"], 2);
+        assert_eq!(
+            document["root"]["children"][4]["fallback"],
+            "Scene override fallback"
+        );
+        assert_ne!(default_snapshot["ui_document"], overridden["ui_document"]);
+        assert_eq!(
+            overridden["open_sessions"].as_array().map(Vec::len),
+            Some(5),
+            "network snapshot contract remains present"
         );
     }
 

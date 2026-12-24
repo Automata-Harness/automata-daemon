@@ -125,6 +125,116 @@ await test('showcase opens with title, sessions, transcript and inspector', asyn
   await page.screenshot({ path: path.join(artifacts, 'desktop-showcase.png') });
 });
 
+await test('shared UI document renders tabs, hover, fallback and capability report', async () => {
+  await fresh('showcase');
+  const region = page.getByTestId('ui-document');
+  await region.waitFor();
+  assert(await region.isVisible(), 'shared document region visible');
+  assert((await region.getAttribute('data-surface')) === 'web', 'web surface');
+  assert((await region.getAttribute('data-schema-version')) === '1', 'schema version');
+  assert((await region.getAttribute('data-fallback-count')) === '1', 'one fallback');
+  const tablist = page.getByRole('tablist', { name: 'Session tabs' });
+  assert(await tablist.isVisible(), 'accessible tablist');
+  assert((await region.getByRole('tab').count()) === 5, 'five session tabs');
+  const activeTab = page.getByTestId('ui-tab-sess_parser');
+  assert((await activeTab.getAttribute('aria-selected')) === 'true', 'active tab selected');
+  assert((await activeTab.innerText()) === 'Fix streamed parser', 'active tab label');
+  const hover = page.getByTestId('ui-node-session_tab_hover');
+  assert((await hover.getAttribute('role')) === 'tooltip', 'hover role');
+  assert(
+    (await hover.innerText()).includes('Fix streamed parser - complete'),
+    'hover bound to active session: ' + (await hover.innerText()),
+  );
+  const fallback = page.getByTestId('ui-node-surface.scene');
+  assert(
+    (await fallback.innerText()) === 'Embedded scene unavailable',
+    'unsupported scene fallback',
+  );
+  const caps = await page.getByTestId('ui-document-capabilities').textContent();
+  assert(caps.includes('"surface":"web"'), 'capability surface: ' + caps);
+  assert(caps.includes('"unsupported":["scene-ref"]'), 'capability unsupported: ' + caps);
+  await page.screenshot({ path: path.join(artifacts, 'ui-document.png') });
+});
+
+await test('shared UI document tabs and actions work by keyboard', async () => {
+  await fresh('showcase');
+  const newButton = page.getByTestId('ui-node-session_tabs.new');
+  assert((await newButton.getAttribute('aria-label')) === 'New session', 'new session label');
+  await newButton.focus();
+  assert(
+    await newButton.evaluate((el) => el === document.activeElement),
+    'new session focused',
+  );
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelectorAll('.ui-tab').length === 6);
+  assert(
+    (await page.getByTestId('ui-document').getByRole('tab').count()) === 6,
+    'keyboard created tab',
+  );
+  await page.getByTestId('ui-tab-sess_review').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="ui-tab-sess_review"]')?.getAttribute('aria-selected') === 'true',
+  );
+  assert(
+    (await page.getByTestId('session-title').innerText()) === 'Review parser patch',
+    'keyboard selected session',
+  );
+});
+
+await test('document_override scenario patches the shared UI document output', async () => {
+  await fresh('document_override');
+  assert(
+    (await page.getByTestId('ui-node-override.banner').innerText()) ===
+      'Document override active',
+    'override banner rendered',
+  );
+  assert(
+    (await page.getByTestId('ui-node-session_tabs.new').innerText()) ===
+      'New override session',
+    'override button text',
+  );
+  assert(
+    (await page.getByTestId('ui-document').getByRole('tab').count()) === 2,
+    'override take limit',
+  );
+  assert(
+    (await page.getByTestId('ui-node-surface.scene').innerText()) ===
+      'Scene override fallback',
+    'override fallback text',
+  );
+  await page.screenshot({ path: path.join(artifacts, 'ui-document-override.png') });
+  await fresh('showcase');
+});
+
+await test('plugin control document patches appear in the shared snapshot', async () => {
+  await fresh('showcase');
+  const apply = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'plugin_control',
+      plugin: 'ui-panels',
+      action: { type: 'apply', style: 'folio', theme: 'ayu-light' },
+    }),
+  });
+  const applied = await apply.json();
+  assert(apply.ok, `plugin_control apply failed: ${apply.status}`);
+  assert(applied.plugin_control.applied.style === 'folio', 'plugin document style patch');
+  assert(applied.plugin_control.applied.theme === 'ayu-light', 'plugin document theme patch');
+  assert(applied.ui_document.schema_version === 1, 'shared document remains in snapshot');
+  const restore = await fetch(`${base}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    body: JSON.stringify({
+      type: 'plugin_control',
+      plugin: 'ui-panels',
+      action: { type: 'apply', style: 'loom', theme: 'ayu-dark' },
+    }),
+  });
+  assert(restore.ok, 'restore plugin document state');
+});
+
 await test('no page overflow and math fits at desktop/tablet/narrow widths', async () => {
   for (const width of [1440, 1280, 1024, 768, 500, 390]) {
     await page.setViewportSize({ width, height: width <= 500 ? 844 : 800 });
