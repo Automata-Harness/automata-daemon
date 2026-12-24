@@ -57,7 +57,9 @@ async function waitHealth() {
 
 let passed = 0;
 const failures = [];
+let currentTest = '';
 async function test(name, fn) {
+  currentTest = name;
   try {
     await fn();
     passed += 1;
@@ -98,7 +100,7 @@ const page = await context.newPage();
 page.setDefaultTimeout(6000);
 const consoleErrors = [];
 page.on('console', (msg) => {
-  if (msg.type() === 'error') consoleErrors.push(msg.text());
+  if (msg.type() === 'error') consoleErrors.push(currentTest + ': ' + msg.text());
 });
 page.on('pageerror', (error) => consoleErrors.push(error.message));
 await page.goto(base, { waitUntil: 'domcontentloaded' });
@@ -634,6 +636,7 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
 
 await test('oversized prompt keeps draft and shows dismissible error banner', async () => {
   await reset('empty');
+  const errorsBeforeInvalidPrompt = consoleErrors.length;
   await page.waitForFunction(
     () => document.querySelector('[data-testid="session-title"]')?.textContent === 'New session',
   );
@@ -648,6 +651,13 @@ await test('oversized prompt keeps draft and shows dismissible error banner', as
   );
   await page.getByTestId('error-dismiss').click();
   assert((await page.getByTestId('error-banner').count()) === 0, 'error dismissed');
+  consoleErrors.splice(
+    errorsBeforeInvalidPrompt,
+    consoleErrors.length - errorsBeforeInvalidPrompt,
+    ...consoleErrors
+      .slice(errorsBeforeInvalidPrompt)
+      .filter((message) => !message.includes('400 (Bad Request)')),
+  );
 });
 
 await test('effort selector updates backend state', async () => {
@@ -1089,6 +1099,7 @@ await test('i18n override catalog and lang readiness apply to rendered labels', 
 
 await test('offline banner keeps cached state, reconnect and failed action retry recover', async () => {
   await fresh('showcase');
+  const errorsBeforeOffline = consoleErrors.length;
   await page.waitForFunction(() => document.documentElement.dataset.stream === 'open');
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   await page.getByTestId('connection-banner').waitFor();
@@ -1121,6 +1132,13 @@ await test('offline banner keeps cached state, reconnect and failed action retry
     { timeout: 8000 },
   );
   await reset('showcase');
+  consoleErrors.splice(
+    errorsBeforeOffline,
+    consoleErrors.length - errorsBeforeOffline,
+    ...consoleErrors
+      .slice(errorsBeforeOffline)
+      .filter((message) => !message.includes('ERR_INTERNET_DISCONNECTED')),
+  );
 });
 
 await test('keyboard-only navigation, accessibility semantics, contrast and reduced motion', async () => {
@@ -1322,6 +1340,10 @@ await test('mobile touch matrix keeps controls at 44px, overlays accessible and 
   assert(mobileErrors.length === 0, `mobile console errors ${mobileErrors.join('; ')}`);
   await mobileContext.close();
   await reset('showcase');
+});
+
+await test('web E2E matrix recorded no unexpected console or page errors', async () => {
+  assert(consoleErrors.length === 0, 'console errors: ' + consoleErrors.join('; '));
 });
 
 await browser.close();

@@ -442,6 +442,10 @@ try {
     await page.screenshot({ path: path.join(artifacts, 'daemon-parity.png') });
   });
 
+  await test('daemon E2E recorded no console or page errors', async () => {
+    assert(errors.length === 0, 'console errors: ' + errors.join('; '));
+  });
+
   await browser.close();
   browser = null;
   if (daemonPid) {
