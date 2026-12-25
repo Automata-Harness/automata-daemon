@@ -191,6 +191,7 @@ fn discover_models(
 mod checkpoint;
 mod daemon;
 mod notifications;
+pub mod terminal;
 use daemon::DaemonRuntime;
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
@@ -557,6 +558,20 @@ impl WebState {
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
         self.attach_session_memory(&mut snapshot);
+        snapshot
+    }
+
+    /// Snapshot for one surface with an optional read-only observer projection.
+    #[must_use]
+    pub fn snapshot_for_surface_with_observer(
+        &self,
+        surface: automata_core::Surface,
+        observer: bool,
+    ) -> Value {
+        let mut snapshot = self.snapshot_for_surface(surface);
+        if observer {
+            crate::terminal::mark_observer(&mut snapshot);
+        }
         snapshot
     }
 
@@ -2104,6 +2119,9 @@ impl WebState {
                 drop(state);
                 Ok(self.commit())
             }
+            "terminal_run" | "terminal_interrupt" | "terminal_terminate" | "terminal_create" => {
+                self.terminal_action(action, kind)
+            }
             "attachment_put" | "attachment_list" | "attachment_get" | "attachment_gc" => {
                 let mut state = lock(&self.inner);
                 let revision = state.revision;
@@ -2339,7 +2357,8 @@ impl WebState {
             | "harness_pause" | "pause_harness" | "harness_resume" | "resume_harness"
             | "queue_cancel" | "queue_update" | "queue_take" | "queue_clear" | "queue_resume"
             | "rewind_revision" | "rewind" | "rewind_fork" | "rewind_undo" | "attachment_put"
-            | "attachment_list" | "attachment_get" | "attachment_gc" => {
+            | "attachment_list" | "attachment_get" | "attachment_gc" | "terminal_run"
+            | "terminal_interrupt" | "terminal_terminate" | "terminal_create" => {
                 self.apply_sync_for(action, surface)
             }
             _ => Err(ActionError::new(
@@ -2404,6 +2423,147 @@ impl WebState {
             return daemon.apply_sync(&forward);
         }
         self.apply_sync(&forward)
+    }
+
+    fn terminal_action(&self, action: &Value, kind: &str) -> Result<Value, ActionError> {
+        let terminal_id = action
+            .get("terminal_id")
+            .or_else(|| action.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("main")
+            .to_owned();
+        let mut cell_id = String::new();
+        let mut finish_async = false;
+        {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let active = state
+                .sessions
+                .get_mut(active_index)
+                .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
+            match kind {
+                "terminal_run" => {
+                    let code = action
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|code| !code.is_empty())
+                        .ok_or_else(|| ActionError::new("invalid_request", "code is required"))?;
+                    let number = active.cells;
+                    active.cells += 1;
+                    cell_id = format!("cell-{number}");
+                    let run_id = format!("{terminal_id}-run-{}", number + 1);
+                    let purpose = active
+                        .transcript
+                        .iter()
+                        .rev()
+                        .find(|block| {
+                            block.get("type") == Some(&json!("cell"))
+                                && block.get("terminal_id").and_then(Value::as_str)
+                                    == Some(terminal_id.as_str())
+                        })
+                        .and_then(|block| block.get("purpose").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("python terminal {terminal_id}"));
+                    active.transcript.push(json!({
+                        "type": "cell",
+                        "id": cell_id,
+                        "n": number,
+                        "run_id": run_id,
+                        "terminal_id": terminal_id,
+                        "purpose": purpose,
+                        "state": "running",
+                        "terminal_state": "running",
+                        "code": code,
+                        "stdout": "live output\n",
+                        "result": "",
+                        "annotations": [],
+                    }));
+                    active.status = String::from("streaming");
+                    finish_async = true;
+                }
+                "terminal_interrupt" => {
+                    for block in &mut active.transcript {
+                        if block.get("type") == Some(&json!("cell"))
+                            && block.get("terminal_id").and_then(Value::as_str)
+                                == Some(terminal_id.as_str())
+                            && block.get("state") == Some(&json!("running"))
+                        {
+                            block["state"] = json!("cancelled");
+                            block["terminal_state"] = json!("interrupted");
+                            let stdout = block
+                                .get("stdout")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            block["stdout"] = json!(format!("{stdout}interrupted\n"));
+                        }
+                    }
+                    active.status = String::from("complete");
+                }
+                "terminal_terminate" => {
+                    for block in &mut active.transcript {
+                        if block.get("type") == Some(&json!("cell"))
+                            && block.get("terminal_id").and_then(Value::as_str)
+                                == Some(terminal_id.as_str())
+                        {
+                            block["terminal_state"] = json!("terminated");
+                            if block.get("state") == Some(&json!("running")) {
+                                block["state"] = json!("cancelled");
+                            }
+                        }
+                    }
+                    active.status = String::from("complete");
+                }
+                "terminal_create" => {
+                    let number = active.cells;
+                    active.cells += 1;
+                    active.transcript.push(json!({
+                        "type": "cell",
+                        "id": format!("cell-{number}"),
+                        "n": number,
+                        "run_id": format!("{terminal_id}-run-1"),
+                        "terminal_id": terminal_id,
+                        "purpose": action.get("purpose").and_then(Value::as_str).unwrap_or("python terminal"),
+                        "state": "ok",
+                        "terminal_state": "idle",
+                        "code": "",
+                        "stdout": "",
+                        "result": "",
+                        "annotations": [],
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let snapshot = self.commit();
+        if finish_async {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let web = self.clone();
+                let step = Duration::from_millis(self.step_ms);
+                let id = cell_id;
+                handle.spawn(async move {
+                    tokio::time::sleep(step).await;
+                    let mut state = lock(&web.inner);
+                    let active_index = state.active;
+                    if let Some(active) = state.sessions.get_mut(active_index) {
+                        if let Some(block) = active.transcript.iter_mut().find(|block| {
+                            block.get("id").and_then(Value::as_str) == Some(id.as_str())
+                        }) {
+                            block["state"] = json!("ok");
+                            block["terminal_state"] = json!("idle");
+                            block["stdout"] = json!("live output\nfinished\n");
+                            block["result"] = json!("ok");
+                        }
+                        active.status = String::from("complete");
+                    }
+                    drop(state);
+                    web.commit();
+                });
+            }
+        }
+        Ok(snapshot)
     }
 
     fn submit(&self, action: &Value) -> Result<Value, ActionError> {
@@ -3098,6 +3258,7 @@ impl State {
     fn scenario(name: &str) -> Result<Self, ActionError> {
         match name {
             "showcase" => Ok(Self::showcase()),
+            "terminal" => Ok(Self::terminal_scenario()),
             "empty" => Ok(Self::empty()),
             "permission" => Ok(Self::permission_scenario()),
             "question" => Ok(Self::question_scenario()),
@@ -3175,6 +3336,59 @@ impl State {
             ],
             ui_document: None,
         }
+    }
+
+    fn terminal_scenario() -> Self {
+        let mut state = Self::empty();
+        state.epoch = 6;
+        state.sessions[0].id = "sess_terminal".to_owned();
+        state.sessions[0].title = "Terminal workspace".to_owned();
+        state.sessions[0].status = "complete".to_owned();
+        state.sessions[0].cells = 5;
+        state.open_sessions = vec![String::from("sess_terminal")];
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-terminal", "text": "Inspect the terminal transcript and run a live probe."}),
+            json!({
+                "type": "cell", "id": "cell-main-0", "n": 0, "run_id": "main-run-1",
+                "terminal_id": "main", "purpose": "primary python", "state": "ok",
+                "code": "print('main ready')\n21 * 2", "stdout": "\u{1b}[31mmain ready\u{1b}[0m\n",
+                "result": "42", "annotations": []
+            }),
+            json!({
+                "type": "cell", "id": "cell-main-1", "n": 1, "run_id": "main-run-2",
+                "terminal_id": "main", "purpose": "primary python", "state": "ok",
+                "code": "automata.fs.edit('note.py', 'old', 'new')", "stdout": "",
+                "result": "edited note.py", "annotations": [],
+                "semantic_cells": [
+                    {"cell": "diff", "path": "note.py", "summary": "Edited note.py",
+                     "diff": "--- a/note.py\n+++ b/note.py\n@@ -1 +1 @@\n-old\n+new\n"},
+                    {"cell": "table", "columns": ["file", "result"], "rows": [["note.py", "ok"]]},
+                    {"cell": "markdown", "text": "**Edited** note.py safely <script>alert(1)</script> [link](javascript:alert(1)) ![img](http://evil/x.png) "}
+                ],
+                "unknown_events": [
+                    {"kind": "mystery_event", "payload": {"text": "unknown event fallback"}}
+                ]
+            }),
+            json!({
+                "type": "cell", "id": "cell-worker-0", "n": 2, "run_id": "worker-run-1",
+                "terminal_id": "worker", "purpose": "worker build", "state": "running",
+                "terminal_state": "running", "code": "print('live line')",
+                "stdout": "live line\n", "result": "", "annotations": []
+            }),
+            json!({
+                "type": "cell", "id": "cell-build-0", "n": 3, "run_id": "build-run-1",
+                "terminal_id": "build", "purpose": "build program", "terminal_kind": "program",
+                "state": "ok", "terminal_state": "exited", "code": "printf 'built\\n'",
+                "stdout": "built\n", "result": "", "annotations": []
+            }),
+            json!({
+                "type": "cell", "id": "cell-retired-0", "n": 4, "run_id": "retired-run-1",
+                "terminal_id": "retired", "purpose": "retired terminal", "state": "cancelled",
+                "terminal_state": "terminated", "code": "while True: pass",
+                "stdout": "", "result": "", "annotations": []
+            }),
+        ];
+        state
     }
 
     fn permission_scenario() -> Self {
@@ -3284,7 +3498,7 @@ impl State {
                 }))
             })
             .collect();
-        json!({
+        let mut snapshot = json!({
             "epoch": self.epoch,
             "revision": self.revision,
             "status": active.status,
@@ -3328,7 +3542,15 @@ impl State {
             "plugins": self.plugins,
             "ui_document": self.ui_document.clone().unwrap_or_else(default_ui_document),
             "error": Value::Null,
-        })
+        });
+        crate::terminal::attach_terminal_projection(
+            &mut snapshot,
+            &active.transcript,
+            &active.id,
+            false,
+            self.revision,
+        );
+        snapshot
     }
 }
 
@@ -3799,7 +4021,7 @@ fn showcase_transcript() -> Vec<Value> {
         json!({"type": "cell", "id": "cell-2", "n": 2, "code": "for chunk in ['{\"a\":', '1}', '{\"b\": 2}']:\n    print('chunk', feed(chunk))", "state": "error", "stdout": "running 3 chunks…\nchunk 1 → queued preview\nchunk 2 → committed cell 0\n", "result": "", "traceback": "Traceback (most recent call last):\n  File \"<cell>\", line 2, in <module>\n    print('chunk', feed(chunk))\nAssertionError: chunk 3 should not commit a new cell", "annotations": ["probe"]}),
         json!({"type": "thought", "id": "thought-2", "seconds": 6.1, "text": "The second cell was committed at the chunk boundary, which confirms the hypothesis."}),
         json!({"type": "permission", "id": "perm-1", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "approved"}),
-        json!({"type": "cell", "id": "cell-3", "n": 3, "code": "patch = build_patch('src/stream/parser.py', lines=4, removed=2)\napply_patch(patch)\npatch.summary", "state": "ok", "stdout": "1 file changed · +4 −2\n", "result": "patch-applied", "annotations": []}),
+        json!({"type": "cell", "id": "cell-3", "n": 3, "code": "patch = build_patch('src/stream/parser.py', lines=4, removed=2)\napply_patch(patch)\npatch.summary", "state": "ok", "stdout": "1 file changed · +4 −2\n", "result": "patch-applied", "annotations": [], "semantic_cells": [{"cell": "diff", "path": "src/stream/parser.py", "summary": "Edited src/stream/parser.py", "diff": "--- a/src/stream/parser.py\n+++ b/src/stream/parser.py\n@@ -1 +1 @@\n-guess_kind(entry)\n+block.closed and block.valid\n"}]}),
         json!({"type": "cell", "id": "cell-4", "n": 4, "code": "for chunk in chunks_after_fix():\n    print('chunk', chunk.step, '→', chunk.outcome)", "state": "ok", "stdout": "chunk 1 → preview\nchunk 2 → closed, valid\nchunk 3 → no new cell\n", "result": "", "annotations": []}),
         json!({"type": "say", "id": "say-math", "say_kind": "math", "title": "", "text": "commit(b) ⟺ b.closed ∧ b.inputValid", "caption": "Committed only after the block boundary closes."}),
         json!({"type": "say", "id": "say-diagram", "say_kind": "diagram", "title": "Decoder flow after the fix", "caption": "Decoder flow after the fix", "labels": ["stream chunks", "block assembler", "closed ∧ valid", "kernel queue", "cell result"]}),
@@ -4263,20 +4485,40 @@ fn request_surface(
     Ok(surface)
 }
 
-async fn state(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+fn query_observer(query: &HashMap<String, String>) -> bool {
+    query
+        .get("observer")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+async fn state(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     match request_surface(&headers, automata_core::Surface::Web, None) {
-        Ok(surface) => json_response(StatusCode::OK, &web.snapshot_for_surface(surface)),
+        Ok(surface) => json_response(
+            StatusCode::OK,
+            &web.snapshot_for_surface_with_observer(surface, query_observer(&query)),
+        ),
         Err((status, body)) => json_response(status, &body),
     }
 }
 
-async fn tui_state(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+async fn tui_state(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     match request_surface(
         &headers,
         automata_core::Surface::Tui,
         Some(automata_core::Surface::Tui),
     ) {
-        Ok(surface) => json_response(StatusCode::OK, &web.snapshot_for_surface(surface)),
+        Ok(surface) => json_response(
+            StatusCode::OK,
+            &web.snapshot_for_surface_with_observer(surface, query_observer(&query)),
+        ),
         Err((status, body)) => json_response(status, &body),
     }
 }
@@ -4304,22 +4546,27 @@ async fn tui_context(
     json_response(StatusCode::OK, &json!({"rounds": web.context_rounds()}))
 }
 
-async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+async fn events(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let surface = match request_surface(&headers, automata_core::Surface::Web, None) {
         Ok(surface) => surface,
         Err((status, body)) => return json_response(status, &body),
     };
+    let observer = query_observer(&query);
     let presence = web.connect_client(surface);
-    let initial = web.snapshot_for_surface(surface);
+    let initial = web.snapshot_for_surface_with_observer(surface, observer);
     let receiver = web.updates.subscribe();
     let stream = stream::unfold(
-        (Some(initial), receiver, web, surface, presence),
-        |(initial, mut receiver, web, surface, presence)| async move {
+        (Some(initial), receiver, web, surface, presence, observer),
+        |(initial, mut receiver, web, surface, presence, observer)| async move {
             if let Some(snapshot) = initial {
                 let data = snapshot.to_string();
                 return Some((
                     Ok::<Event, Infallible>(Event::default().data(data)),
-                    (None, receiver, web, surface, presence),
+                    (None, receiver, web, surface, presence, observer),
                 ));
             }
             match receiver.recv().await {
@@ -4332,17 +4579,20 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                     web.attach_plugin_registry(&mut snapshot);
                     web.attach_admin(&mut snapshot);
                     web.attach_session_memory(&mut snapshot);
+                    if observer {
+                        crate::terminal::mark_observer(&mut snapshot);
+                    }
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
-                        (None, receiver, web, surface, presence),
+                        (None, receiver, web, surface, presence, observer),
                     ))
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let snapshot = json!({"type": "lagged"});
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(snapshot.to_string())),
-                        (None, receiver, web, surface, presence),
+                        (None, receiver, web, surface, presence, observer),
                     ))
                 }
                 Err(broadcast::error::RecvError::Closed) => None,
@@ -6517,8 +6767,15 @@ impl WebState {
 async fn action(
     AxumState(web): AxumState<WebState>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
+    if query_observer(&query) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"error": "observer is read-only", "code": "terminal.read_only"}),
+        );
+    }
     if !web.allow_action() {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,

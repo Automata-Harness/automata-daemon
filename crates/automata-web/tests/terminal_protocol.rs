@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! T-13 terminal protocol projection, delta reconnect and observer tests.
+
+use automata_web::WebState;
+use automata_web::terminal::{
+    TERMINAL_SNAPSHOT_SCHEMA, attach_terminal_projection, event_fallback_text, mark_observer,
+    project_terminals, rebuild_from_snapshot, sanitize_markdown, sanitize_text, terminal_snapshot,
+};
+use serde_json::{Value, json};
+
+fn transcript() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "cell", "id": "cell-0", "n": 0, "run_id": "main-run-1",
+            "terminal_id": "main", "purpose": "primary python", "state": "ok",
+            "code": "print('main')\n21 * 2", "stdout": "main\n", "result": "42",
+            "annotations": []
+        }),
+        json!({
+            "type": "cell", "id": "cell-1", "n": 1, "run_id": "main-run-2",
+            "terminal_id": "main", "purpose": "primary python", "state": "ok",
+            "code": "automata.fs.edit('note.py', 'old', 'new')", "stdout": "",
+            "result": "edited", "annotations": [],
+            "semantic_cells": [
+                {"cell": "diff", "path": "note.py", "summary": "Edited note.py", "diff": "-old\n+new\n"},
+                {"cell": "table", "columns": ["file", "result"], "rows": [["note.py", "ok"]]},
+                {"cell": "markdown", "text": "**safe**"}
+            ]
+        }),
+        json!({
+            "type": "cell", "id": "cell-2", "n": 2, "run_id": "worker-run-1",
+            "terminal_id": "worker", "purpose": "worker build", "state": "running",
+            "terminal_state": "running", "code": "print('live')",
+            "stdout": "live line\n", "result": "", "annotations": []
+        }),
+        json!({
+            "type": "cell", "id": "cell-3", "n": 3, "run_id": "build-run-1",
+            "terminal_id": "build", "purpose": "build program", "terminal_kind": "program",
+            "state": "ok", "terminal_state": "exited", "code": "true",
+            "stdout": "", "result": "", "annotations": []
+        }),
+    ]
+}
+
+#[test]
+fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown() {
+    let (terminals, deltas) = project_terminals(&transcript(), "chat", false, 4);
+    assert_eq!(terminals.len(), 3);
+    let main = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == "main")
+        .expect("main terminal");
+    assert_eq!(main["purpose"], "primary python");
+    assert_eq!(main["state"], "idle");
+    let events = main["events"].as_array().expect("events");
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert_eq!(kinds[0], "run_started");
+    assert!(kinds.contains(&"output_delta"));
+    assert!(kinds.contains(&"semantic_cell"));
+    assert!(kinds.contains(&"run_finished"));
+    assert_eq!(
+        events[0]["payload"]["kind"], "run_boundary",
+        "run_started carries run boundary metadata"
+    );
+    let diff = events
+        .iter()
+        .find(|event| event["kind"] == "semantic_cell" && event["payload"]["cell"] == "diff")
+        .expect("diff semantic cell");
+    assert!(
+        diff["payload"]["diff"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+new")
+    );
+    let worker = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == "worker")
+        .expect("worker terminal");
+    assert_eq!(worker["state"], "running");
+    let build = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == "build")
+        .expect("build terminal");
+    assert_eq!(build["state"], "exited");
+    assert_eq!(build["kind"], "program");
+    let snapshot = terminal_snapshot("chat", "chat", false, 4000, &terminals, &deltas);
+    assert_eq!(snapshot["schema"], TERMINAL_SNAPSHOT_SCHEMA);
+    assert_eq!(snapshot["sequence"], deltas.len());
+    assert_eq!(snapshot["terminals"].as_array().map(Vec::len), Some(3));
+    // Reconnect rebuild: truncate to first event per terminal and apply deltas.
+    let mut base = snapshot;
+    for terminal in base["terminals"].as_array_mut().expect("terminals") {
+        if let Some(events) = terminal["events"].as_array_mut() {
+            events.truncate(1);
+            terminal["cursor"] = json!("c0:1");
+        }
+    }
+    let rebuilt = rebuild_from_snapshot(&base, &deltas);
+    assert_eq!(Value::Array(rebuilt), Value::Array(terminals));
+    // Unknown event kind has a bounded text fallback.
+    let unknown = json!({"kind": "mystery_event", "payload": {"text": "unknown payload"}});
+    let fallback = event_fallback_text(&unknown);
+    assert!(fallback.contains("mystery_event"), "{fallback}");
+    assert!(fallback.contains("unknown payload"), "{fallback}");
+    let other = json!({"kind": "mystery_event", "payload": {"blob": "x".repeat(2000)}});
+    assert!(event_fallback_text(&other).chars().count() < 600);
+}
+
+#[test]
+fn terminal_sanitizers_strip_ansi_html_links_images_and_cap_size() {
+    let dirty =
+        "\u{1b}[31mred\u{1b}[0m [click](javascript:alert(1)) ![img](data:image/png;base64,AAAA)";
+    let clean = sanitize_markdown(dirty, 1000);
+    assert!(!clean.contains('\u{1b}'), "{clean}");
+    assert!(!clean.contains("javascript:"), "{clean}");
+    assert!(!clean.contains("data:image"), "{clean}");
+    assert!(clean.contains("click"), "{clean}");
+    assert!(clean.contains("img"), "{clean}");
+    let capped = sanitize_text(&"x".repeat(50_000), 200);
+    assert!(capped.chars().count() <= 200);
+    assert!(capped.contains("truncated"));
+}
+
+#[test]
+fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
+    let web = WebState::new(0);
+    web.reset("terminal").expect("terminal scenario");
+    let owner = web.snapshot();
+    let terminals = owner["terminals"].as_array().expect("terminals");
+    assert!(terminals.len() >= 4, "{terminals:?}");
+    let ids: Vec<&str> = terminals
+        .iter()
+        .filter_map(|terminal| terminal["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"main"));
+    assert!(ids.contains(&"worker"));
+    assert_eq!(
+        owner["terminal_snapshot"]["schema"],
+        TERMINAL_SNAPSHOT_SCHEMA
+    );
+    let observer = web.snapshot_for_surface_with_observer(automata_core::Surface::Web, true);
+    assert_eq!(observer["read_only"], true);
+    assert_eq!(observer["observer"], true);
+    for terminal in observer["terminals"]
+        .as_array()
+        .expect("observer terminals")
+    {
+        assert_eq!(terminal["read_only"], true);
+        for event in terminal["events"].as_array().expect("events") {
+            assert_eq!(event["read_only"], true);
+        }
+    }
+    assert_eq!(observer["terminal_snapshot"]["read_only"], true);
+    let mut marked = owner.clone();
+    mark_observer(&mut marked);
+    assert_eq!(marked["read_only"], true);
+    attach_terminal_projection(&mut marked, &transcript(), "chat", true, 9);
+    assert_eq!(marked["terminal_snapshot"]["read_only"], true);
+}

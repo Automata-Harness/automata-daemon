@@ -273,13 +273,13 @@ try {
     assert(text.includes('fixture ran'), 'kernel stdout projected: ' + text.slice(0, 400));
     assert(text.includes('42'), 'kernel result projected');
     assert(text.includes('Fixture done'), 'final answer say projected');
-    const cell = page.getByTestId('cell-0');
-    assert((await cell.innerText()).toLowerCase().includes('done'), 'cell done');
+    const run = page.getByTestId('terminal-run-0');
+    assert((await run.innerText()).toLowerCase().includes('ok'), 'terminal run done');
   });
 
-  await test('rerun executes in real sandboxed kernel as new cell', async () => {
-    await page.getByTestId('cell-rerun-0').click();
-    await page.waitForFunction(() => document.querySelectorAll('article.cell').length >= 2, null, {
+  await test('rerun executes in real sandboxed kernel as new terminal run', async () => {
+    await page.getByTestId('terminal-rerun-0').click();
+    await page.waitForFunction(() => document.querySelectorAll('.terminal-run').length >= 2, null, {
       timeout: 15000,
     });
     await page.waitForFunction(
@@ -291,10 +291,10 @@ try {
       null,
       { timeout: 15000 },
     );
-    const cell = page.getByTestId('cell-1');
-    assert((await cell.innerText()).includes('rerun of cell 0'), 'rerun label');
+    const run = page.getByTestId('terminal-run-1');
+    assert((await run.innerText()).includes('rerun of cell 0'), 'rerun label');
     assert(
-      (await cell.innerText()).includes('fixture ran') || (await cell.innerText()).includes('42'),
+      (await run.innerText()).includes('fixture ran') || (await run.innerText()).includes('42'),
       'rerun output',
     );
   });

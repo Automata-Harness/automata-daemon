@@ -113,7 +113,8 @@ await test('showcase opens with title, sessions, transcript and inspector', asyn
     (await page.getByTestId('session-title').innerText()) === 'Fix streamed parser',
     'session title',
   );
-  await page.getByTestId('cell-4').waitFor();
+  await page.getByTestId('terminal-view').waitFor();
+  assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
   assert(await page.getByTestId('say-math').isVisible(), 'math block visible');
   assert(
     (await page.getByTestId('status-pill').innerText()).toLowerCase().includes('complete'),
@@ -412,12 +413,24 @@ await test('artifact drawer opens for first and second artifact and closes by bu
   assert((await page.getByTestId('artifact-dialog').count()) === 0, 'artifact closed by Escape');
 });
 
-await test('rerun appends a new cell with rerun label', async () => {
-  await fresh('showcase');
-  await page.getByTestId('cell-rerun-0').click();
-  await page.getByTestId('cell-5').waitFor();
-  assert((await page.getByTestId('cell-5').innerText()).includes('rerun of cell 0'), 'rerun label');
-  assert((await page.getByTestId('cell-5').innerText()).includes('cell 5'), 'cell number');
+await test('owner runs a live terminal command and sees output', async () => {
+  await fresh('terminal');
+  const before = await page.locator('.terminal-run').count();
+  await page.getByTestId('terminal-input-main').fill("print('terminal web probe')");
+  await page.getByTestId('terminal-run-main').click();
+  await page.waitForFunction(
+    (count) => document.querySelectorAll('.terminal-run').length > count,
+    before,
+    { timeout: 8000 },
+  );
+  await page.waitForFunction(
+    () => document.querySelector('.transcript')?.textContent?.includes('live output'),
+    null,
+    { timeout: 8000 },
+  );
+  const text = await page.locator('.terminal-view').innerText();
+  assert(text.includes('primary python'), 'terminal purpose visible');
+  assert(text.includes('live output'), 'live terminal output visible');
 });
 
 await test('style switch updates root style, theme and layout', async () => {
@@ -595,7 +608,7 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
   await page.getByTestId('composer-input').fill('Compute again');
   await page.getByTestId('composer-input').press('Enter');
   await page.waitForFunction(
-    () => document.querySelectorAll('[data-testid^="cell-"]').length >= 2,
+    () => document.querySelectorAll('.terminal-run').length >= 2,
     null,
     { timeout: 8000 },
   );
@@ -615,7 +628,7 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
   await page.waitForFunction(
     () =>
       document
-        .querySelector('[data-testid="cell-2"]')
+        .querySelector('[data-testid="terminal-run-2"]')
         ?.textContent?.toLowerCase()
         .includes('running'),
     null,
@@ -631,7 +644,7 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
     null,
     { timeout: 5000 },
   );
-  assert((await page.locator('.cell-cancelled').count()) >= 1, 'cancelled cell visible');
+  assert((await page.locator('.terminal-run[data-state="cancelled"]').count()) >= 1, 'cancelled terminal run visible');
 });
 
 await test('oversized prompt keeps draft and shows dismissible error banner', async () => {
@@ -703,15 +716,15 @@ await test('mobile 390 overlays: sidebar and inspector open/close with backdrop/
   await page.screenshot({ path: path.join(artifacts, 'phone-390.png') });
 });
 
-await test('long 96-cell scenario stays navigable', async () => {
+await test('long 96-run terminal scenario stays navigable', async () => {
   await fresh('long', 1280, 800);
-  await page.getByTestId('cell-95').waitFor();
-  const count = await page.locator('article.cell').count();
-  assert(count === 96, `expected 96 cells, got ${count}`);
+  await page.getByTestId('terminal-run-95').waitFor();
+  const count = await page.locator('.terminal-run').count();
+  assert(count === 96, 'expected 96 terminal runs, got ' + count);
   await page.getByTestId('transcript-scroll').evaluate((el) => {
     el.scrollTop = 0;
   });
-  assert(await page.getByTestId('cell-0').isVisible(), 'first cell visible after scroll');
+  assert(await page.getByTestId('terminal-run-0').isVisible(), 'first terminal run visible after scroll');
   await page.screenshot({ path: path.join(artifacts, 'long-session.png') });
   await reset('showcase');
 });
@@ -872,10 +885,10 @@ await test('rewind, undo rewind and fork use confirmed conversation boundaries',
       ?.textContent?.includes('Conversation rewound to message 0'),
   );
   assert(await page.getByTestId('rewind-undo').isVisible(), 'undo rewind button shown');
-  assert((await page.locator('article.cell').count()) === 0, 'later cells hidden');
+  assert((await page.locator('.terminal-run').count()) === 0, 'later terminal runs hidden');
   await page.getByTestId('rewind-undo').click();
-  await page.getByTestId('cell-4').waitFor();
-  assert((await page.locator('article.cell').count()) === 5, 'rewind undo restores cells');
+  await page.getByTestId('terminal-run-4').waitFor();
+  assert((await page.locator('.terminal-run').count()) === 5, 'rewind undo restores terminal runs');
   await page.getByTestId('rewind-0').click();
   await page.getByTestId('rewind-dialog').waitFor();
   await page.getByTestId('rewind-fork-confirm').click();
@@ -1104,7 +1117,7 @@ await test('offline banner keeps cached state, reconnect and failed action retry
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   await page.getByTestId('connection-banner').waitFor();
   assert(await page.getByTestId('reconnect').isVisible(), 'reconnect visible');
-  assert(await page.getByTestId('cell-4').isVisible(), 'cached transcript visible offline');
+  assert(await page.getByTestId('terminal-view').isVisible(), 'cached transcript visible offline');
   await page.screenshot({ path: path.join(artifacts, 'offline-banner.png') });
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForFunction(() => !document.querySelector('[data-testid="connection-banner"]'));
@@ -1819,6 +1832,115 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   );
   await page.screenshot({ path: path.join(artifacts, 'subagents-workflow.png') });
   await reset('showcase');
+});
+
+
+await test('terminal view renders semantic cells, safe text and owner controls', async () => {
+  await fresh('terminal');
+  const view = page.getByTestId('terminal-view');
+  await view.waitFor();
+  for (const id of ['main', 'worker', 'build', 'retired']) {
+    await page.getByTestId('terminal-' + id).waitFor();
+  }
+  assert((await page.getByTestId('terminal-state-main').innerText()) === 'idle', 'main idle');
+  assert((await page.getByTestId('terminal-state-worker').innerText()) === 'running', 'worker running');
+  assert((await page.getByTestId('terminal-state-build').innerText()) === 'exited', 'build exited');
+  assert((await page.getByTestId('terminal-state-retired').innerText()) === 'terminated', 'retired terminated');
+  assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
+  assert(await page.getByTestId('terminal-table').isVisible(), 'table semantic cell visible');
+  assert(await page.getByTestId('terminal-markdown').isVisible(), 'markdown semantic cell visible');
+  assert((await page.getByTestId('terminal-unknown').innerText()).includes('unknown event fallback'), 'unknown fallback');
+  const text = await view.innerText();
+  assert(text.includes('primary python') && text.includes('worker build'), 'terminal purposes');
+  assert(text.includes('main ready'), 'output rendered');
+  assert(!text.includes('\u001b'), 'ANSI escape stripped from terminal view');
+  assert(!text.includes('javascript:'), 'javascript link stripped');
+  assert(!text.includes('http://evil'), 'remote image stripped');
+  assert((await page.locator('.terminal-view script').count()) === 0, 'no injected script elements');
+  assert((await page.locator('article.cell').count()) === 0, 'no REPL cell cards');
+  assert(await page.getByTestId('terminal-input-main').isVisible(), 'owner input visible');
+  assert(await page.getByTestId('terminal-run-main').isVisible(), 'owner run visible');
+  assert(await page.getByTestId('terminal-interrupt-main').isVisible(), 'owner interrupt visible');
+  assert(await page.getByTestId('terminal-terminate-main').isVisible(), 'owner terminate visible');
+  const before = await page.locator('.terminal-run').count();
+  await page.getByTestId('terminal-input-main').fill("print('terminal live output')");
+  await page.getByTestId('terminal-run-main').click();
+  await page.waitForFunction(
+    (count) => document.querySelectorAll('.terminal-run').length > count,
+    before,
+    { timeout: 8000 },
+  );
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="terminal-main"]')?.textContent?.includes('live output'),
+    null,
+    { timeout: 8000 },
+  );
+  await page.screenshot({ path: path.join(artifacts, 'terminal-owner.png') });
+});
+
+await test('observer terminal view is read-only, receives live output and refuses mutations after reload', async () => {
+  await fresh('terminal');
+  const observerPage = await context.newPage();
+  observerPage.setDefaultTimeout(8000);
+  const observerErrors = [];
+  observerPage.on('console', (message) => {
+    if (message.type() === 'error') observerErrors.push(message.text());
+  });
+  observerPage.on('pageerror', (error) => observerErrors.push(error.message));
+  try {
+    await observerPage.goto(base + '/?observer=1', { waitUntil: 'domcontentloaded' });
+    await observerPage.getByTestId('terminal-view').waitFor();
+    await observerPage.getByTestId('observer-badge').waitFor();
+    assert(
+      (await observerPage.getByTestId('observer-badge').innerText()).toLowerCase().includes('read-only'),
+      'observer badge',
+    );
+    assert(
+      (await observerPage.getByTestId('terminal-readonly').count()) >= 1,
+      'terminal read-only badge',
+    );
+    assert((await observerPage.getByTestId('terminal-input-main').count()) === 0, 'no observer input');
+    assert((await observerPage.getByTestId('terminal-run-main').count()) === 0, 'no observer run');
+    assert((await observerPage.getByTestId('terminal-interrupt-main').count()) === 0, 'no observer interrupt');
+    assert((await observerPage.getByTestId('terminal-terminate-main').count()) === 0, 'no observer terminate');
+    assert((await observerPage.getByTestId('composer-input').count()) === 0, 'no observer composer');
+    assert(await observerPage.getByTestId('observer-readonly').isVisible(), 'observer read-only notice');
+
+    await page.getByTestId('terminal-input-main').fill("print('observer live output')");
+    await page.getByTestId('terminal-run-main').click();
+    await observerPage.waitForFunction(
+      () => document.querySelector('[data-testid="terminal-main"]')?.textContent?.includes('live output'),
+      null,
+      { timeout: 8000 },
+    );
+    const state = await (await fetch(base + '/api/state?observer=1')).json();
+    assert(state.read_only === true && state.observer === true, 'observer state read-only');
+    for (const action of [
+      { type: 'terminal_run', terminal_id: 'main', code: "print('forbidden')" },
+      { type: 'terminal_interrupt', terminal_id: 'worker' },
+      { type: 'terminal_terminate', terminal_id: 'main' },
+    ]) {
+      const response = await fetch(base + '/api/action?observer=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+        body: JSON.stringify(action),
+      });
+      const body = await response.json();
+      assert(response.status === 403, action.type + ' must be refused: ' + response.status);
+      assert(body.code === 'terminal.read_only', action.type + ' code: ' + JSON.stringify(body));
+    }
+    await observerPage.reload({ waitUntil: 'domcontentloaded' });
+    await observerPage.getByTestId('observer-badge').waitFor();
+    assert((await observerPage.getByTestId('terminal-input-main').count()) === 0, 'no input after reload');
+    assert(
+      (await observerPage.getByTestId('observer-readonly').isVisible()),
+      'read-only state after reload',
+    );
+    await observerPage.screenshot({ path: path.join(artifacts, 'terminal-observer.png') });
+    assert(observerErrors.length === 0, 'observer console errors: ' + observerErrors.join('; '));
+  } finally {
+    await observerPage.close();
+  }
 });
 
 await test('web E2E matrix recorded no unexpected console or page errors', async () => {

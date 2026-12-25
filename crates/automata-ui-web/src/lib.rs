@@ -56,6 +56,7 @@
     clippy::significant_drop_tightening,
     clippy::single_match_else,
     clippy::struct_excessive_bools,
+    clippy::struct_field_names,
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::uninlined_format_args,
@@ -116,6 +117,16 @@ struct Snapshot {
     context: ContextInfo,
     #[serde(default)]
     repl: ReplInfo,
+    #[serde(default)]
+    terminals: Vec<Value>,
+    #[serde(default)]
+    terminal_snapshot: Value,
+    #[serde(default)]
+    terminal_deltas: Vec<Value>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    observer: bool,
     #[serde(default)]
     run: RunInfo,
     #[serde(default)]
@@ -594,16 +605,27 @@ pub fn start() -> Result<(), JsValue> {
                         app.mobile_init = true;
                     }
                 });
+                let has_session = |session: &str| {
+                    snapshot.sessions.iter().any(|item| item.id == session)
+                        || snapshot.open_sessions.iter().any(|item| item.id == session)
+                };
+                let requested_session = window_clone
+                    .location()
+                    .search()
+                    .ok()
+                    .and_then(|search| {
+                        search
+                            .trim_start_matches('?')
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("session="))
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .filter(|session| has_session(session));
                 if accept_snapshot(snapshot) {
                     draw(&window_clone, &document);
                 }
-                if let Ok(search) = window_clone.location().search()
-                    && let Some(session) = search
-                        .trim_start_matches('?')
-                        .split('&')
-                        .find_map(|pair| pair.strip_prefix("session="))
-                        .filter(|id| !id.is_empty())
-                {
+                if let Some(session) = requested_session {
                     post_action(json!({"type": "select_session", "session": session}));
                 }
             }
@@ -613,8 +635,28 @@ pub fn start() -> Result<(), JsValue> {
     Ok(())
 }
 
+fn observer_query_enabled(window: &Window) -> bool {
+    window
+        .location()
+        .search()
+        .map(|search| search.contains("observer=1") || search.contains("observer=true"))
+        .unwrap_or(false)
+}
+
+fn with_observer_query(window: &Window, path: &str) -> String {
+    if !observer_query_enabled(window) {
+        return path.to_owned();
+    }
+    if path.contains('?') {
+        format!("{path}&observer=1")
+    } else {
+        format!("{path}?observer=1")
+    }
+}
+
 fn connect_stream(window: Window) {
-    let Ok(source) = EventSource::new("/api/events") else {
+    let path = with_observer_query(&window, "/api/events");
+    let Ok(source) = EventSource::new(&path) else {
         return;
     };
     let window_for_message = window.clone();
@@ -671,6 +713,12 @@ fn connect_stream(window: Window) {
 }
 
 async fn fetch_json(window: &Window, path: &str, body: Option<Value>) -> Result<Value, JsValue> {
+    let path = if path == "/api/state" || path == "/api/action" {
+        with_observer_query(window, path)
+    } else {
+        path.to_owned()
+    };
+    let path = path.as_str();
     let (method, init) = match (&body, path) {
         (Some(payload), _) => {
             let opts = web_sys::RequestInit::new();
@@ -1553,6 +1601,30 @@ fn handle_click(window: &Window, action: &str) {
         if let Ok(index) = index.parse::<usize>() {
             post_action(json!({"type": "rerun", "cell": index}));
         }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("terminal-run:") {
+        let code = window
+            .document()
+            .and_then(|document| document.get_element_by_id(&format!("terminal-input-{id}")))
+            .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+            .map(|input| input.value())
+            .unwrap_or_default();
+        if !code.trim().is_empty() {
+            post_action(json!({
+                "type": "terminal_run",
+                "terminal_id": id,
+                "code": code,
+            }));
+        }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("terminal-interrupt:") {
+        post_action(json!({"type": "terminal_interrupt", "terminal_id": id}));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("terminal-terminate:") {
+        post_action(json!({"type": "terminal_terminate", "terminal_id": id}));
         return;
     }
     if let Some(rest) = action.strip_prefix("thought:") {
@@ -2554,11 +2626,15 @@ fn draw(window: &Window, document: &Document) {
     });
     body_html.push_str("\">");
     let query = search_query.trim().to_lowercase();
+    let has_terminals = !snapshot.terminals.is_empty();
     let matches: Vec<usize> = snapshot
         .transcript
         .iter()
         .enumerate()
-        .filter(|(_, block)| query.is_empty() || block_matches_search(block, &query))
+        .filter(|(_, block)| {
+            (query.is_empty() || block_matches_search(block, &query))
+                && !(has_terminals && block.kind == "cell")
+        })
         .map(|(index, _)| index)
         .collect();
     let selected_match = if matches.is_empty() {
@@ -2566,6 +2642,9 @@ fn draw(window: &Window, document: &Document) {
     } else {
         matches[search_index.min(matches.len().saturating_sub(1))]
     };
+    if has_terminals {
+        body_html.push_str(&render_terminals(&snapshot));
+    }
     if matches.is_empty() && !query.is_empty() {
         body_html.push_str("<div class=\"empty-state\" role=\"status\" data-testid=\"search-empty\">No transcript matches.</div>");
     }
@@ -3269,6 +3348,9 @@ fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
 }
 
 fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
+    if observer_active(snapshot) {
+        return r#"<div class="composer observer-readonly" data-testid="observer-readonly"><span>Observer view · read-only transcript; input, run and terminate controls are disabled.</span></div>"#.to_owned();
+    }
     let busy = snapshot.status == "streaming" || snapshot.status == "permission" || snapshot.paused;
     let hint = if snapshot.status == "permission" {
         "Waiting for a permission decision..."
@@ -3561,6 +3643,303 @@ fn render_artifacts(block: &Block) -> String {
         ));
     }
     html.push_str("</div>");
+    html
+}
+
+fn render_semantic_cell(payload: &Value) -> String {
+    let cell = payload
+        .get("cell")
+        .and_then(Value::as_str)
+        .unwrap_or("semantic");
+    match cell {
+        "diff" => {
+            let path = escape_html(payload.get("path").and_then(Value::as_str).unwrap_or(""));
+            let summary = escape_html(
+                payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("diff"),
+            );
+            let diff = escape_html(&sanitize_display_text(
+                payload.get("diff").and_then(Value::as_str).unwrap_or(""),
+                MAX_DISPLAY_TEXT,
+            ));
+            format!(
+                r#"<div class="semantic-cell semantic-diff" data-testid="terminal-diff"><div class="semantic-head"><strong>{summary}</strong><span>{path}</span></div><pre class="terminal-diff">{diff}</pre></div>"#
+            )
+        }
+        "table" => {
+            let columns = payload
+                .get("columns")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let rows = payload
+                .get("rows")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut html = String::from(
+                r#"<div class="semantic-cell semantic-table" data-testid="terminal-table"><table><thead><tr>"#,
+            );
+            for column in columns.iter().take(32) {
+                html.push_str(&format!(
+                    "<th>{}</th>",
+                    escape_html(&sanitize_display_text(&column.to_string(), 128))
+                ));
+            }
+            html.push_str("</tr></thead><tbody>");
+            for row in rows.iter().take(64) {
+                html.push_str("<tr>");
+                if let Some(cells) = row.as_array() {
+                    for cell in cells.iter().take(32) {
+                        html.push_str(&format!(
+                            "<td>{}</td>",
+                            escape_html(&sanitize_display_text(&cell.to_string(), 256))
+                        ));
+                    }
+                }
+                html.push_str("</tr>");
+            }
+            html.push_str("</tbody></table></div>");
+            html
+        }
+        "markdown" => {
+            let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+            format!(
+                r#"<div class="semantic-cell semantic-markdown md" data-testid="terminal-markdown">{}</div>"#,
+                markdown_to_html(&sanitize_markdown_safe(text))
+            )
+        }
+        _ => format!(
+            r#"<div class="semantic-cell semantic-fallback" data-testid="terminal-semantic-fallback"><pre>{}</pre></div>"#,
+            escape_html(&terminal_event_text(
+                &json!({"kind": "semantic_cell", "payload": payload})
+            ))
+        ),
+    }
+}
+
+fn render_terminal_event(event: &Value, traceback_expanded: bool) -> String {
+    let kind = event
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+    match kind {
+        "run_started" => {
+            let run_id = escape_html(
+                payload
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("run"),
+            );
+            let code = escape_html(&sanitize_display_text(
+                payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                MAX_DISPLAY_TEXT,
+            ));
+            format!(
+                r#"<div class="terminal-run-boundary" data-run-id="{run_id}">run {run_id}</div><pre class="terminal-code">{code}</pre>"#
+            )
+        }
+        "output_delta" => {
+            let text = escape_html(&sanitize_display_text(
+                payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                MAX_DISPLAY_TEXT,
+            ));
+            format!(r#"<pre class="terminal-output" data-testid="terminal-output">{text}</pre>"#)
+        }
+        "semantic_cell" => render_semantic_cell(&payload),
+        "run_finished" => {
+            let state = escape_html(
+                payload
+                    .get("run_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("done"),
+            );
+            let cell_index = payload.get("cell_index").and_then(Value::as_u64);
+            let exception_text = payload
+                .get("exception")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| sanitize_display_text(value, 4096));
+            let exception = if let Some(text) = exception_text {
+                if let Some(index) = cell_index {
+                    let expanded = if traceback_expanded {
+                        format!(
+                            r#"<pre class="terminal-exception" data-testid="traceback-{index}">{}</pre>"#,
+                            escape_html(&text)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        r#"<button class="mini-button" data-act="traceback:{index}" data-testid="traceback-toggle-{index}">Traceback</button>{expanded}"#
+                    )
+                } else {
+                    format!(
+                        r#"<pre class="terminal-exception">{}</pre>"#,
+                        escape_html(&text)
+                    )
+                }
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<div class="terminal-run-finished" data-state="{state}">run finished · {state}</div>{exception}"#
+            )
+        }
+        "terminal_state" => format!(
+            r#"<div class="terminal-state-event">{}</div>"#,
+            escape_html(&terminal_event_text(event))
+        ),
+        _ => format!(
+            r#"<pre class="terminal-unknown" data-testid="terminal-unknown">{}</pre>"#,
+            escape_html(&terminal_event_text(event))
+        ),
+    }
+}
+
+fn render_terminals(snapshot: &Snapshot) -> String {
+    if snapshot.terminals.is_empty() {
+        return String::new();
+    }
+    let observer = observer_active(snapshot);
+    let mut html = String::from(
+        r#"<section class="terminal-view" data-testid="terminal-view" aria-label="Terminal transcript">"#,
+    );
+    html.push_str(r#"<div class="terminal-view-head"><strong>Terminals</strong>"#);
+    if observer {
+        html.push_str(
+            r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
+        );
+    }
+    html.push_str("</div>");
+    for terminal in &snapshot.terminals {
+        let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+        let safe_id = escape_html(id);
+        let purpose = escape_html(
+            terminal
+                .get("purpose")
+                .and_then(Value::as_str)
+                .unwrap_or("python terminal"),
+        );
+        let state = escape_html(
+            terminal
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("idle"),
+        );
+        let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
+        let read_only = observer
+            || terminal
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        html.push_str(&format!(
+            r#"<article class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}">"#
+        ));
+        html.push_str(&format!(
+            r#"<header class="terminal-head"><span class="terminal-id">{safe_id}</span><span class="terminal-purpose">{purpose}</span><span class="terminal-state" data-testid="terminal-state-{safe_id}">{state}</span>"#
+        ));
+        if unread > 0 {
+            html.push_str(&format!(
+                r#"<span class="terminal-unread" data-testid="terminal-unread-{safe_id}">{unread} unread</span>"#
+            ));
+        }
+        if read_only {
+            html.push_str(
+                r#"<span class="terminal-readonly" data-testid="terminal-readonly">read-only</span>"#,
+            );
+        }
+        html.push_str(r#"</header><div class="terminal-transcript">"#);
+        if let Some(events) = terminal.get("events").and_then(Value::as_array) {
+            let mut open_run = false;
+            for event in events {
+                let kind = event
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                if kind == "run_started" {
+                    if open_run {
+                        html.push_str("</div>");
+                    }
+                    let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+                    let run_id = escape_html(
+                        payload
+                            .get("run_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("run"),
+                    );
+                    let run_state = escape_html(
+                        payload
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("idle"),
+                    );
+                    let cell_index = payload.get("cell_index").and_then(Value::as_u64);
+                    let rerun_of = payload.get("rerun_of").and_then(Value::as_u64);
+                    let testid = cell_index.map_or_else(
+                        || format!("terminal-run-{run_id}"),
+                        |n| format!("terminal-run-{n}"),
+                    );
+                    html.push_str(&format!(
+                        r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{run_id}" data-state="{run_state}">"#
+                    ));
+                    html.push_str(&format!(
+                        r#"<div class="terminal-run-boundary" data-run-id="{run_id}">run {run_id} · {run_state}"#
+                    ));
+                    if let Some(index) = cell_index {
+                        html.push_str(&format!(
+                            r#" <span class="terminal-run-cell">cell {index}</span>"#
+                        ));
+                        if let Some(of) = rerun_of {
+                            html.push_str(&format!(
+                                r#" <span class="rerun-label">rerun of cell {of}</span>"#
+                            ));
+                        }
+                        if !read_only {
+                            html.push_str(&format!(
+                                r#" <button class="mini-button" data-act="rerun:{index}" data-testid="terminal-rerun-{index}">Rerun</button>"#
+                            ));
+                        }
+                    }
+                    html.push_str("</div>");
+                    let code = escape_html(&sanitize_display_text(
+                        payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                        MAX_DISPLAY_TEXT,
+                    ));
+                    html.push_str(&format!(r#"<pre class="terminal-code">{code}</pre>"#));
+                    open_run = true;
+                } else {
+                    let expanded = event
+                        .get("payload")
+                        .and_then(|payload| payload.get("cell_index"))
+                        .and_then(Value::as_u64)
+                        .is_some_and(|index| {
+                            let index = usize::try_from(index).unwrap_or(usize::MAX);
+                            with_app(|app| app.expanded_tracebacks.contains(&index))
+                        });
+                    html.push_str(&render_terminal_event(event, expanded));
+                    if kind == "run_finished" && open_run {
+                        html.push_str("</div>");
+                        open_run = false;
+                    }
+                }
+            }
+            if open_run {
+                html.push_str("</div>");
+            }
+        }
+        html.push_str("</div>");
+        if !read_only {
+            html.push_str(&format!(
+                r#"<div class="terminal-controls"><label class="sr-only" for="terminal-input-{safe_id}">Run code in {safe_id}</label><input id="terminal-input-{safe_id}" data-testid="terminal-input-{safe_id}" class="terminal-input" type="text" placeholder="Run Python in {safe_id}..." /><button class="mini-button" data-act="terminal-run:{safe_id}" data-testid="terminal-run-{safe_id}">Run</button><button class="mini-button" data-act="terminal-interrupt:{safe_id}" data-testid="terminal-interrupt-{safe_id}">Interrupt</button><button class="mini-button deny-button" data-act="terminal-terminate:{safe_id}" data-testid="terminal-terminate-{safe_id}">Terminate</button></div>"#
+            ));
+        }
+        html.push_str("</article>");
+    }
+    html.push_str("</section>");
     html
 }
 
@@ -4675,7 +5054,174 @@ fn render_artifact(title: &str, filename: &str, summary: &str, content: &str) ->
     )
 }
 
+const MAX_DISPLAY_TEXT: usize = 16_384;
+const MAX_MARKDOWN_TEXT: usize = 16_000;
+
+fn sanitize_display_text(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || ch == '\r' {
+            out.push(ch);
+        } else if ch.is_control() {
+            out.push('\u{b7}');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.chars().count() <= max_chars {
+        return out;
+    }
+    let keep = max_chars.saturating_sub(14);
+    let mut clipped: String = out.chars().take(keep).collect();
+    clipped.push_str("… [truncated]");
+    clipped
+}
+
+fn sanitize_markdown_safe(input: &str) -> String {
+    let stripped = sanitize_display_text(input, MAX_DISPLAY_TEXT);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '!' && chars.peek() == Some(&'[') {
+            chars.next();
+            let mut label = String::new();
+            for next in chars.by_ref() {
+                if next == ']' {
+                    break;
+                }
+                label.push(next);
+            }
+            if chars.peek() == Some(&'(') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == ')' {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&label);
+        } else if ch == '[' {
+            let mut label = String::new();
+            let mut lookahead = chars.clone();
+            let mut closed = false;
+            for next in lookahead.by_ref() {
+                if next == ']' {
+                    closed = true;
+                    break;
+                }
+                label.push(next);
+            }
+            if closed && lookahead.peek() == Some(&'(') {
+                chars = lookahead;
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == ')' {
+                        break;
+                    }
+                }
+                out.push_str(&label);
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.chars().count() <= MAX_MARKDOWN_TEXT {
+        out
+    } else {
+        out.chars().take(MAX_MARKDOWN_TEXT - 14).collect::<String>() + "… [truncated]"
+    }
+}
+
+fn terminal_event_text(event: &Value) -> String {
+    let kind = event
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            payload
+                .get("diff")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    if matches!(
+        kind,
+        "run_started" | "output_delta" | "semantic_cell" | "run_finished" | "terminal_state"
+    ) {
+        if let Some(text) = text {
+            return sanitize_display_text(&text, 4096);
+        }
+    } else if let Some(text) = text {
+        return format!("[{kind}] {}", sanitize_display_text(&text, 4096));
+    }
+    match kind {
+        "run_started" => String::from("[run started]"),
+        "run_finished" => format!(
+            "[run finished: {}]",
+            payload
+                .get("run_state")
+                .and_then(Value::as_str)
+                .unwrap_or("done")
+        ),
+        "terminal_state" => format!(
+            "[terminal {}]",
+            payload
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("updated")
+        ),
+        other => format!(
+            "[{other}] {}",
+            sanitize_display_text(&payload.to_string(), 512)
+        ),
+    }
+}
+
+fn observer_active(snapshot: &Snapshot) -> bool {
+    snapshot.read_only || snapshot.observer
+}
+
 fn markdown_to_html(text: &str) -> String {
+    let text = sanitize_markdown_safe(text);
     let mut html = String::new();
     let mut in_list = false;
     for line in text.lines() {
@@ -5218,5 +5764,87 @@ mod tests {
         let graph_html = super::render_graph_panel(&snapshot);
         assert!(graph_html.contains("feed"), "{graph_html}");
         assert!(graph_html.contains("src/parser.py:4"), "{graph_html}");
+    }
+
+    #[test]
+    fn terminal_view_renders_states_semantics_observer_and_unknown_fallback() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 2,
+            "status": "complete",
+            "session": {"id": "chat", "title": "Terminal"},
+            "terminals": [
+                {
+                    "id": "main", "purpose": "primary python", "state": "idle",
+                    "read_only": false, "unread": 2,
+                    "events": [
+                        {"kind": "run_started", "payload": {"run_id": "main-run-1", "text": "print('x')"}},
+                        {"kind": "output_delta", "payload": {"text": "x\n"}},
+                        {"kind": "semantic_cell", "payload": {"cell": "diff", "path": "note.py", "summary": "Edited note.py", "diff": "-old\n+new\n"}},
+                        {"kind": "semantic_cell", "payload": {"cell": "table", "columns": ["a", "b"], "rows": [["1", "2"]]}},
+                        {"kind": "semantic_cell", "payload": {"cell": "markdown", "text": "**safe** [link](javascript:alert(1)) ![img](http://evil/x.png)"}},
+                        {"kind": "run_finished", "payload": {"run_state": "ok", "exception": null}}
+                    ]
+                },
+                {
+                    "id": "worker", "purpose": "worker build", "state": "running",
+                    "read_only": false, "unread": 0,
+                    "events": [{"kind": "mystery_event", "payload": {"text": "unknown payload"}}]
+                }
+            ]
+        })).expect("snapshot");
+        let html = super::render_terminals(&snapshot);
+        assert!(html.contains("data-testid=\"terminal-main\""), "{html}");
+        assert!(html.contains("data-testid=\"terminal-worker\""), "{html}");
+        assert!(html.contains("primary python"), "{html}");
+        assert!(html.contains("2 unread"), "{html}");
+        assert!(html.contains("semantic-diff"), "{html}");
+        assert!(html.contains("semantic-table"), "{html}");
+        assert!(
+            html.contains("**safe**") || html.contains("<strong>safe</strong>"),
+            "{html}"
+        );
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("http://evil"), "{html}");
+        assert!(html.contains("unknown payload"), "{html}");
+        assert!(html.contains("terminal-run-main"), "{html}");
+        let mut observer = snapshot;
+        observer.read_only = true;
+        let observer_html = super::render_terminals(&observer);
+        assert!(observer_html.contains("observer-badge"), "{observer_html}");
+        assert!(
+            observer_html.contains("Read-only observer"),
+            "{observer_html}"
+        );
+        assert!(
+            !observer_html.contains("terminal-input-main"),
+            "{observer_html}"
+        );
+        assert!(
+            !observer_html.contains("data-testid=\"terminal-run-main\""),
+            "{observer_html}"
+        );
+        assert!(super::render_composer(&observer, "").contains("observer-readonly"));
+    }
+
+    #[test]
+    fn display_sanitizers_strip_ansi_links_images_html_and_cap_size() {
+        let dirty = "\u{1b}[31mred\u{1b}[0m <script>alert(1)</script> [click](javascript:alert(1)) ![img](data:image/png;base64,AAAA)";
+        let clean = super::sanitize_markdown_safe(dirty);
+        assert!(!clean.contains("\u{1b}"), "{clean}");
+        assert!(!clean.contains("javascript:"), "{clean}");
+        assert!(!clean.contains("data:image"), "{clean}");
+        assert!(clean.contains("click"), "{clean}");
+        assert!(clean.contains("img"), "{clean}");
+        let html = super::markdown_to_html(dirty);
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+        let huge = "x".repeat(50_000);
+        let capped = super::sanitize_display_text(&huge, 100);
+        assert!(capped.chars().count() <= 100, "{}", capped.chars().count());
+        assert!(capped.contains("truncated"));
+        let unknown = json!({"kind": "mystery", "payload": {"text": "bounded"}});
+        assert!(super::terminal_event_text(&unknown).contains("bounded"));
     }
 }

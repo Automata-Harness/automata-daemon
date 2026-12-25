@@ -2297,3 +2297,29 @@ kbd {
   color: var(--text);
   border-color: var(--border);
 }
+
+/* Terminal transcript view (T-13) */
+.terminal-view { border: 1px solid var(--border, #2a2f3a); border-radius: 8px; margin: 8px 0 14px; padding: 10px; background: var(--surface, #11151d); }
+.terminal-view-head { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
+.observer-badge, .terminal-readonly { font-size: 11px; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; background: #3a2f1a; color: #ffcc66; }
+.terminal-panel { border-top: 1px solid var(--border, #2a2f3a); padding: 8px 0; }
+.terminal-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+.terminal-id { font-weight: 700; }
+.terminal-purpose, .terminal-unread { color: var(--muted, #8a93a5); }
+.terminal-state { padding: 1px 6px; border-radius: 4px; background: var(--surface-raised, #1a202b); }
+.terminal-panel.terminal-running .terminal-state { color: #ffcc66; }
+.terminal-panel.terminal-exited .terminal-state { color: #7bd88f; }
+.terminal-panel.terminal-interrupted .terminal-state, .terminal-panel.terminal-terminated .terminal-state { color: #ff6b7a; }
+.terminal-transcript { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; }
+.terminal-run-boundary { color: var(--muted, #8a93a5); font-size: 11px; margin-top: 8px; display: flex; gap: 8px; align-items: center; }
+.terminal-code, .terminal-output, .terminal-diff, .terminal-exception, .terminal-unknown { white-space: pre-wrap; word-break: break-word; margin: 4px 0; padding: 6px 8px; background: var(--bg, #0d1017); border-radius: 4px; overflow-x: auto; max-height: 320px; }
+.terminal-diff .add, .semantic-diff .add { color: #7bd88f; }
+.terminal-run-finished { color: var(--muted, #8a93a5); font-size: 11px; }
+.semantic-cell { margin: 6px 0; border-left: 2px solid var(--accent, #59c2ff); padding-left: 8px; }
+.semantic-head { display: flex; gap: 8px; font-size: 12px; }
+.semantic-table table { border-collapse: collapse; font-size: 12px; }
+.semantic-table th, .semantic-table td { border: 1px solid var(--border, #2a2f3a); padding: 2px 6px; text-align: left; }
+.terminal-controls { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.terminal-input { flex: 1; min-width: 180px; }
+.observer-readonly { color: var(--muted, #8a93a5); padding: 10px; border-top: 1px solid var(--border, #2a2f3a); }
+

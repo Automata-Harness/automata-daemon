@@ -399,7 +399,8 @@ impl DaemonUi {
             .and_then(|name| name.to_str())
             .unwrap_or("workspace")
             .to_owned();
-        json!({
+        let active_id = active.map_or("", |session| session.id.as_str()).to_owned();
+        let mut snapshot = json!({
             "epoch": self.epoch,
             "revision": self.revision,
             "status": status,
@@ -416,7 +417,7 @@ impl DaemonUi {
             },
             "sessions": sessions,
             "open_sessions": open_sessions,
-            "transcript": transcript,
+            "transcript": transcript.clone(),
             "hidden_transcript": active.map_or_else(Vec::new, |session| session.hidden_transcript.clone()),
             "queue": active.map_or_else(Vec::new, |session| session.queue.clone()),
             "queue_paused": active.and_then(|session| session.queue_paused.clone()),
@@ -439,7 +440,15 @@ impl DaemonUi {
             "kernel": self.kernel,
             "provider_models": self.provider_models,
             "provider_connected": self.provider_connected,
-        })
+        });
+        crate::terminal::attach_terminal_projection(
+            &mut snapshot,
+            &transcript,
+            &active_id,
+            false,
+            self.revision,
+        );
+        snapshot
     }
 }
 
