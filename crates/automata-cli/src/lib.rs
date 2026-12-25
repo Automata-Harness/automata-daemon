@@ -77,6 +77,7 @@ pub mod skills;
 pub mod spend;
 pub mod supervise;
 mod support;
+pub mod telemetry;
 mod trust;
 pub mod update;
 pub mod vault;
@@ -270,6 +271,12 @@ const VERBS: &[Verb] = &[
         run: Some(delegate_verb),
     },
     Verb {
+        name: "telemetry",
+        summary: "inspect opt-in telemetry and export redacted audit logs",
+        later: None,
+        run: Some(telemetry_verb),
+    },
+    Verb {
         name: "trust",
         summary: "list, accept and decline the checkout's executable artifacts",
         later: None,
@@ -420,6 +427,7 @@ adapters! {
     notify_verb => notify::main,
     bg_verb => background::main,
     delegate_verb => delegation::main,
+    telemetry_verb => telemetry::main,
     cost_verb => cost::main,
 }
 
