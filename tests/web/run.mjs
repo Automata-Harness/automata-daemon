@@ -1449,7 +1449,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   await fresh('showcase');
   await page.getByTestId('composer-input').fill('remember sk-canary-share-secret for review');
   await page.getByTestId('composer-submit').click();
-  await page.waitForFunction(() => document.body.innerText.includes('sk-canary-share-secret'));
+  await page.waitForFunction(() => document.body.textContent?.includes('sk-canary-share-secret'));
   await page.waitForFunction(
     () =>
       document
