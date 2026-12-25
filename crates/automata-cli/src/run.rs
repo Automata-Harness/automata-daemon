@@ -4366,9 +4366,9 @@ fn cell_source(task: &str) -> String {
         "task = ",
         &literal,
         "\nwords = task.split()\n",
-        "listing = bash(\"ls\")\n",
-        "listing.wait()\n",
-        "(sorted(listing.tail().split()), len(words))",
+        "listing = automata.fs.list(\".\")\n",
+        "names = sorted(str(item[\"name\"]) if isinstance(item, dict) else str(item) for item in listing)\n",
+        "(names, len(words))",
     ]
     .concat()
 }
@@ -4527,9 +4527,12 @@ fn active_module_prompts(bridge: &Bridge, workspace_root: &Path) -> Vec<ModulePr
     );
     for package in catalog.list() {
         prompts.push(ModulePrompt::new(
-            format!("tools.{}", package.namespace()),
+            format!("automata.{}", package.namespace()),
             package.prompt().to_owned(),
         ));
+    }
+    for (namespace, prompt) in automata_bridge::runtime_prompts::canonical_prompts() {
+        prompts.push(ModulePrompt::new(namespace.to_owned(), prompt.to_owned()));
     }
     for (namespace, prompt) in runtime_prompts_for(bridge) {
         prompts.push(ModulePrompt::new(
