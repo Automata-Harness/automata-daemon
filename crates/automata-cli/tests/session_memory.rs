@@ -80,6 +80,22 @@ fn cli_search_backfills_event_log_and_memory_commands_work()
     assert!(stdout.contains("session://"));
     assert!(stdout.contains("tool_call"));
 
+    let (ok, stdout, stderr) = invoke(
+        root,
+        &[
+            "search",
+            "parser",
+            "--retention-days",
+            "1",
+            "--now-ms",
+            "100000000",
+            "--json",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let hits: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(hits.as_array().map(Vec::len), Some(0));
+
     let (ok, stdout, stderr) = invoke(root, &["memory", "state", "--json"]);
     assert!(ok, "{stderr}");
     let state: serde_json::Value = serde_json::from_str(&stdout)?;

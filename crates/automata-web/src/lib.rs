@@ -5813,11 +5813,17 @@ impl WebState {
                     .get("rebuild")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let index = if rebuild || !service.index_path().is_file() {
+                let mut index = if rebuild || !service.index_path().is_file() {
                     service.backfill().map_err(admin_action_error)?
                 } else {
                     service.load_index().map_err(admin_action_error)?
                 };
+                if let Some(days) = action.get("retention_days").and_then(Value::as_u64) {
+                    let cutoff = now_ms.saturating_sub(days.saturating_mul(86_400_000));
+                    let removed = index.prune_before(cutoff);
+                    service.save_index(&index).map_err(admin_action_error)?;
+                    let _ = removed;
+                }
                 let mut filter = SearchFilter::for_workspace(service.workspace());
                 filter.session_id = action
                     .get("session_id")
@@ -9304,6 +9310,18 @@ capabilities = ["ui:block"]
         );
         assert_eq!(searched["session_search_hits"][0]["seq"], 2);
         assert_eq!(searched["session_search"]["documents"], 1);
+        let pruned = apply(json!({
+            "type": "session_search",
+            "query": "parser",
+            "retention_days": 1,
+            "now_ms": 100_000_000_u64
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            pruned["session_search_hits"].as_array().map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(pruned["session_search"]["documents"], 0);
 
         let default_state =
             apply(json!({"type": "memory_state"})).map_err(|error| error.message().to_owned())?;

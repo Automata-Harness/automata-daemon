@@ -167,6 +167,18 @@ impl SearchService {
         Ok(index)
     }
 
+    /// Drop documents older than a retention cutoff and persist the index.
+    ///
+    /// # Errors
+    ///
+    /// Returns load/save errors.
+    pub fn prune_before(&self, cutoff_ms: u64) -> Result<usize, String> {
+        let mut index = self.load_index()?;
+        let removed = index.prune_before(cutoff_ms);
+        self.save_index(&index)?;
+        Ok(removed)
+    }
+
     /// Search the persisted index with the provided filter.
     ///
     /// # Errors

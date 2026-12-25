@@ -27,6 +27,8 @@ options:
   --from-ms <n>           minimum timestamp
   --to-ms <n>             maximum timestamp
   --limit <n>             maximum hits (default 20)
+  --retention-days <n>    prune documents older than n days before searching
+  --now-ms <n>            timestamp used for retention pruning
   --include-archived      include archived sessions
   --include-deleted       include deleted sessions
   --include-redacted      include redacted documents (metadata-only match)
@@ -67,6 +69,7 @@ struct Options {
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     limit: usize,
+    retention_days: Option<u32>,
     scope: Option<String>,
     id: Option<String>,
     seq: u64,
@@ -92,6 +95,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         from_ms: None,
         to_ms: None,
         limit: 20,
+        retention_days: None,
         scope: None,
         id: None,
         seq: 1,
@@ -158,6 +162,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .parse()
                     .map_err(|_| String::from("invalid --limit"))?;
             }
+            "--retention-days" => {
+                options.retention_days = Some(
+                    value(arg)?
+                        .parse()
+                        .map_err(|_| String::from("invalid --retention-days"))?,
+                );
+            }
             "--seq" => {
                 options.seq = value(arg)?
                     .parse()
@@ -215,7 +226,7 @@ pub fn search(args: &[String]) -> ExitCode {
     }
     let query = options.positionals.join(" ");
     let service = SearchService::new(&options.root);
-    let index = if options.rebuild || !service.index_path().is_file() {
+    let mut index = if options.rebuild || !service.index_path().is_file() {
         match service.backfill() {
             Ok(index) => index,
             Err(error) => return fail("automata search", &error),
@@ -226,6 +237,18 @@ pub fn search(args: &[String]) -> ExitCode {
             Err(error) => return fail("automata search", &error),
         }
     };
+    if let Some(days) = options.retention_days {
+        let cutoff = options
+            .now_ms
+            .saturating_sub(u64::from(days).saturating_mul(86_400_000));
+        if let Err(error) = service.prune_before(cutoff) {
+            return fail("automata search", &error);
+        }
+        match service.load_index() {
+            Ok(pruned) => index = pruned,
+            Err(error) => return fail("automata search", &error),
+        }
+    }
     let mut filter = SearchFilter::for_workspace(service.workspace());
     filter.session_id = options.session;
     filter.tool = options.tool;
