@@ -1433,8 +1433,6 @@ impl WebState {
                         "signal" => "signal",
                         "loom" => "ayu-dark",
                         "atrium" => "catppuccin-latte",
-            "foundry" => "ember",
-            "nocturne" => "rose-pine",
                         "foundry" => "ember",
                         "nocturne" => "rose-pine",
                         other => other,
@@ -3556,6 +3554,8 @@ impl State {
             "signal" => "signal",
             "loom" => "ayu-dark",
             "atrium" => "catppuccin-latte",
+            "foundry" => "ember",
+            "nocturne" => "rose-pine",
             other => other,
         }
         .to_owned();

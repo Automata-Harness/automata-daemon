@@ -1749,7 +1749,13 @@ fn handle_click(window: &Window, action: &str) {
     if let Some(view) = action.strip_prefix("view:") {
         if matches!(
             view,
-            "conversation" | "terminals" | "context" | "instructions" | "symbols" | "subagents" | "debug"
+            "conversation"
+                | "terminals"
+                | "context"
+                | "instructions"
+                | "symbols"
+                | "subagents"
+                | "debug"
         ) {
             with_app(|app| app.workspace_view = view.to_owned());
             redraw(window);
@@ -2484,12 +2490,36 @@ fn filtered_commands() -> Vec<PaletteCommand> {
             "Toggle inspector",
             "Show or hide the inspector",
         ),
-        ("view:conversation", "View: Conversation", "Transcript and live conversation"),
-        ("view:terminals", "View: Terminals", "Inspect each terminal the agent created"),
-        ("view:context", "View: Context", "Token budget, sections and captured rounds"),
-        ("view:instructions", "View: Instructions", "Injected prompt fragments"),
-        ("view:symbols", "View: Symbols", "Annotated symbols kept across compaction"),
-        ("view:subagents", "View: Subagents", "Delegated runs and traces"),
+        (
+            "view:conversation",
+            "View: Conversation",
+            "Transcript and live conversation",
+        ),
+        (
+            "view:terminals",
+            "View: Terminals",
+            "Inspect each terminal the agent created",
+        ),
+        (
+            "view:context",
+            "View: Context",
+            "Token budget, sections and captured rounds",
+        ),
+        (
+            "view:instructions",
+            "View: Instructions",
+            "Injected prompt fragments",
+        ),
+        (
+            "view:symbols",
+            "View: Symbols",
+            "Annotated symbols kept across compaction",
+        ),
+        (
+            "view:subagents",
+            "View: Subagents",
+            "Delegated runs and traces",
+        ),
         ("view:debug", "View: Debug raw", "Raw session snapshot"),
         (
             "density",
@@ -2937,9 +2967,21 @@ fn draw(window: &Window, document: &Document) {
 
 fn style_options(snapshot: &Snapshot) -> Vec<(String, String, String)> {
     let mut options = vec![
-        (String::from("loom"), String::from("Loom"), String::from("Ink-blue working notebook")),
-        (String::from("folio"), String::from("Folio"), String::from("Editorial calm")),
-        (String::from("signal"), String::from("Signal"), String::from("High-contrast instrument")),
+        (
+            String::from("loom"),
+            String::from("Loom"),
+            String::from("Ink-blue working notebook"),
+        ),
+        (
+            String::from("folio"),
+            String::from("Folio"),
+            String::from("Editorial calm"),
+        ),
+        (
+            String::from("signal"),
+            String::from("Signal"),
+            String::from("High-contrast instrument"),
+        ),
         (
             String::from("atrium"),
             String::from("Atrium"),
@@ -3117,7 +3159,10 @@ fn render_workspace_tabs(snapshot: &Snapshot) -> String {
     for (id, label, count) in items {
         let selected = id == active;
         let count_html = count.map_or_else(String::new, |value| {
-            format!("<span class=\"workspace-tab-count\">{}</span>", escape_html(&value))
+            format!(
+                "<span class=\"workspace-tab-count\">{}</span>",
+                escape_html(&value)
+            )
         });
         html.push_str(&format!(
             r#"<button class="workspace-tab{active}" role="tab" aria-selected="{selected}" data-act="view:{id}" data-testid="view-tab-{id}"><span class="workspace-tab-label">{label}</span>{count_html}</button>"#,
@@ -4014,19 +4059,12 @@ fn render_show_table(value: &Value) -> (String, String) {
             } else {
                 ""
             };
-            body.push_str(&format!(
-                "<td{class}>{}</td>",
-                escape_html(cell)
-            ));
+            body.push_str(&format!("<td{class}>{}</td>", escape_html(cell)));
         }
         body.push_str("</tr>");
     }
     body.push_str("</tbody></table></div>");
-    let detail = format!(
-        "{} cols &middot; {} rows",
-        columns,
-        rows.len()
-    );
+    let detail = format!("{} cols &middot; {} rows", columns, rows.len());
     (detail, body)
 }
 
@@ -4243,7 +4281,8 @@ fn render_show(block: &Block) -> String {
     } else {
         block.show_kind.as_str()
     };
-    let targets_user = block.targets.iter().any(|target| target == "user") || block.targets.is_empty();
+    let targets_user =
+        block.targets.iter().any(|target| target == "user") || block.targets.is_empty();
     let targets_context = block.targets.iter().any(|target| target == "context");
     let label = block
         .context
@@ -4303,20 +4342,14 @@ fn render_show(block: &Block) -> String {
             let source = block.value.as_str().unwrap_or(&block.fallback);
             (
                 String::from("display"),
-                format!(
-                    "<pre class=\"show-latex\">{}</pre>",
-                    escape_html(source)
-                ),
+                format!("<pre class=\"show-latex\">{}</pre>", escape_html(source)),
             )
         }
         "plain" => {
             let source = block.value.as_str().unwrap_or(&block.fallback);
             (
                 String::new(),
-                format!(
-                    "<pre class=\"show-plain\">{}</pre>",
-                    escape_html(source)
-                ),
+                format!("<pre class=\"show-plain\">{}</pre>", escape_html(source)),
             )
         }
         "log" => {
@@ -4351,10 +4384,7 @@ fn render_show(block: &Block) -> String {
                 "<pre class=\"show-json\">{}</pre>",
                 render_show_json_value(&block.value, 0)
             );
-            let keys = block
-                .value
-                .as_object()
-                .map_or(0, serde_json::Map::len);
+            let keys = block.value.as_object().map_or(0, serde_json::Map::len);
             (format!("{keys} keys"), html)
         }
         _ => (
@@ -4369,7 +4399,11 @@ fn render_show(block: &Block) -> String {
         .targets
         .iter()
         .map(|target| {
-            let class = if target == "context" { "context" } else { "user" };
+            let class = if target == "context" {
+                "context"
+            } else {
+                "user"
+            };
             format!(
                 "<span class=\"show-target show-target-{class}\">{}</span>",
                 escape_html(target)
@@ -4950,9 +4984,7 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
             let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
             events[cutoff..]
                 .iter()
-                .position(|event| {
-                    event.get("kind").and_then(Value::as_str) == Some("run_started")
-                })
+                .position(|event| event.get("kind").and_then(Value::as_str) == Some("run_started"))
                 .map_or(cutoff, |offset| cutoff + offset)
         } else {
             0
@@ -5145,9 +5177,9 @@ fn render_terminals_view(snapshot: &Snapshot, selected: Option<&str>) -> String 
     html.push_str("</div>");
     html.push_str(&render_terminal_article(selected_terminal, observer));
     let mut filtered = snapshot.clone();
-    filtered.terminals.retain(|terminal| {
-        terminal.get("id").and_then(Value::as_str) == Some(selected_id)
-    });
+    filtered
+        .terminals
+        .retain(|terminal| terminal.get("id").and_then(Value::as_str) == Some(selected_id));
     html.push_str(&render_replay_journal(&filtered, observer));
     html.push_str("</section>");
     html
@@ -5176,7 +5208,10 @@ fn render_context_rounds(snapshot: &Snapshot) -> String {
     for (index, round) in rounds.iter().enumerate() {
         let turn = round.get("turn").and_then(Value::as_u64).unwrap_or(0);
         let number = round.get("round").and_then(Value::as_u64).unwrap_or(0);
-        let prompt_tokens = round.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let prompt_tokens = round
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let completion_tokens = round
             .get("completion_tokens")
             .and_then(Value::as_u64)
@@ -5184,15 +5219,24 @@ fn render_context_rounds(snapshot: &Snapshot) -> String {
         let mut messages = String::new();
         if let Some(items) = round.get("messages").and_then(Value::as_array) {
             for message in items {
-                let role = message.get("role").and_then(Value::as_str).unwrap_or("message");
+                let role = message
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("message");
                 let n = message.get("n").and_then(Value::as_u64).unwrap_or(0);
-                let tokens = message.get("tokens_est").and_then(Value::as_u64).unwrap_or(0);
+                let tokens = message
+                    .get("tokens_est")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let meta = message.get("meta").and_then(Value::as_str).unwrap_or("");
                 let text = message.get("text").and_then(Value::as_str).unwrap_or("");
                 let meta_html = if meta.is_empty() {
                     String::new()
                 } else {
-                    format!("<span class=\"context-message-meta\">{}</span>", escape_html(meta))
+                    format!(
+                        "<span class=\"context-message-meta\">{}</span>",
+                        escape_html(meta)
+                    )
                 };
                 messages.push_str(&format!(
                     r#"<div class="context-message" data-role="{role}"><div class="context-message-head"><span class="context-role">{role}</span><span class="context-message-n">#{n}</span><span class="context-message-tokens">~{tokens} tok</span>{meta_html}</div><p>{text}</p></div>"#,
@@ -5213,9 +5257,8 @@ fn render_context_rounds(snapshot: &Snapshot) -> String {
 }
 
 fn render_context_view(snapshot: &Snapshot) -> String {
-    let mut html = String::from(
-        r#"<section class="workspace-view context-view" data-testid="context-view">"#,
-    );
+    let mut html =
+        String::from(r#"<section class="workspace-view context-view" data-testid="context-view">"#);
     html.push_str(&render_workspace_head(
         "Context",
         "What the model sees now: window budget, retained sections, annotations and captured rounds.",
@@ -5228,7 +5271,10 @@ fn render_context_view(snapshot: &Snapshot) -> String {
 }
 
 fn render_instructions_view(snapshot: &Snapshot) -> String {
-    let extra = format!("<span class=\"view-count\">{} fragments</span>", snapshot.instructions.len());
+    let extra = format!(
+        "<span class=\"view-count\">{} fragments</span>",
+        snapshot.instructions.len()
+    );
     format!(
         r#"<section class="workspace-view instructions-view" data-testid="instructions-view">{}{}</section>"#,
         render_workspace_head(
@@ -5241,7 +5287,10 @@ fn render_instructions_view(snapshot: &Snapshot) -> String {
 }
 
 fn render_symbols_view(snapshot: &Snapshot) -> String {
-    let extra = format!("<span class=\"view-count\">{} symbols</span>", snapshot.symbols.len());
+    let extra = format!(
+        "<span class=\"view-count\">{} symbols</span>",
+        snapshot.symbols.len()
+    );
     format!(
         r#"<section class="workspace-view symbols-view" data-testid="symbols-view">{}{}</section>"#,
         render_workspace_head(
@@ -5254,7 +5303,10 @@ fn render_symbols_view(snapshot: &Snapshot) -> String {
 }
 
 fn render_subagents_view(snapshot: &Snapshot) -> String {
-    let extra = format!("<span class=\"view-count\">{} runs</span>", snapshot.subagents.len());
+    let extra = format!(
+        "<span class=\"view-count\">{} runs</span>",
+        snapshot.subagents.len()
+    );
     format!(
         r#"<section class="workspace-view subagents-view" data-testid="subagents-view">{}{}</section>"#,
         render_workspace_head(
@@ -7629,8 +7681,17 @@ mod tests {
         }))
         .expect("diff show");
         let diff_html = super::render_block(&diff, 0);
-        for needle in ["show-diff", "show-diff-line remove", "show-diff-line add", "src/parser.py", "+1 -1"] {
-            assert!(diff_html.contains(needle), "diff missing {needle}: {diff_html}");
+        for needle in [
+            "show-diff",
+            "show-diff-line remove",
+            "show-diff-line add",
+            "src/parser.py",
+            "+1 -1",
+        ] {
+            assert!(
+                diff_html.contains(needle),
+                "diff missing {needle}: {diff_html}"
+            );
         }
         let table: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-table", "show_kind": "table",
@@ -7640,7 +7701,10 @@ mod tests {
         .expect("table show");
         let table_html = super::render_block(&table, 0);
         for needle in ["show-table", "<th>gate</th>", "<td class=\"num\">84</td>"] {
-            assert!(table_html.contains(needle), "table missing {needle}: {table_html}");
+            assert!(
+                table_html.contains(needle),
+                "table missing {needle}: {table_html}"
+            );
         }
         let tree: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-tree", "show_kind": "tree",
@@ -7650,7 +7714,10 @@ mod tests {
         .expect("tree show");
         let tree_html = super::render_block(&tree, 0);
         for needle in ["show-tree", "show-tree-root", "parser.py", "status-M", "+2"] {
-            assert!(tree_html.contains(needle), "tree missing {needle}: {tree_html}");
+            assert!(
+                tree_html.contains(needle),
+                "tree missing {needle}: {tree_html}"
+            );
         }
         let json_block: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-json", "show_kind": "json",
@@ -7659,7 +7726,10 @@ mod tests {
         .expect("json show");
         let json_html = super::render_block(&json_block, 0);
         for needle in ["show-json", "json-key", "ok", "json-number", "14"] {
-            assert!(json_html.contains(needle), "json missing {needle}: {json_html}");
+            assert!(
+                json_html.contains(needle),
+                "json missing {needle}: {json_html}"
+            );
         }
         let markdown: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-md", "show_kind": "markdown",
@@ -7668,8 +7738,17 @@ mod tests {
         }))
         .expect("markdown show");
         let markdown_html = super::render_block(&markdown, 0);
-        for needle in ["show-markdown", "<h2>Verification</h2>", "<strong>passed</strong>", "show-context", "keep"] {
-            assert!(markdown_html.contains(needle), "markdown missing {needle}: {markdown_html}");
+        for needle in [
+            "show-markdown",
+            "<h2>Verification</h2>",
+            "<strong>passed</strong>",
+            "show-context",
+            "keep",
+        ] {
+            assert!(
+                markdown_html.contains(needle),
+                "markdown missing {needle}: {markdown_html}"
+            );
         }
 
         let snapshot: super::Snapshot = serde_json::from_value(json!({
@@ -7712,23 +7791,43 @@ mod tests {
             "data-testid=\"terminal-worker\"",
             "worker build",
         ] {
-            assert!(terminals.contains(needle), "terminals missing {needle}: {terminals}");
+            assert!(
+                terminals.contains(needle),
+                "terminals missing {needle}: {terminals}"
+            );
         }
         assert!(
             !terminals.contains("data-testid=\"terminal-main\""),
             "only the selected terminal pane renders: {terminals}"
         );
         let context = super::render_context_view(&snapshot);
-        for needle in ["data-testid=\"context-view\"", "data-testid=\"context-round-0\"", "Check the parser", "context-rounds"] {
-            assert!(context.contains(needle), "context missing {needle}: {context}");
+        for needle in [
+            "data-testid=\"context-view\"",
+            "data-testid=\"context-round-0\"",
+            "Check the parser",
+            "context-rounds",
+        ] {
+            assert!(
+                context.contains(needle),
+                "context missing {needle}: {context}"
+            );
         }
         let summary = super::render_terminal_summary(&snapshot);
-        assert!(summary.contains("data-testid=\"terminal-summary-card\""), "{summary}");
+        assert!(
+            summary.contains("data-testid=\"terminal-summary-card\""),
+            "{summary}"
+        );
         assert!(summary.contains("1 running"), "{summary}");
         assert!(summary.contains("1 unread"), "{summary}");
         let sidebar = super::render_sidebar(&snapshot);
-        assert!(sidebar.contains("data-testid=\"sidebar-terminal-main\""), "{sidebar}");
-        assert!(sidebar.contains("data-testid=\"sidebar-terminal-worker\""), "{sidebar}");
+        assert!(
+            sidebar.contains("data-testid=\"sidebar-terminal-main\""),
+            "{sidebar}"
+        );
+        assert!(
+            sidebar.contains("data-testid=\"sidebar-terminal-worker\""),
+            "{sidebar}"
+        );
     }
 
     #[test]
@@ -7741,11 +7840,25 @@ mod tests {
             ]
         });
         let options = super::style_options(&snapshot);
-        for name in ["loom", "folio", "signal", "atrium", "foundry", "nocturne", "custom-soft"] {
-            assert!(options.iter().any(|(item, _, _)| item == name), "missing style {name}: {options:?}");
+        for name in [
+            "loom",
+            "folio",
+            "signal",
+            "atrium",
+            "foundry",
+            "nocturne",
+            "custom-soft",
+        ] {
+            assert!(
+                options.iter().any(|(item, _, _)| item == name),
+                "missing style {name}: {options:?}"
+            );
         }
         assert_eq!(
-            options.iter().find(|(item, _, _)| item == "custom-soft").map(|(_, label, desc)| (label.as_str(), desc.as_str())),
+            options
+                .iter()
+                .find(|(item, _, _)| item == "custom-soft")
+                .map(|(_, label, desc)| (label.as_str(), desc.as_str())),
             Some(("Custom Soft", "from a Go plugin"))
         );
         let snapshot: super::Snapshot = serde_json::from_value(json!({
@@ -7758,5 +7871,4 @@ mod tests {
         assert!(topbar.contains("Custom Soft"), "{topbar}");
         assert!(topbar.contains("Nocturne"), "{topbar}");
     }
-
 }
