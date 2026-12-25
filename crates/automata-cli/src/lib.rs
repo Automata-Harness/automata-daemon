@@ -61,6 +61,7 @@ mod output;
 mod permissions;
 mod plan;
 pub mod records;
+mod registry_cli;
 pub mod remote;
 pub mod replay;
 mod run;
@@ -458,12 +459,18 @@ fn restore_verb(args: &[String]) -> ExitCode {
 }
 
 fn plugins_verb(args: &[String]) -> ExitCode {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("preview" | "install" | "update" | "rollback" | "disable" | "enable")
+    ) {
+        return registry_cli::main(args);
+    }
     if !matches!(
         args.first().map(String::as_str),
         Some("build" | "list" | "show" | "validate" | "schema")
     ) {
         output::err(&format!(
-            "automata plugins: use `automata plugins list|show|validate|build [name]|schema`\n\n{}",
+            "automata plugins: use list|show|validate|build|schema or registry verbs install|update|rollback|disable|enable|preview\n\n{}",
             extensions::USAGE
         ));
         return ExitCode::from(2);
