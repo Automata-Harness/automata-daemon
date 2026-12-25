@@ -1709,7 +1709,7 @@ fn handle_click(window: &Window, action: &str) {
                 with_app(|app| app.inspector_open = !app.inspector_open);
                 redraw(window);
             }
-            "style:loom" | "style:folio" | "style:signal" => {
+            "style:loom" | "style:folio" | "style:signal" | "style:foundry" => {
                 if let Some(style) = command.strip_prefix("style:") {
                     post_action(json!({"type": "set_style", "style": style}));
                 }
@@ -2411,6 +2411,7 @@ fn filtered_commands() -> Vec<PaletteCommand> {
         ("style:loom", "Style: Loom", "Ink-blue working notebook"),
         ("style:folio", "Style: Folio", "Editorial calm"),
         ("style:signal", "Style: Signal", "High-contrast instrument"),
+        ("style:foundry", "Style: Foundry", "Warm graphite workshop with numbered rail"),
         (
             "density",
             "Toggle density",
@@ -2839,12 +2840,14 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
             _ => ("Complete", "complete"),
         }
     };
-    let options = ["loom", "folio", "signal"]
+    let options = ["loom", "folio", "signal", "foundry"]
         .iter()
         .map(|name| {
             let label = match *name {
                 "loom" => "Loom",
                 "folio" => "Folio",
+                "signal" => "Signal",
+                "foundry" => "Foundry",
                 _ => "Signal",
             };
             let selected = if *name == style { " selected" } else { "" };

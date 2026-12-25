@@ -2647,3 +2647,110 @@ kbd {
 @media (pointer: coarse), (max-width: 760px) {
   .terminal-tab { min-height: 44px; }
 }
+
+/* Foundry: warm graphite workshop; compact, numbered tabs, square edges */
+[data-style='foundry'] {
+  --sidebar-w: 236px;
+  --inspector-w: 320px;
+  --radius: 2px;
+  --radius-chrome: 2px;
+  --topbar-h: 46px;
+}
+[data-style='foundry'] .topbar {
+  height: 46px;
+  min-height: 46px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 14px;
+  gap: 12px;
+}
+[data-style='foundry'] .topbar-brand {
+  color: var(--accent);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+}
+[data-style='foundry'] .session-name { font-family: var(--font-mono); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+[data-style='foundry'] .branch-name { color: var(--warning); }
+[data-style='foundry'] .status-pill,
+[data-style='foundry'] .command-button,
+[data-style='foundry'] .style-picker,
+[data-style='foundry'] .icon-button { border-radius: 2px; height: 28px; min-height: 28px; }
+[data-style='foundry'] .sidebar {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 13px 10px 10px;
+}
+[data-style='foundry'] .brand-word { color: var(--accent); font-family: var(--font-mono); font-size: 15px; letter-spacing: 0.02em; }
+[data-style='foundry'] .brand-sub { color: var(--warning); letter-spacing: 0.16em; }
+[data-style='foundry'] .workspace-meta { padding: 10px 6px 12px; margin-bottom: 10px; border-bottom-style: dashed; }
+[data-style='foundry'] .workspace-name { font-family: var(--font-mono); font-size: 11px; }
+[data-style='foundry'] .new-session-button { height: 32px; border-radius: 2px; border-style: dashed; }
+[data-style='foundry'] .section-label { color: var(--warning); letter-spacing: 0.14em; }
+[data-style='foundry'] .session-item { min-height: 46px; border-radius: 2px; padding: 7px 7px; margin-bottom: 1px; }
+[data-style='foundry'] .session-item.active {
+  background: var(--surface-raised);
+  border-color: var(--border);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+[data-style='foundry'] .session-item-title { font-size: 11.5px; }
+[data-style='foundry'] .session-item-meta { font-family: var(--font-mono); font-size: 10px; }
+[data-style='foundry'] .transcript-scroll { padding-top: 18px; }
+[data-style='foundry'] .transcript { max-width: 900px; padding: 0 22px; gap: 16px; }
+[data-style='foundry'] .md { font-size: 13.5px; line-height: 1.52; }
+[data-style='foundry'] .md h1, [data-style='foundry'] .md h2 {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+[data-style='foundry'] .block-label { color: var(--warning); letter-spacing: 0.14em; }
+[data-style='foundry'] .block-user {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 11px 14px;
+}
+[data-style='foundry'] .terminal-view {
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: 2px;
+  padding: 10px 12px;
+}
+[data-style='foundry'] .terminal-view-head { font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--warning); font-size: 11px; }
+[data-style='foundry'] .terminal-tabs { counter-reset: foundry-tab; gap: 4px; }
+[data-style='foundry'] .terminal-tab {
+  border-radius: 2px;
+  min-height: 30px;
+  padding: 4px 8px;
+  background: var(--surface-raised);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  counter-increment: foundry-tab;
+}
+[data-style='foundry'] .terminal-tab::before {
+  content: counter(foundry-tab, decimal-leading-zero);
+  color: var(--warning);
+  font-size: 10px;
+}
+[data-style='foundry'] .terminal-panel { border-top-style: dashed; }
+[data-style='foundry'] .terminal-code, [data-style='foundry'] .terminal-output,
+[data-style='foundry'] .terminal-diff, [data-style='foundry'] .terminal-exception,
+[data-style='foundry'] .terminal-unknown { border-radius: 2px; background: var(--bg); padding: 5px 7px; font-size: 11.5px; }
+[data-style='foundry'] .cell { border-radius: 2px; background: var(--surface); }
+[data-style='foundry'] .cell-code { font-size: 11.5px; line-height: 1.45; padding: 11px 13px; }
+[data-style='foundry'] .composer-area { background: var(--surface); border-top: 1px solid var(--border); padding: 8px 16px 10px; }
+[data-style='foundry'] .composer { max-width: 900px; border-radius: 2px; background: var(--bg); padding: 6px 6px 5px 11px; }
+[data-style='foundry'] .composer textarea { font-family: var(--font-mono); font-size: 12px; min-height: 34px; }
+[data-style='foundry'] .send-button { min-width: 86px; height: 34px; border-radius: 2px; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; }
+[data-style='foundry'] .composer-footer { max-width: 900px; font-family: var(--font-mono); font-size: 10px; }
+[data-style='foundry'] .inspector { background: var(--surface); border-left: 1px dashed var(--border); }
+[data-style='foundry'] .inspector-head { padding: 13px 12px 0 14px; border-bottom-style: dashed; }
+[data-style='foundry'] .inspector-tab { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+[data-style='foundry'] .inspector-tab.active { border-bottom-color: var(--accent); color: var(--accent); }
+[data-style='foundry'] .inspector-panel { padding: 13px 14px 20px; font-size: 11.5px; }
+[data-style='foundry'] .ui-document { background: var(--bg); border-bottom: 1px dashed var(--border); gap: 5px; padding: 8px 14px 7px; }
+[data-style='foundry'] .ui-tab, [data-style='foundry'] .ui-button, [data-style='foundry'] .ui-toggle, [data-style='foundry'] .ui-input, [data-style='foundry'] .ui-select { border-radius: 2px; font-family: var(--font-mono); font-size: 10px; padding: 3px 6px; }
+[data-style='foundry'] .ui-tabs { gap: 4px; }
+[data-style='foundry'] .ui-card, [data-style='foundry'] .ui-list-item, [data-style='foundry'] .ui-fallback, [data-style='foundry'] .ui-hover-card { border-radius: 2px; font-size: 11px; padding: 6px 8px; }
+[data-style='foundry'] .ui-title { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--warning); }
