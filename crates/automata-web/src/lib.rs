@@ -347,10 +347,8 @@ impl WebState {
         )));
         let background = Arc::new(Mutex::new(open_background_manager(workspace)));
         let delegation = Arc::new(Mutex::new(open_delegation_manager(workspace)));
-        let mut state = State::showcase();
-        state.workspace_path = workspace.display().to_string();
         Self {
-            inner: Arc::new(Mutex::new(state)),
+            inner: Arc::new(Mutex::new(State::showcase())),
             updates,
             step_ms,
             daemon: None,
@@ -8174,6 +8172,7 @@ capabilities = ["ui:block"]
         )?;
         assert!(UI_ACTIONS.contains(&"plugin_registry_install"));
         let web = WebState::new_with_workspace(root, 0);
+        lock(&web.inner).workspace_path = root.display().to_string();
         let rt = tokio::runtime::Runtime::new()?;
         let plugin_dir = root.join(".automata/plugins/demo");
         let preview = rt
