@@ -474,6 +474,8 @@ pub struct GenerationSnapshot {
     pub extensions: automata_config::EffectiveExtensions,
     /// Host environment metadata.
     pub environment: EnvironmentMetadata,
+    /// Content hash of environment profile definitions.
+    pub environments_hash: String,
 }
 
 impl std::fmt::Debug for GenerationSnapshot {
@@ -517,6 +519,7 @@ impl GenerationSnapshot {
                 "plugins": self.extensions.plugins.len(),
             },
             "environment": self.environment.to_json(),
+            "environments": { "hash": self.environments_hash },
         })
     }
 }
@@ -770,6 +773,7 @@ impl GenerationManager {
             trust: staged.trust,
             extensions,
             environment: staged.environment,
+            environments_hash: environments_hash(&root),
         });
         Ok(Arc::new(Self {
             layers,
@@ -875,8 +879,9 @@ impl GenerationManager {
         let new_config = staged.resolved.config();
         let provider_changed = provider_changed(&previous, &staged, attempted);
         let trust_changed = previous.trust != staged.trust;
+        let env_changed = previous.environments_hash != environments_hash(&self.root);
         let changes = ChangeSet {
-            config: old_config != new_config || trust_changed,
+            config: old_config != new_config || trust_changed || env_changed,
             permissions: old_config.permissions != new_config.permissions
                 || previous.resolved.permission_layers() != staged.resolved.permission_layers(),
             extensions: old_config.extensions != new_config.extensions,
@@ -924,6 +929,7 @@ impl GenerationManager {
             trust: staged.trust,
             extensions,
             environment: staged.environment,
+            environments_hash: environments_hash(&self.root),
         });
         {
             let mut current = self
@@ -951,6 +957,17 @@ impl GenerationManager {
             self.publish_event("config.diagnostic", diagnostic.to_json());
         }
         self.publish_reload_events(&snapshot, provider_changed, changes);
+        if env_changed {
+            self.publish_event(
+                "environments.changed",
+                json!({
+                    "schema": GENERATION_SCHEMA,
+                    "generation": snapshot.generation,
+                    "id": format!("envgen-{}", &snapshot.environments_hash[..12]),
+                    "hash": snapshot.environments_hash,
+                }),
+            );
+        }
         self.reload_plugins(&snapshot);
         self.reload_repl_tools(&snapshot);
         ReloadReport::Updated {
@@ -1110,6 +1127,18 @@ impl GenerationManager {
             eprintln!("automatad: could not publish {kind}: {error}");
         }
     }
+}
+
+fn environments_hash(root: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for relative in [".automata/environments.toml", "shell.nix", "default.nix"] {
+        let path = root.join(relative);
+        if let Ok(bytes) = std::fs::read(&path) {
+            hasher.update(relative.as_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn stage_generation(
@@ -1977,6 +2006,12 @@ mod tests {
             None,
         ));
         manager.set_plugin_runtime(Arc::clone(&plugin_runtime));
+        let env_dir = root.join(".automata");
+        std::fs::create_dir_all(&env_dir)?;
+        std::fs::write(
+            env_dir.join("environments.toml"),
+            "[profiles.dev]\npackages = [\"hello\"]\n",
+        )?;
         write_config(
             root,
             "rebase",
@@ -2012,6 +2047,12 @@ mod tests {
                 .as_str()
                 .is_some_and(|id| id.starts_with("replgen-"))
         );
+        let environment = events
+            .iter()
+            .find(|event| event.kind() == "environments.changed")
+            .ok_or("no environments.changed event")?;
+        assert_eq!(environment.data()["generation"], 2);
+        assert_eq!(environment.data()["hash"].as_str().map(str::len), Some(64));
         Ok(())
     }
 }
