@@ -37,6 +37,7 @@
 )]
 
 pub mod addons;
+pub mod admin;
 mod auth;
 pub mod automations;
 pub mod background;

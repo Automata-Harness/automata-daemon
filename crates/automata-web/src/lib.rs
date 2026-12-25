@@ -78,6 +78,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use automata_cli::admin::AdminStore;
 use automata_cli::background::{BackgroundManager, TaskSpec as BackgroundTaskSpec};
 use automata_cli::delegation::{DelegationManager, SubagentSpec, WorkflowTemplate};
 use automata_net::notify::{
@@ -86,6 +87,10 @@ use automata_net::notify::{
 };
 use automata_plugins::manager::{RegistryManager, RegistryOptions, RegistryState};
 use automata_plugins::registry::RegistryIndex;
+use automata_proto::identity::{
+    Actor as AdminActor, IdentityError as AdminIdentityError, OidcClaims, OidcProvider,
+    Permission as AdminPermission, Role as AdminRole, ScimUser,
+};
 use automata_provider::discovery::ModelDeclaration;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
@@ -547,6 +552,7 @@ impl WebState {
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
         snapshot
     }
 
@@ -568,6 +574,7 @@ impl WebState {
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
         snapshot
     }
 
@@ -1185,6 +1192,7 @@ impl WebState {
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -1209,6 +1217,7 @@ impl WebState {
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -1233,6 +1242,9 @@ impl WebState {
         }
         if kind.starts_with("plugin_registry_") {
             return self.apply_plugin_registry_action(action, surface);
+        }
+        if kind.starts_with("admin_") {
+            return self.apply_admin_action(action, surface);
         }
         let intercepted_action = match kind {
             "new_session" => Some(self.intercepted_new_session_action(action, surface)?),
@@ -2258,6 +2270,9 @@ impl WebState {
         }
         if kind.starts_with("plugin_registry_") {
             return self.apply_plugin_registry_action(action, surface);
+        }
+        if kind.starts_with("admin_") {
+            return self.apply_admin_action(action, surface);
         }
         if kind.starts_with("delegation_")
             || kind.starts_with("message_")
@@ -4154,6 +4169,22 @@ pub const UI_ACTIONS: &[&str] = &[
     "plugin_registry_disable",
     "plugin_registry_enable",
     "plugin_registry_rollback",
+    "admin_state",
+    "admin_bootstrap",
+    "admin_configure_oidc",
+    "admin_member_add",
+    "admin_member_role",
+    "admin_member_remove",
+    "admin_workspace_create",
+    "admin_workspace_role",
+    "admin_service_account_create",
+    "admin_service_account_revoke",
+    "admin_scim_group_set",
+    "admin_scim_user_sync",
+    "admin_oidc_login",
+    "admin_authorize",
+    "admin_break_glass_issue",
+    "admin_break_glass_redeem",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4278,6 +4309,7 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                     web.attach_background(&mut snapshot);
                     web.attach_delegation(&mut snapshot);
                     web.attach_plugin_registry(&mut snapshot);
+                    web.attach_admin(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
@@ -5130,6 +5162,23 @@ impl WebState {
         }
     }
 }
+fn admin_action_string(action: &Value, key: &str) -> Result<String, ActionError> {
+    action
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ActionError::new("invalid_request", format!("{key} is required")))
+}
+
+fn admin_action_error(error: impl std::fmt::Display) -> ActionError {
+    ActionError::new("admin_error", error.to_string())
+}
+
+fn admin_not_bootstrapped() -> AdminIdentityError {
+    AdminIdentityError::InvalidIdentity(String::from("organization is not bootstrapped"))
+}
+
 fn manager_index_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".automata/registry/index.json")
 }
@@ -5301,6 +5350,352 @@ impl WebState {
             let _ = self.updates.send(snapshot.clone());
         }
         Ok(snapshot)
+    }
+
+    fn admin_store(&self) -> AdminStore {
+        AdminStore::new(&self.registry_workspace_root())
+    }
+
+    fn attach_admin(&self, snapshot: &mut Value) {
+        snapshot["admin"] = self.admin_snapshot();
+    }
+
+    fn admin_snapshot(&self) -> Value {
+        let store = self.admin_store();
+        match store.load() {
+            Ok(state) => json!({
+                "bootstrapped": state.organization.is_some(),
+                "state": state,
+            }),
+            Err(error) => json!({
+                "bootstrapped": false,
+                "state_error": error.to_string(),
+            }),
+        }
+    }
+
+    fn admin_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["admin"] = self.admin_snapshot();
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_admin_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ActionError::new("invalid_request", "admin action type is required"))?;
+        let store = self.admin_store();
+        let now_ms = action
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(automata_plugins::automation::current_unix_ms);
+        match kind {
+            "admin_state" => {
+                let state = store.load().map_err(admin_action_error)?;
+                if let Some(organization) = &state.organization {
+                    let actor = admin_action_string(action, "actor")?;
+                    organization
+                        .authorize(
+                            AdminActor::User(&actor),
+                            None,
+                            AdminPermission::Read,
+                            now_ms,
+                        )
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, Some(("admin_result", json!({"state": state}))))
+            }
+            "admin_bootstrap" => {
+                let org_id = admin_action_string(action, "org_id")?;
+                let name = admin_action_string(action, "name")?;
+                let owner = admin_action_string(action, "owner")?;
+                let provider = match action.get("provider") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        serde_json::from_value::<OidcProvider>(value.clone())
+                            .map_err(admin_action_error)?,
+                    ),
+                };
+                let state = store
+                    .bootstrap(&org_id, &name, &owner, provider)
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, Some(("admin_result", json!({"state": state}))))
+            }
+            "admin_configure_oidc" => {
+                let actor = admin_action_string(action, "actor")?;
+                let provider_value = action
+                    .get("provider")
+                    .ok_or_else(|| ActionError::new("invalid_request", "provider is required"))?;
+                let provider = serde_json::from_value::<OidcProvider>(provider_value.clone())
+                    .map_err(admin_action_error)?;
+                let mut state = store.load().map_err(admin_action_error)?;
+                let organization = state
+                    .organization
+                    .as_ref()
+                    .ok_or_else(|| admin_action_error("organization is not bootstrapped"))?;
+                organization
+                    .authorize(
+                        AdminActor::User(&actor),
+                        None,
+                        AdminPermission::ManagePolicy,
+                        now_ms,
+                    )
+                    .map_err(admin_action_error)?;
+                state.oidc_provider = Some(provider);
+                store.save(&state).map_err(admin_action_error)?;
+                self.admin_response(surface, Some(("admin_result", json!({"state": state}))))
+            }
+            "admin_member_add" | "admin_member_role" | "admin_member_remove" => {
+                let actor = admin_action_string(action, "actor")?;
+                let user_id = admin_action_string(action, "user_id")?;
+                let role = if kind == "admin_member_remove" {
+                    None
+                } else {
+                    let value = admin_action_string(action, "role")?;
+                    Some(AdminRole::parse(&value).map_err(admin_action_error)?)
+                };
+                store
+                    .update(|state| {
+                        let organization = state
+                            .organization
+                            .as_mut()
+                            .ok_or_else(admin_not_bootstrapped)?;
+                        match kind {
+                            "admin_member_add" => organization.add_member(
+                                &actor,
+                                &user_id,
+                                role.unwrap_or(AdminRole::Member),
+                                now_ms,
+                            ),
+                            "admin_member_role" => organization.set_member_role(
+                                &actor,
+                                &user_id,
+                                role.unwrap_or(AdminRole::Member),
+                                now_ms,
+                            ),
+                            _ => organization.remove_member(&actor, &user_id, now_ms),
+                        }
+                    })
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, None)
+            }
+            "admin_workspace_create" | "admin_workspace_role" => {
+                let actor = admin_action_string(action, "actor")?;
+                let workspace = admin_action_string(action, "workspace")?;
+                if kind == "admin_workspace_create" {
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization.create_workspace(&actor, &workspace, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                } else {
+                    let user_id = admin_action_string(action, "user_id")?;
+                    let role_value = admin_action_string(action, "role")?;
+                    let role = AdminRole::parse(&role_value).map_err(admin_action_error)?;
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization
+                                .set_workspace_role(&actor, &workspace, &user_id, role, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, None)
+            }
+            "admin_service_account_create" | "admin_service_account_revoke" => {
+                let actor = admin_action_string(action, "actor")?;
+                let account = action
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .or_else(|| action.get("id").and_then(Value::as_str))
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "account is required"))?
+                    .to_owned();
+                if kind == "admin_service_account_revoke" {
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization.revoke_service_account(&actor, &account, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                } else {
+                    let role_value = admin_action_string(action, "role")?;
+                    let role = AdminRole::parse(&role_value).map_err(admin_action_error)?;
+                    let expires = action.get("expires_at_ms").and_then(Value::as_u64);
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization
+                                .create_service_account(&actor, &account, role, expires, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, None)
+            }
+            "admin_scim_group_set" => {
+                let actor = admin_action_string(action, "actor")?;
+                let group = admin_action_string(action, "group")?;
+                let display_name = action
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&group)
+                    .to_owned();
+                let role_value = admin_action_string(action, "role")?;
+                let role = AdminRole::parse(&role_value).map_err(admin_action_error)?;
+                store
+                    .update(|state| {
+                        let organization = state
+                            .organization
+                            .as_mut()
+                            .ok_or_else(admin_not_bootstrapped)?;
+                        organization.set_scim_group(&actor, &group, &display_name, role, now_ms)
+                    })
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, None)
+            }
+            "admin_scim_user_sync" => {
+                let actor = admin_action_string(action, "actor")?;
+                let user_value = action
+                    .get("user")
+                    .ok_or_else(|| ActionError::new("invalid_request", "user is required"))?;
+                let user = serde_json::from_value::<ScimUser>(user_value.clone())
+                    .map_err(admin_action_error)?;
+                store
+                    .update(|state| {
+                        let organization = state
+                            .organization
+                            .as_mut()
+                            .ok_or_else(admin_not_bootstrapped)?;
+                        organization.sync_scim_user(&actor, &user, now_ms)
+                    })
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, None)
+            }
+            "admin_oidc_login" => {
+                let actor = admin_action_string(action, "actor")?;
+                let claims_value = action
+                    .get("claims")
+                    .ok_or_else(|| ActionError::new("invalid_request", "claims is required"))?;
+                let claims = serde_json::from_value::<OidcClaims>(claims_value.clone())
+                    .map_err(admin_action_error)?;
+                let user = store
+                    .oidc_login(&actor, &claims, now_ms)
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, Some(("admin_login", json!(user))))
+            }
+            "admin_authorize" => {
+                let state = store.load().map_err(admin_action_error)?;
+                let organization = state
+                    .organization
+                    .as_ref()
+                    .ok_or_else(|| admin_action_error("organization is not bootstrapped"))?;
+                let account = action.get("account").and_then(Value::as_str);
+                let actor_id = if let Some(account) = account {
+                    account.to_owned()
+                } else {
+                    admin_action_string(action, "actor")?
+                };
+                let actor = if account.is_some() {
+                    AdminActor::ServiceAccount(&actor_id)
+                } else {
+                    AdminActor::User(&actor_id)
+                };
+                let workspace = action.get("workspace").and_then(Value::as_str);
+                let permission_value = action
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "permission is required"))?;
+                let permission = serde_json::from_value::<AdminPermission>(Value::String(
+                    permission_value.to_owned(),
+                ))
+                .map_err(admin_action_error)?;
+                let role = organization
+                    .authorize(actor, workspace, permission, now_ms)
+                    .map_err(admin_action_error)?;
+                self.admin_response(
+                    surface,
+                    Some((
+                        "admin_authorization",
+                        json!({"allowed": true, "role": role.as_str(), "permission": permission.as_str()}),
+                    )),
+                )
+            }
+            "admin_break_glass_issue" | "admin_break_glass_redeem" => {
+                if kind == "admin_break_glass_issue" {
+                    let actor = admin_action_string(action, "actor")?;
+                    let grant = admin_action_string(action, "grant_id")?;
+                    let user_id = admin_action_string(action, "user_id")?;
+                    let expires = action
+                        .get("expires_at_ms")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "expires_at_ms is required")
+                        })?;
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization
+                                .issue_break_glass(&actor, &grant, &user_id, expires, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                } else {
+                    let grant = admin_action_string(action, "grant_id")?;
+                    let user_id = admin_action_string(action, "user_id")?;
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization.redeem_break_glass(&grant, &user_id, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, None)
+            }
+            other => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown admin action {other}"),
+            )),
+        }
     }
 
     fn background_snapshot(&self) -> Value {
@@ -8290,6 +8685,259 @@ capabilities = ["ui:block"]
             revoked
                 .err()
                 .is_some_and(|error| error.message().contains("revoked"))
+        );
+        Ok(())
+    }
+    #[test]
+    fn admin_web_actions_enforce_mock_idp_scim_rbac_and_break_glass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-admin")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        lock(&web.inner).workspace_path = workspace.path().display().to_string();
+        let rt = tokio::runtime::Runtime::new()?;
+        let apply = |action: serde_json::Value| {
+            rt.block_on(web.apply_for_surface(&action, automata_core::Surface::Web))
+        };
+        let bootstrapped = apply(json!({
+            "type": "admin_bootstrap",
+            "org_id": "org_1",
+            "name": "Acme",
+            "owner": "alice",
+            "provider": {
+                "issuer": "https://idp.example",
+                "client_id": "automata",
+                "allowed_email_domains": ["acme.example"]
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(bootstrapped["admin"]["bootstrapped"], true);
+        assert_eq!(
+            bootstrapped["admin"]["state"]["organization"]["members"]["alice"]["role"],
+            "owner"
+        );
+        let duplicate = apply(json!({
+            "type": "admin_bootstrap",
+            "org_id": "org_2",
+            "name": "Other",
+            "owner": "alice"
+        }));
+        assert!(
+            duplicate
+                .err()
+                .is_some_and(|error| error.message().contains("already bootstrapped"))
+        );
+        apply(json!({
+            "type": "admin_scim_group_set",
+            "actor": "alice",
+            "group": "eng",
+            "display_name": "Engineering",
+            "role": "member"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        apply(json!({
+            "type": "admin_scim_group_set",
+            "actor": "alice",
+            "group": "audit",
+            "display_name": "Audit",
+            "role": "auditor"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let logged_in = apply(json!({
+            "type": "admin_oidc_login",
+            "actor": "alice",
+            "now_ms": 100,
+            "claims": {
+                "issuer": "https://idp.example",
+                "client_id": "automata",
+                "subject": "bob",
+                "email": "bob@acme.example",
+                "email_verified": true,
+                "groups": ["eng"],
+                "display_name": "Bob"
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(logged_in["admin_login"]["id"], "bob");
+        assert_eq!(
+            logged_in["admin"]["state"]["organization"]["members"]["bob"]["role"],
+            "member"
+        );
+        let allowed = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "write",
+            "now_ms": 101
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(allowed["admin_authorization"]["allowed"], true);
+        assert_eq!(allowed["admin_authorization"]["role"], "member");
+        let bad_issuer = apply(json!({
+            "type": "admin_oidc_login",
+            "actor": "alice",
+            "now_ms": 102,
+            "claims": {
+                "issuer": "https://evil.example",
+                "client_id": "automata",
+                "subject": "mallory",
+                "email": "mallory@acme.example",
+                "email_verified": true,
+                "groups": ["audit"]
+            }
+        }));
+        assert!(
+            bad_issuer
+                .err()
+                .is_some_and(|error| error.message().contains("issuer"))
+        );
+        let synced = apply(json!({
+            "type": "admin_scim_user_sync",
+            "actor": "alice",
+            "now_ms": 103,
+            "user": {
+                "id": "bob",
+                "user_name": "bob@acme.example",
+                "display_name": "Bob",
+                "active": true,
+                "groups": ["audit"]
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            synced["admin"]["state"]["organization"]["members"]["bob"]["role"],
+            "auditor"
+        );
+        let read_only = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "write",
+            "now_ms": 104
+        }));
+        assert!(
+            read_only
+                .err()
+                .is_some_and(|error| error.message().contains("not allowed"))
+        );
+        let audit_read = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "export_audit",
+            "now_ms": 104
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(audit_read["admin_authorization"]["role"], "auditor");
+        apply(json!({
+            "type": "admin_member_add",
+            "actor": "alice",
+            "user_id": "carol",
+            "role": "admin",
+            "now_ms": 105
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let escalation = apply(json!({
+            "type": "admin_member_role",
+            "actor": "carol",
+            "user_id": "bob",
+            "role": "owner",
+            "now_ms": 106
+        }));
+        assert!(
+            escalation
+                .err()
+                .is_some_and(|error| error.message().contains("owner"))
+        );
+        let owner_protect = apply(json!({
+            "type": "admin_member_remove",
+            "actor": "carol",
+            "user_id": "alice",
+            "now_ms": 107
+        }));
+        assert!(owner_protect.is_err());
+        apply(json!({
+            "type": "admin_service_account_create",
+            "actor": "alice",
+            "account": "ci",
+            "role": "admin",
+            "expires_at_ms": 500,
+            "now_ms": 110
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let token_allowed = apply(json!({
+            "type": "admin_authorize",
+            "account": "ci",
+            "permission": "manage_tokens",
+            "now_ms": 200
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(token_allowed["admin_authorization"]["role"], "admin");
+        let token_expired = apply(json!({
+            "type": "admin_authorize",
+            "account": "ci",
+            "permission": "read",
+            "now_ms": 501
+        }));
+        assert!(
+            token_expired
+                .err()
+                .is_some_and(|error| error.message().contains("inactive or expired"))
+        );
+        apply(json!({
+            "type": "admin_break_glass_issue",
+            "actor": "alice",
+            "grant_id": "g1",
+            "user_id": "carol",
+            "expires_at_ms": 900,
+            "now_ms": 300
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let deprovision = apply(json!({
+            "type": "admin_scim_user_sync",
+            "actor": "alice",
+            "now_ms": 310,
+            "user": {
+                "id": "bob",
+                "user_name": "bob@acme.example",
+                "active": false,
+                "groups": []
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(
+            deprovision["admin"]["state"]["organization"]["members"]
+                .get("bob")
+                .is_none()
+        );
+        let gone = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "read",
+            "now_ms": 311
+        }));
+        assert!(gone.is_err());
+        apply(json!({
+            "type": "admin_break_glass_redeem",
+            "grant_id": "g1",
+            "user_id": "carol",
+            "now_ms": 400
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let owner_delete = apply(json!({
+            "type": "admin_authorize",
+            "actor": "carol",
+            "permission": "delete_organization",
+            "now_ms": 401
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(owner_delete["admin_authorization"]["role"], "owner");
+        let replayed = apply(json!({
+            "type": "admin_break_glass_redeem",
+            "grant_id": "g1",
+            "user_id": "carol",
+            "now_ms": 402
+        }));
+        assert!(
+            replayed
+                .err()
+                .is_some_and(|error| error.message().contains("break-glass"))
         );
         Ok(())
     }
