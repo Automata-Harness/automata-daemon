@@ -127,6 +127,7 @@ struct DaemonUi {
     style: String,
     theme: String,
     active: String,
+    /// Living sessions sidebar order (newest first), independent of tab order.
     order: Vec<String>,
     /// Session ids shown as workspace tabs, in tab order.
     open_sessions: Vec<String>,
@@ -164,6 +165,7 @@ struct DaemonSession {
     current_run: Option<String>,
     delta_block: Option<usize>,
     goal: Value,
+    graph: Value,
     reasoning_run: Option<String>,
     thought_block: Option<usize>,
     /// Follow-up prompts waiting for this session, oldest first. A queued item
@@ -190,6 +192,39 @@ fn unmeasured_context() -> Value {
     json!({"used": null, "window": 0, "percent": null, "measured": false, "sections": []})
 }
 
+/// Snapshot entry for one session tab or sidebar item. The tab strip reads the
+/// same rich metadata as the hover card, so every surface renders the same
+/// title, identity, branch, model, agent, status, cell count and context.
+fn session_summary(session: &DaemonSession, active: bool, workspace: &str) -> Value {
+    let context = &session.context;
+    let window = context.get("window").cloned().unwrap_or(json!(0));
+    let measured = context
+        .get("measured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            context.get("used").is_some_and(Value::is_number)
+                && window.as_u64().is_some_and(|value| value > 0)
+        });
+    json!({
+        "id": session.id,
+        "title": session.title,
+        "status": session.status,
+        "cells": session.cells,
+        "active": active,
+        "updated_at": session.updated_at,
+        "branch": session.branch,
+        "model": session.model,
+        "agent": session.agent,
+        "workspace": workspace,
+        "context": {
+            "used": context.get("used").cloned().unwrap_or(Value::Null),
+            "window": window,
+            "percent": context.get("percent").cloned().unwrap_or(Value::Null),
+            "measured": measured,
+        },
+    })
+}
+
 impl DaemonSession {
     fn new(id: String, title: String, model: &str) -> Self {
         Self {
@@ -210,6 +245,7 @@ impl DaemonSession {
             current_run: None,
             delta_block: None,
             goal: Value::Null,
+            graph: Value::Null,
             reasoning_run: None,
             thought_block: None,
             queue: Vec::new(),
@@ -280,14 +316,7 @@ impl DaemonUi {
             .iter()
             .filter_map(|id| self.sessions.get(id))
             .map(|session| {
-                json!({
-                    "id": session.id,
-                    "title": session.title,
-                    "status": session.status,
-                    "cells": session.cells,
-                    "active": session.id == self.active,
-                    "updated_at": session.updated_at,
-                })
+                session_summary(session, session.id == self.active, &self.workspace_path)
             })
             .collect();
         let open_sessions: Vec<Value> = self
@@ -295,14 +324,7 @@ impl DaemonUi {
             .iter()
             .filter_map(|id| self.sessions.get(id))
             .map(|session| {
-                json!({
-                    "id": session.id,
-                    "title": session.title,
-                    "status": session.status,
-                    "cells": session.cells,
-                    "active": session.id == self.active,
-                    "updated_at": session.updated_at,
-                })
+                session_summary(session, session.id == self.active, &self.workspace_path)
             })
             .collect();
         let transcript = active
@@ -330,6 +352,9 @@ impl DaemonUi {
             .unwrap_or_default();
         let goal = active
             .map(|session| session.goal.clone())
+            .unwrap_or(Value::Null);
+        let graph = active
+            .map(|session| session.graph.clone())
             .unwrap_or(Value::Null);
         let annotations: Vec<Value> = active
             .map(|session| {
@@ -374,11 +399,13 @@ impl DaemonUi {
             .and_then(|name| name.to_str())
             .unwrap_or("workspace")
             .to_owned();
-        json!({
+        let active_id = active.map_or("", |session| session.id.as_str()).to_owned();
+        let mut snapshot = json!({
             "epoch": self.epoch,
             "revision": self.revision,
             "status": status,
             "goal": goal,
+            "graph": graph,
             "style": self.style,
             "theme": self.theme,
             "workspace": {"name": workspace_name, "path": workspace_path},
@@ -390,7 +417,7 @@ impl DaemonUi {
             },
             "sessions": sessions,
             "open_sessions": open_sessions,
-            "transcript": transcript,
+            "transcript": transcript.clone(),
             "hidden_transcript": active.map_or_else(Vec::new, |session| session.hidden_transcript.clone()),
             "queue": active.map_or_else(Vec::new, |session| session.queue.clone()),
             "queue_paused": active.and_then(|session| session.queue_paused.clone()),
@@ -413,7 +440,15 @@ impl DaemonUi {
             "kernel": self.kernel,
             "provider_models": self.provider_models,
             "provider_connected": self.provider_connected,
-        })
+        });
+        crate::terminal::attach_terminal_projection(
+            &mut snapshot,
+            &transcript,
+            &active_id,
+            false,
+            self.revision,
+        );
+        snapshot
     }
 }
 
@@ -1166,6 +1201,9 @@ impl DaemonRuntime {
                             fact,
                         );
                     }
+                    if display_kind == "graph_view" {
+                        session.graph = data.get("data").cloned().unwrap_or(Value::Null);
+                    }
                     if display_kind == "show"
                         && let Some(fact) = data.get("data").and_then(Value::as_object)
                     {
@@ -1202,7 +1240,7 @@ impl DaemonRuntime {
                 "tool_call.started" => {
                     let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
                     session.delta_block = None;
-                    if tool == "repl" || tool == "rerun" || tool == "rrepl" {
+                    if tool == "repl" || tool == "rerun" {
                         let n = session.cells;
                         let call = data
                             .get("call")
@@ -1628,7 +1666,7 @@ impl DaemonRuntime {
                     ui.order.retain(|existing| existing != &id);
                     ui.order.insert(0, id.clone());
                     ui.open_sessions.retain(|existing| existing != &id);
-                    ui.open_sessions.insert(0, id.clone());
+                    ui.open_sessions.push(id.clone());
                     ui.sessions
                         .insert(id.clone(), DaemonSession::new(id.clone(), title, &model));
                     ui.active = id;
@@ -1755,6 +1793,15 @@ impl DaemonRuntime {
                     .map_err(|error| ActionError::new("invalid_session", error.to_string()))?;
                 let resumed: SessionResumed =
                     self.call(Method::SessionResume, &SessionResume { session: parsed })?;
+                let reopen_position = match action.get("position") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        ActionError::new(
+                            "invalid_request",
+                            "tab position must be a non-negative integer",
+                        )
+                    })? as usize),
+                };
                 let key = resumed.session.to_string();
                 {
                     let mut ui = lock(&self.state);
@@ -1772,7 +1819,10 @@ impl DaemonRuntime {
                     }
                     ui.active = key.clone();
                     if !ui.open_sessions.iter().any(|id| id == &key) {
-                        ui.open_sessions.push(key);
+                        let position = reopen_position
+                            .unwrap_or(ui.open_sessions.len())
+                            .min(ui.open_sessions.len());
+                        ui.open_sessions.insert(position, key);
                     }
                 }
                 self.refresh_active()?;
@@ -2194,6 +2244,7 @@ impl DaemonRuntime {
                     &mut session.context,
                 );
                 ui.revision = ui.revision.saturating_add(1);
+                drop(ui);
                 Ok(self.commit())
             }
             "rewind_fork" => {
@@ -2412,6 +2463,7 @@ impl DaemonRuntime {
                     &mut session.context,
                 );
                 ui.revision = ui.revision.saturating_add(1);
+                drop(ui);
                 Ok(self.commit())
             }
             "attachment_put" | "attachment_get" | "attachment_list" | "attachment_gc" => {

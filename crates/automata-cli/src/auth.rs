@@ -32,7 +32,9 @@
 use std::io::{IsTerminal as _, Read};
 use std::process::{Command, ExitCode};
 
-use automata_secrets::{CredentialsFile, PROVIDER_NAME_RULE, auth, valid_provider_name};
+use automata_secrets::{
+    CredentialsFile, PROVIDER_NAME_RULE, SystemKeyring, auth, valid_provider_name,
+};
 
 use crate::output;
 
@@ -47,11 +49,26 @@ verbs:
   list                 print every provider the credentials file holds, with
                        the last four characters and the source; never the value
   remove <provider>    delete one provider's credential
+  migrate --to-keyring move credentials file entries into the OS keyring
+  login <provider>     OAuth PKCE loopback or device-code login; stores the
+                       access token and refresh metadata without printing them
+  refresh <provider>   refresh an OAuth access token single-flight
+  logout <provider>    revoke OAuth tokens and delete stored credentials
 
 options:
   --from-env <VAR>     with `set`: read the value from the named environment
                        variable instead of standard input; the variable is
                        named in the output, its value never is
+  --keyring            with `set`/`remove`: store in or remove from the OS
+                       keyring instead of the 0600 credentials file
+  --client-id <ID>     OAuth client id
+  --authorize-url <U>  OAuth authorization endpoint
+  --token-url <U>      OAuth token endpoint
+  --revoke-url <U>     optional OAuth revocation endpoint
+  --device-url <U>     optional RFC 8628 device authorization endpoint
+  --redirect-uri <U>   loopback redirect URI (default 127.0.0.1:0/callback)
+  --scope <SCOPE>      repeatable OAuth scope
+  --device             use the device-code flow instead of loopback callback
   -h, --help           this text
 
 A value is never accepted on the command line. `--key` is refused by name: argv
@@ -102,8 +119,15 @@ enum ValueSource {
 enum SetInvocation {
     /// Print the usage text.
     Help,
-    /// Store one credential.
+    /// Store one credential in the credentials file.
     Store {
+        /// The provider name the value is filed under.
+        provider: String,
+        /// Where the value is read from.
+        source: ValueSource,
+    },
+    /// Store one credential in the OS keyring.
+    StoreKeyring {
         /// The provider name the value is filed under.
         provider: String,
         /// Where the value is read from.
@@ -151,6 +175,8 @@ where
             }
         },
         Some("remove") => remove(&rest),
+        Some("migrate") => migrate(&rest),
+        Some(verb @ ("login" | "refresh" | "logout")) => crate::oauth_cli::main(verb, &rest),
         Some(other) => {
             output::err(&format!("automata auth: unknown verb `{other}`\n\n{USAGE}"));
             ExitCode::from(2)
@@ -178,11 +204,16 @@ fn parse_set(args: &[String]) -> Result<SetInvocation, String> {
 
     let mut provider: Option<String> = None;
     let mut source = ValueSource::Stdin;
+    let mut keyring = false;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         match arg.as_str() {
             "-h" | "--help" => return Ok(SetInvocation::Help),
+            "--keyring" => {
+                keyring = true;
+                index += 1;
+            }
             "--from-env" => {
                 if source != ValueSource::Stdin {
                     return Err("automata auth set: --from-env may be given only once".to_owned());
@@ -207,7 +238,7 @@ fn parse_set(args: &[String]) -> Result<SetInvocation, String> {
                 // `--key` is only the name that was anticipated.
                 return Err(format!(
                     "automata auth set: an unknown option was given; the options are \
-                     `--from-env <VAR>` and `-h, --help`\n\n{USAGE}"
+                     `--from-env <VAR>`, `--keyring` and `-h, --help`\n\n{USAGE}"
                 ));
             }
             _ if provider.is_none() => {
@@ -236,7 +267,11 @@ fn parse_set(args: &[String]) -> Result<SetInvocation, String> {
                      is never written\n\n{USAGE}"
                 ));
             }
-            Ok(SetInvocation::Store { provider, source })
+            if keyring {
+                Ok(SetInvocation::StoreKeyring { provider, source })
+            } else {
+                Ok(SetInvocation::Store { provider, source })
+            }
         }
         None => Err(format!(
             "automata auth set: a provider is required; `automata auth set <provider>`\n\n{USAGE}"
@@ -252,7 +287,7 @@ fn parse_set(args: &[String]) -> Result<SetInvocation, String> {
 /// would be the working directory, and ADR-0012 says a credential is never a
 /// workspace file. So every verb that touches the store refuses a path that is
 /// not absolute, and names the variables that would have given it one.
-fn credentials_file() -> Result<CredentialsFile, String> {
+pub fn credentials_file() -> Result<CredentialsFile, String> {
     let path = CredentialsFile::default_path();
     if !path.is_absolute() {
         return Err(
@@ -267,21 +302,36 @@ fn credentials_file() -> Result<CredentialsFile, String> {
 
 /// Store one credential and print the same summary `list` prints.
 fn set(invocation: SetInvocation) -> ExitCode {
-    let SetInvocation::Store { provider, source } = invocation else {
-        output::out(USAGE);
-        return ExitCode::SUCCESS;
-    };
-
-    let file = match credentials_file() {
-        Ok(file) => file,
-        Err(message) => {
-            output::err(&format!("automata auth set: {message}\n"));
-            return ExitCode::from(2);
+    let (provider, source, keyring) = match invocation {
+        SetInvocation::Store { provider, source } => (provider, source, false),
+        SetInvocation::StoreKeyring { provider, source } => (provider, source, true),
+        SetInvocation::Help => {
+            output::out(USAGE);
+            return ExitCode::SUCCESS;
         }
     };
-    let result = match &source {
-        ValueSource::Stdin => store_from_stdin(&file, &provider),
-        ValueSource::Environment(variable) => store_from_environment(&file, &provider, variable),
+
+    let result = if keyring {
+        match &source {
+            ValueSource::Stdin => store_keyring_from_stdin(&provider),
+            ValueSource::Environment(variable) => {
+                store_keyring_from_environment(&provider, variable)
+            }
+        }
+    } else {
+        let file = match credentials_file() {
+            Ok(file) => file,
+            Err(message) => {
+                output::err(&format!("automata auth set: {message}\n"));
+                return ExitCode::from(2);
+            }
+        };
+        match &source {
+            ValueSource::Stdin => store_from_stdin(&file, &provider),
+            ValueSource::Environment(variable) => {
+                store_from_environment(&file, &provider, variable)
+            }
+        }
     };
 
     match result {
@@ -353,15 +403,54 @@ fn store_from_environment(
     auth::set(file, provider, value.0.as_slice()).map_err(|error| error.to_string())
 }
 
+fn store_keyring_from_stdin(provider: &str) -> Result<auth::CredentialSummary, String> {
+    let stdin = std::io::stdin();
+    let keyring = SystemKeyring;
+    if !stdin.is_terminal() {
+        return auth::set_keyring(&keyring, "automata", provider, FirstLine::new(stdin.lock()))
+            .map_err(|error| error.to_string());
+    }
+    let guard = EchoGuard::silenced()?;
+    output::err(&format!(
+        "enter the credential for {provider} (input is hidden): "
+    ));
+    let result = auth::set_keyring(&keyring, "automata", provider, FirstLine::new(stdin.lock()));
+    drop(guard);
+    output::err("\n");
+    result.map_err(|error| error.to_string())
+}
+
+fn store_keyring_from_environment(
+    provider: &str,
+    variable: &str,
+) -> Result<auth::CredentialSummary, String> {
+    let value = match std::env::var_os(variable) {
+        Some(value) => WipedValue(value.into_encoded_bytes()),
+        None => {
+            return Err(format!(
+                "environment variable `{variable}` is not set; a value is never read from the \
+                 command line"
+            ));
+        }
+    };
+    if value.0.is_empty() {
+        return Err(format!("environment variable `{variable}` is empty"));
+    }
+    auth::set_keyring(&SystemKeyring, "automata", provider, value.0.as_slice())
+        .map_err(|error| error.to_string())
+}
+
 /// Delete one entry, and say whether there was one.
 fn remove(args: &[String]) -> ExitCode {
     let mut provider: Option<String> = None;
+    let mut keyring = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
                 output::out(USAGE);
                 return ExitCode::SUCCESS;
             }
+            "--keyring" => keyring = true,
             _ if arg.starts_with('-') => {
                 // The token is not echoed: `-sk-...` is exactly what a value
                 // typed in the wrong place looks like.
@@ -388,6 +477,22 @@ fn remove(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    if keyring {
+        return match auth::remove_keyring(&SystemKeyring, "automata", &provider) {
+            Ok(true) => {
+                output::out(&format!("removed {provider} from the OS keyring\n"));
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                output::out(&format!("no credential for {provider} in the OS keyring\n"));
+                ExitCode::from(1)
+            }
+            Err(error) => {
+                output::err(&format!("automata auth remove: {error}\n"));
+                ExitCode::from(2)
+            }
+        };
+    }
     let file = match credentials_file() {
         Ok(file) => file,
         Err(message) => {
@@ -414,6 +519,52 @@ fn remove(args: &[String]) -> ExitCode {
         }
         Err(error) => {
             output::err(&format!("automata auth remove: {error}\n"));
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn migrate(args: &[String]) -> ExitCode {
+    let mut to_keyring = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                output::out(USAGE);
+                return ExitCode::SUCCESS;
+            }
+            "--to-keyring" => to_keyring = true,
+            _ => {
+                output::err("automata auth migrate: use `automata auth migrate --to-keyring`\n");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if !to_keyring {
+        output::err("automata auth migrate: name the destination with `--to-keyring`\n");
+        return ExitCode::from(2);
+    }
+    let file = match credentials_file() {
+        Ok(file) => file,
+        Err(message) => {
+            output::err(&format!("automata auth migrate: {message}\n"));
+            return ExitCode::from(2);
+        }
+    };
+    match auth::migrate_to_keyring(&file, &SystemKeyring, "automata") {
+        Ok(migrated) if migrated.is_empty() => {
+            output::out("no credentials to migrate\n");
+            ExitCode::SUCCESS
+        }
+        Ok(migrated) => {
+            output::out(&format!(
+                "migrated {} credential(s) to the OS keyring: {}\n",
+                migrated.len(),
+                migrated.join(", ")
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            output::err(&format!("automata auth migrate: {error}\n"));
             ExitCode::from(2)
         }
     }
@@ -558,6 +709,17 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn set_keyring_flag_selects_the_os_keyring() {
+        assert_eq!(
+            parse_set(&args(&["groq", "--keyring", "--from-env", "GROQ_API_KEY"])),
+            Ok(SetInvocation::StoreKeyring {
+                provider: "groq".to_owned(),
+                source: ValueSource::Environment("GROQ_API_KEY".to_owned()),
+            })
+        );
     }
 
     #[test]

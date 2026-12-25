@@ -21,6 +21,7 @@ use automata_config::{ConfigError, Layers as ConfigLayers, resolve as resolve_co
 use automata_plugins::{
     BuildOutcome, BuildPolicy, Catalog as PluginCatalog, Discovery as PluginDiscovery,
     PluginBuildCache, PluginManifest, PluginOverride, PluginTarget, build_source_plugin,
+    launch as plugin_launch, security as plugin_security,
 };
 use automata_repl_mcp::{
     Config as McpConfig, Discovery as McpDiscovery, Scope as McpScope, Transport,
@@ -39,7 +40,7 @@ usage: automata extensions <surface|migrate> <verb> [options]
 surfaces and verbs:
   skills  list|show <name>|validate
   tools   list|show <name>|validate
-  plugins list|show <name>|validate|build [name]
+  plugins list|show <name>|validate|build [name]|schema
   mcp     list|show <name>|validate
   migrate <legacy-skill-dir>
 
@@ -234,7 +235,7 @@ fn tools_command(args: &[String]) -> ExitCode {
 
 fn plugins_command(args: &[String]) -> ExitCode {
     let Some((verb, rest)) = args.split_first() else {
-        return usage_error("plugins needs a verb: list, show or validate");
+        return usage_error("plugins needs a verb: list, show, validate, build or schema");
     };
     let parsed = match parse_options(rest) {
         Ok(parsed) => parsed,
@@ -304,6 +305,21 @@ fn plugins_command(args: &[String]) -> ExitCode {
             exit_for(!catalog.refused().is_empty() || invalid)
         }
         "build" => plugins_build(&parsed.root, &parsed.positional),
+        "schema" => {
+            if !parsed.positional.is_empty() || surface.is_some() {
+                return usage_error("plugins schema takes no arguments");
+            }
+            match automata_plugins::schema::plugin_schema_json() {
+                Ok(schema) => {
+                    output::out(&schema);
+                    ExitCode::from(OK)
+                }
+                Err(error) => {
+                    output::err(&format!("automata extensions plugins schema: {error}\n"));
+                    ExitCode::from(REFUSED)
+                }
+            }
+        }
         other => usage_error(&format!("unknown plugins verb '{other}'")),
     }
 }
@@ -500,7 +516,7 @@ fn render_effective_targets(
     let Some(over) = overrides.get(plugin.name()) else {
         return plugin
             .manifest()
-            .targets
+            .ui_targets()
             .iter()
             .map(|target| target.as_str())
             .collect::<Vec<_>>()
@@ -519,6 +535,32 @@ fn render_effective_targets(
     }
 }
 
+fn plugin_labels(
+    plugin: &automata_plugins::DiscoveredPlugin,
+) -> (String, String, Option<String>, String, Option<String>) {
+    let trust = plugin_security::load_operator_trust();
+    let assessment = trust
+        .and_then(|trust| plugin_security::assess_path(plugin.manifest(), plugin.path(), &trust));
+    let (label, signature, trust_warning) = match assessment {
+        Ok(value) => (value.label, value.signature, value.warning),
+        Err(error) => (
+            String::from("refused"),
+            String::from("refused"),
+            Some(error.to_string()),
+        ),
+    };
+    let host_env = plugin_launch::host_environment();
+    let (isolation, isolation_warning) =
+        plugin_launch::isolation_preview(plugin.manifest(), &host_env);
+    (
+        label,
+        signature,
+        trust_warning,
+        isolation,
+        isolation_warning,
+    )
+}
+
 fn render_plugins_list(
     catalog: &PluginCatalog,
     overrides: &BTreeMap<String, PluginOverride>,
@@ -535,16 +577,17 @@ fn render_plugins_list(
         count += 1;
         let targets = plugin
             .manifest()
-            .targets
+            .ui_targets()
             .iter()
             .map(|target| target.as_str())
             .collect::<Vec<_>>()
             .join(",");
         let effective = render_effective_targets(plugin, overrides);
         let layer = plugin.scope().label();
+        let (trust_label, signature, _, isolation, _) = plugin_labels(plugin);
         let _ = writeln!(
             text,
-            "{}\t{}\t{}\t{}\ttargets={}\teffective={}\t{}\t{}",
+            "{}\t{}\t{}\t{}\ttargets={}\teffective={}\t{}\t{}\ttrust={}\tsignature={}\tisolation={}",
             plugin.name(),
             layer,
             plugin.label(),
@@ -552,7 +595,10 @@ fn render_plugins_list(
             targets,
             effective,
             plugin.manifest().description,
-            plugin.path().display()
+            plugin.path().display(),
+            trust_label,
+            signature,
+            isolation,
         );
     }
     for shadow in catalog.shadowed() {
@@ -593,7 +639,7 @@ fn render_plugin_show(
         "targets: {}",
         plugin
             .manifest()
-            .targets
+            .ui_targets()
             .iter()
             .map(|target| target.as_str())
             .collect::<Vec<_>>()
@@ -610,10 +656,18 @@ fn render_plugin_show(
     let _ = writeln!(
         text,
         "capabilities: {}",
-        plugin.manifest().capabilities.join(", ")
+        plugin.manifest().declared_capabilities().join(", ")
     );
     if let Some(digest) = &plugin.manifest().digest {
         let _ = writeln!(text, "digest: {digest}");
+    }
+    let (trust_label, signature, trust_warning, isolation, isolation_warning) =
+        plugin_labels(plugin);
+    let _ = writeln!(text, "trust: {trust_label}");
+    let _ = writeln!(text, "signature: {signature}");
+    let _ = writeln!(text, "isolation: {isolation}");
+    if let Some(warning) = trust_warning.or(isolation_warning) {
+        let _ = writeln!(text, "warning: {warning}");
     }
     text
 }
@@ -632,18 +686,35 @@ fn render_plugins_validate(
             continue;
         }
         let effective = render_effective_targets(plugin, overrides);
+        let (trust_label, signature, _, isolation, _) = plugin_labels(plugin);
         if effective.starts_with("refused:") {
             invalid = true;
             let _ = writeln!(text, "config-refused\t{}\t{effective}", plugin.name());
+        } else if trust_label == "refused" {
+            invalid = true;
+            let _ = writeln!(
+                text,
+                "trust-refused\t{}\t{}",
+                plugin.name(),
+                plugin_labels(plugin).2.unwrap_or_default()
+            );
+        } else if isolation == "refused" {
+            invalid = true;
+            let _ = writeln!(
+                text,
+                "launch-refused\t{}\t{}",
+                plugin.name(),
+                plugin_labels(plugin).4.unwrap_or_default()
+            );
         } else {
             let _ = writeln!(
                 text,
-                "ok\t{}\t{}\ttargets={}\teffective={effective}",
+                "ok\t{}\t{}\ttargets={}\teffective={effective}\ttrust={trust_label}\tsignature={signature}\tisolation={isolation}",
                 plugin.name(),
                 plugin.label(),
                 plugin
                     .manifest()
-                    .targets
+                    .ui_targets()
                     .iter()
                     .map(|target| target.as_str())
                     .collect::<Vec<_>>()

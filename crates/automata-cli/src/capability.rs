@@ -120,10 +120,124 @@ use automata_skills::{
     RoomSpec, Skill, TestRefusal, TestStatus, Trust, run_with,
 };
 use automata_store::Store;
-use automata_tools::fs::Workspace;
+use automata_tools::fs::{PermissionAsker, PermissionOutcome, Workspace};
 use serde_json::{Value, json};
 
 use crate::run::RunError;
+use crate::run_schema::Events;
+
+/// The permission profile a headless run selects with `--permission-profile`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PermissionProfile {
+    /// The documented default: read/release allowed, network/spend/remote
+    /// denied, and mutate left at `ask` (which a headless run fails closed).
+    #[default]
+    Standard,
+    /// Reads only: every mutate action is an explicit deny instead of an ask.
+    ReadOnly,
+    /// Workspace mutations are allowed in this session layer; network, spend
+    /// and remote remain denied.
+    WorkspaceWrite,
+}
+
+impl PermissionProfile {
+    /// Parse the value of `--permission-profile`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "standard" => Ok(Self::Standard),
+            "read-only" => Ok(Self::ReadOnly),
+            "workspace-write" => Ok(Self::WorkspaceWrite),
+            other => Err(format!(
+                "`--permission-profile {other}` is not `standard`, `read-only` or `workspace-write`"
+            )),
+        }
+    }
+
+    /// The spelling the CLI and docs use.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+}
+
+/// How a headless run answers a permission `ask` decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApproverMode {
+    /// No approver: an ask settles to `permission.ask_timeout` (fail closed).
+    #[default]
+    Fail,
+    /// A configured deny approver answers `permission.denied`.
+    Deny,
+    /// A configured allow approver answers `allow_once`.
+    Allow,
+}
+
+impl ApproverMode {
+    /// Parse the value of `--approver`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "fail" => Ok(Self::Fail),
+            "deny" => Ok(Self::Deny),
+            "allow" => Ok(Self::Allow),
+            other => Err(format!(
+                "`--approver {other}` is not `fail`, `deny` or `allow`"
+            )),
+        }
+    }
+
+    /// The spelling the CLI and docs use.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::Deny => "deny",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// The non-interactive approver: one typed policy answer for every ask.
+struct HeadlessApprover {
+    mode: ApproverMode,
+    events: Option<Arc<Events>>,
+}
+
+impl PermissionAsker for HeadlessApprover {
+    fn ask(&self, action: &str, resource: &str, _request: &Request) -> PermissionOutcome {
+        if let Some(events) = &self.events {
+            events.emit(
+                "permission.asked",
+                json!({"tool": action, "reason": resource}),
+            );
+        }
+        let outcome = match self.mode {
+            ApproverMode::Fail => PermissionOutcome::Timeout,
+            ApproverMode::Deny => PermissionOutcome::Deny,
+            ApproverMode::Allow => PermissionOutcome::Once,
+        };
+        if let Some(events) = &self.events {
+            events.emit(
+                "permission.answered",
+                json!({
+                    "tool": action,
+                    "allowed": matches!(
+                        outcome,
+                        PermissionOutcome::Once | PermissionOutcome::Session
+                    ),
+                    "outcome": match outcome {
+                        PermissionOutcome::Once => "allow_once",
+                        PermissionOutcome::Session => "allow_session",
+                        PermissionOutcome::Deny => "deny",
+                        PermissionOutcome::Timeout => "timeout",
+                    },
+                }),
+            );
+        }
+        outcome
+    }
+}
 
 /// The policy a headless run declares, one rule per class it can decide.
 ///
@@ -146,17 +260,22 @@ use crate::run::RunError;
 /// model edits, so a table the repository can write must not be what grants
 /// the model power over it. The command line is outside the repository, is
 /// visible to the operator who typed it, and is named in the run's report.
-fn headless_policy(allow: &[String]) -> Result<Policy, RunError> {
+fn headless_policy(allow: &[String], profile: PermissionProfile) -> Result<Policy, RunError> {
     let mut rules = Vec::with_capacity(Action::ALL.len() + allow.len());
     for action in Action::ALL {
         let decision = match action.class() {
             ActionClass::Read | ActionClass::Release => Decision::Allow,
             ActionClass::Network | ActionClass::Spend | ActionClass::Remote => Decision::Deny,
-            // The class whose default is `ask`. No built-in rule is written
-            // for it: an answer here would be the run deciding for itself.
-            // An operator's `--allow` below is the only way one is answered,
-            // and it is answered by the person who typed the flag, not here.
-            ActionClass::Mutate => continue,
+            // The class whose default is `ask`. In the standard profile no
+            // built-in rule is written for it: an operator's `--allow` is the
+            // only way one is answered, and the configured approver is the
+            // only way an ask is answered. The other two profiles make their
+            // choice explicit rather than leaving it to a question.
+            ActionClass::Mutate => match profile {
+                PermissionProfile::Standard => continue,
+                PermissionProfile::ReadOnly => Decision::Deny,
+                PermissionProfile::WorkspaceWrite => Decision::Allow,
+            },
         };
         rules.push(Rule::new(action, Pattern::any(), decision, Scope::Session));
     }
@@ -201,10 +320,49 @@ pub fn workspace(root: &Path) -> Result<Workspace, RunError> {
 ///
 /// As [`workspace`], plus [`RunError::Capability`] naming a grant that does not
 /// parse.
+#[cfg(test)]
 pub fn workspace_with_allow(root: &Path, allow: &[String]) -> Result<Workspace, RunError> {
+    workspace_with_options(
+        root,
+        allow,
+        PermissionProfile::Standard,
+        ApproverMode::Fail,
+        None,
+    )
+}
+
+/// The workspace a headless run answers against with an explicit permission
+/// profile and approver mode.
+///
+/// `profile` selects which class rules the run declares, `approver` selects
+/// the non-interactive answer for `ask`, and `events` (when present) receives
+/// one `permission.asked`/`permission.answered` pair for each ask the approver
+/// settles. A default run attaches a timeout asker so the refusal code stays
+/// `permission.ask_timeout` and the stream still shows the question.
+///
+/// # Errors
+///
+/// As [`workspace`], plus [`RunError::Capability`] naming a bad grant.
+pub fn workspace_with_options(
+    root: &Path,
+    allow: &[String],
+    profile: PermissionProfile,
+    approver: ApproverMode,
+    events: Option<Arc<Events>>,
+) -> Result<Workspace, RunError> {
     let workspace = Workspace::open(root)
         .map_err(|refusal| RunError::Capability(format!("the workspace root: {refusal}")))?;
-    Ok(workspace.with_policy(headless_policy(allow)?))
+    let mut workspace = workspace.with_policy(headless_policy(allow, profile)?);
+    if events.is_some() || approver != ApproverMode::Fail {
+        workspace = workspace.with_permission_asker(Arc::new(HeadlessApprover {
+            mode: approver,
+            events,
+        }));
+    }
+    if approver != ApproverMode::Fail {
+        workspace = workspace.with_client(true);
+    }
+    Ok(workspace)
 }
 
 /// The bridge a headless run answers through: `fs`, `search`, `proc`,
@@ -2749,7 +2907,12 @@ fn mount_repl_mcp(
         .map_err(|error| RunError::Capability(format!("the MCP sandbox launcher: {error}")))?;
     let launcher = automata_mcp::Launcher::at(launcher_path)
         .map_err(|error| RunError::Capability(format!("the MCP sandbox launcher: {error}")))?;
+    let managed = automata_config::managed_policy_for_root(workspace.root())
+        .map_err(|error| RunError::Capability(format!("managed policy: {error}")))?;
     for server in catalog.list() {
+        if !managed.allows_mcp_server(server.name()) {
+            continue;
+        }
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
                 let command = server.command().ok_or_else(|| {
@@ -3540,6 +3703,95 @@ mod tests {
         );
         assert_eq!(decision(&workspace, "model.call", "mock-model"), "deny");
         assert_eq!(decision(&workspace, "git.push", "origin"), "deny");
+        Ok(())
+    }
+
+    #[test]
+    fn permission_profiles_and_configured_approvers_change_decisions_explicitly() -> Fallible {
+        let root = TempDir::new("capability-profiles")?;
+        let standard = workspace_with_options(
+            root.path(),
+            &[],
+            PermissionProfile::Standard,
+            ApproverMode::Fail,
+            None,
+        )?;
+        assert_eq!(decision(&standard, "fs.write", "a.txt"), "ask");
+
+        let read_only = workspace_with_options(
+            root.path(),
+            &[],
+            PermissionProfile::ReadOnly,
+            ApproverMode::Fail,
+            None,
+        )?;
+        assert_eq!(decision(&read_only, "fs.read", "a.txt"), "allow");
+        assert_eq!(decision(&read_only, "fs.write", "a.txt"), "deny");
+
+        let write = workspace_with_options(
+            root.path(),
+            &[],
+            PermissionProfile::WorkspaceWrite,
+            ApproverMode::Fail,
+            None,
+        )?;
+        assert_eq!(decision(&write, "fs.write", "a.txt"), "allow");
+        assert_eq!(decision(&write, "net.http", "http://example.test/"), "deny");
+        assert_eq!(decision(&write, "model.call", "m"), "deny");
+
+        let fail = workspace_with_options(
+            root.path(),
+            &[],
+            PermissionProfile::Standard,
+            ApproverMode::Fail,
+            None,
+        )?;
+        let refused = fail
+            .authorize_action(Action::FsWrite, "a.txt")
+            .err()
+            .ok_or("the default approver must fail closed")?;
+        assert_eq!(refused.code().as_str(), "permission.ask_timeout");
+
+        let allow = workspace_with_options(
+            root.path(),
+            &[],
+            PermissionProfile::Standard,
+            ApproverMode::Allow,
+            None,
+        )?;
+        allow
+            .authorize_action(Action::FsWrite, "a.txt")
+            .map_err(|error| error.to_string())?;
+
+        let deny = workspace_with_options(
+            root.path(),
+            &[],
+            PermissionProfile::Standard,
+            ApproverMode::Deny,
+            None,
+        )?;
+        let refused = deny
+            .authorize_action(Action::FsWrite, "a.txt")
+            .err()
+            .ok_or("the deny approver must refuse")?;
+        assert_eq!(refused.code().as_str(), "permission.denied");
+        assert_eq!(
+            PermissionProfile::parse("read-only")?,
+            PermissionProfile::ReadOnly
+        );
+        assert_eq!(
+            PermissionProfile::parse("standard")?,
+            PermissionProfile::Standard
+        );
+        assert_eq!(
+            PermissionProfile::parse("workspace-write")?,
+            PermissionProfile::WorkspaceWrite
+        );
+        assert_eq!(ApproverMode::parse("fail")?, ApproverMode::Fail);
+        assert_eq!(ApproverMode::parse("deny")?, ApproverMode::Deny);
+        assert_eq!(ApproverMode::parse("allow")?, ApproverMode::Allow);
+        assert!(PermissionProfile::parse("root").is_err());
+        assert!(ApproverMode::parse("auto").is_err());
         Ok(())
     }
 

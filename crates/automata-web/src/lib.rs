@@ -71,14 +71,32 @@
     clippy::useless_let_if_seq
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use automata_cli::admin::AdminStore;
+use automata_cli::background::{BackgroundManager, TaskSpec as BackgroundTaskSpec};
+use automata_cli::delegation::{DelegationManager, SubagentSpec, WorkflowTemplate};
+use automata_cli::session_memory::{MemoryService, SearchService};
+use automata_net::notify::{
+    DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
+    now_ms as notify_now_ms,
+};
+use automata_plugins::manager::{RegistryManager, RegistryOptions, RegistryState};
+use automata_plugins::registry::RegistryIndex;
+use automata_proto::identity::{
+    Actor as AdminActor, IdentityError as AdminIdentityError, OidcClaims, OidcProvider,
+    Permission as AdminPermission, Role as AdminRole, ScimUser,
+};
 use automata_provider::discovery::ModelDeclaration;
-use axum::extract::{Query, State as AxumState};
+use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
+use automata_session::search::SearchFilter;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -172,38 +190,132 @@ fn discover_models(
 }
 mod checkpoint;
 mod daemon;
+mod notifications;
+pub mod terminal;
 use daemon::DaemonRuntime;
 
-const INDEX_HTML: &str = include_str!("../static/index.html");
-const STYLES_CSS: &str = include_str!("../static/styles.css");
-const APP_JS: &str = include_str!("../static/app.js");
-const BOOT_JS: &str = include_str!("../static/boot.js");
-const APP_WASM: &[u8] = include_bytes!("../static/app_bg.wasm");
+const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+const STYLES_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/styles.css"));
+const APP_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
+const BOOT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/boot.js"));
+const APP_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_bg.wasm"));
 const UI_MARKER: &str = "X-Automata-UI";
 const MAX_PROMPT_CHARS: usize = 20_000;
+/// Maximum JSON body accepted by the mutating action route.
+pub const MAX_ACTION_BODY_BYTES: usize = 1024 * 1024;
+/// Default burst of mutating actions allowed per rate window.
+pub const DEFAULT_ACTION_LIMIT: u32 = 120;
+/// Default rate window for mutating actions.
+pub const DEFAULT_ACTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Default loopback port for the daemon-hosted web surface.
 pub const DEFAULT_PORT: u16 = 8787;
 
 /// One web backend state shared by all handlers and stream tasks.
-#[derive(Clone)]
-struct LoadedPlugin {
-    name: String,
-    targets: Vec<automata_plugins::PluginTarget>,
-    host: Arc<Mutex<automata_plugins::PluginHost>>,
-    control: Arc<Mutex<Option<Value>>>,
-    pane: Option<Value>,
-}
-
 #[derive(Clone)]
 pub struct WebState {
     inner: Arc<Mutex<State>>,
     updates: broadcast::Sender<Value>,
     step_ms: u64,
     daemon: Option<Arc<DaemonRuntime>>,
-    plugins: Vec<LoadedPlugin>,
+    plugins: Arc<automata_plugins::PluginRuntime>,
+    automations: Arc<Mutex<automata_plugins::automation::AutomationEngine>>,
     todo_control: Arc<Mutex<Option<(String, Value)>>>,
     goal_control: Arc<Mutex<Option<(String, Value)>>>,
     url: Arc<Mutex<Option<String>>>,
+    action_rate: Arc<Mutex<ActionWindow>>,
+    presence: Arc<Mutex<BTreeMap<u64, ClientPresence>>>,
+    next_client: Arc<AtomicU64>,
+    recent_actions: Arc<Mutex<VecDeque<RecentAction>>>,
+    shares: Arc<Mutex<BTreeMap<String, ShareRecord>>>,
+    notifications: Arc<Mutex<notifications::NotificationCenter>>,
+    background: Arc<Mutex<BackgroundManager>>,
+    delegation: Arc<Mutex<DelegationManager>>,
+}
+
+#[derive(Debug, Clone)]
+struct ClientPresence {
+    surface: String,
+    connected_at_ms: i64,
+}
+
+#[derive(Debug)]
+struct RecentAction {
+    key: String,
+    fingerprint: String,
+    response: Option<Value>,
+}
+
+#[derive(Debug)]
+enum ActionClaim {
+    New,
+    Replay(Value),
+    Conflict,
+    InProgress,
+}
+
+#[derive(Debug, Clone)]
+struct ShareRecord {
+    id: String,
+    token_hash: String,
+    created_at_ms: i64,
+    expires_at_ms: i64,
+    revoked: bool,
+    views: u64,
+    view: Value,
+    audit: Vec<Value>,
+}
+
+struct PresenceGuard {
+    web: WebState,
+    id: u64,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .web
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id)
+            .is_some();
+        if removed {
+            let snapshot = self.web.snapshot_for_surface(automata_core::Surface::Web);
+            let _ = self.web.updates.send(snapshot);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActionWindow {
+    limit: u32,
+    window: std::time::Duration,
+    start: std::time::Instant,
+    count: u32,
+}
+
+impl ActionWindow {
+    fn new(limit: u32, window: std::time::Duration) -> Self {
+        Self {
+            limit,
+            window,
+            start: std::time::Instant::now(),
+            count: 0,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        if now.duration_since(self.start) >= self.window {
+            self.start = now;
+            self.count = 0;
+        }
+        if self.count >= self.limit {
+            false
+        } else {
+            self.count = self.count.saturating_add(1);
+            true
+        }
+    }
 }
 
 impl std::fmt::Debug for WebState {
@@ -224,17 +336,60 @@ impl WebState {
     }
 
     fn new_with_workspace(workspace: &std::path::Path, step_ms: u64) -> Self {
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load(workspace));
+        Self::new_with_workspace_runtime(workspace, step_ms, runtime)
+    }
+
+    /// Build a fixture backend with an explicitly shared plugin runtime.
+    #[must_use]
+    pub fn new_with_workspace_runtime(
+        workspace: &std::path::Path,
+        step_ms: u64,
+        plugins: Arc<automata_plugins::PluginRuntime>,
+    ) -> Self {
         let (updates, _) = broadcast::channel(128);
+        let automations = Arc::new(Mutex::new(
+            automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
+        ));
+        let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
+            workspace,
+        )));
+        let background = Arc::new(Mutex::new(open_background_manager(workspace)));
+        let delegation = Arc::new(Mutex::new(open_delegation_manager(workspace)));
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
             step_ms,
             daemon: None,
-            plugins: load_plugins(workspace),
+            plugins,
+            automations,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
+            action_rate: Arc::new(Mutex::new(ActionWindow::new(
+                DEFAULT_ACTION_LIMIT,
+                DEFAULT_ACTION_WINDOW,
+            ))),
+            presence: Arc::new(Mutex::new(BTreeMap::new())),
+            next_client: Arc::new(AtomicU64::new(1)),
+            recent_actions: Arc::new(Mutex::new(VecDeque::new())),
+            shares: Arc::new(Mutex::new(BTreeMap::new())),
+            notifications,
+            background,
+            delegation,
         }
+    }
+
+    /// Shared workspace plugin runtime owned by the daemon or fixture backend.
+    #[must_use]
+    pub fn plugin_runtime(&self) -> Arc<automata_plugins::PluginRuntime> {
+        Arc::clone(&self.plugins)
+    }
+
+    /// Shared durable automation engine owned by this backend.
+    #[must_use]
+    pub fn automation_engine(&self) -> Arc<Mutex<automata_plugins::automation::AutomationEngine>> {
+        Arc::clone(&self.automations)
     }
 
     /// Build a backend connected to a real `automatad` daemon for `workspace`.
@@ -255,15 +410,36 @@ impl WebState {
         let (updates, _) = broadcast::channel(128);
         let runtime = DaemonRuntime::start(workspace, binary, trust_record, updates.clone())?;
         let workspace = runtime.workspace().to_path_buf();
+        let plugins = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
+        let automations = Arc::new(Mutex::new(
+            automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
+        ));
+        let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
+            &workspace,
+        )));
+        let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
+        let delegation = Arc::new(Mutex::new(open_delegation_manager(&workspace)));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
             step_ms: 0,
             daemon: Some(runtime),
-            plugins: load_plugins(&workspace),
+            plugins,
+            automations,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
+            action_rate: Arc::new(Mutex::new(ActionWindow::new(
+                DEFAULT_ACTION_LIMIT,
+                DEFAULT_ACTION_WINDOW,
+            ))),
+            presence: Arc::new(Mutex::new(BTreeMap::new())),
+            next_client: Arc::new(AtomicU64::new(1)),
+            recent_actions: Arc::new(Mutex::new(VecDeque::new())),
+            shares: Arc::new(Mutex::new(BTreeMap::new())),
+            notifications,
+            background,
+            delegation,
         })
     }
 
@@ -273,18 +449,51 @@ impl WebState {
     ///
     /// Returns a message when the daemon socket cannot be reached or bootstrapped.
     pub fn new_attached(workspace: PathBuf, socket: PathBuf) -> Result<Self, String> {
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
+        Self::new_attached_with_runtime(workspace, socket, runtime)
+    }
+
+    /// Attach to a daemon with a daemon-owned plugin runtime already loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the daemon socket cannot be reached or bootstrapped.
+    pub fn new_attached_with_runtime(
+        workspace: PathBuf,
+        socket: PathBuf,
+        plugins: Arc<automata_plugins::PluginRuntime>,
+    ) -> Result<Self, String> {
         let (updates, _) = broadcast::channel(128);
+        let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
+            &workspace,
+        )));
+        let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
+        let delegation = Arc::new(Mutex::new(open_delegation_manager(&workspace)));
         let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
-        let workspace = runtime.workspace().to_path_buf();
+        let automations = Arc::new(Mutex::new(
+            automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
+        ));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
             step_ms: 0,
             daemon: Some(runtime),
-            plugins: load_plugins(&workspace),
+            plugins,
+            automations,
             todo_control: Arc::new(Mutex::new(None)),
             goal_control: Arc::new(Mutex::new(None)),
             url: Arc::new(Mutex::new(None)),
+            action_rate: Arc::new(Mutex::new(ActionWindow::new(
+                DEFAULT_ACTION_LIMIT,
+                DEFAULT_ACTION_WINDOW,
+            ))),
+            presence: Arc::new(Mutex::new(BTreeMap::new())),
+            next_client: Arc::new(AtomicU64::new(1)),
+            recent_actions: Arc::new(Mutex::new(VecDeque::new())),
+            shares: Arc::new(Mutex::new(BTreeMap::new())),
+            notifications,
+            background,
+            delegation,
         })
     }
 
@@ -339,6 +548,30 @@ impl WebState {
             lock(&self.inner).snapshot()
         };
         self.attach_plugin_controls(&mut snapshot, surface);
+        if surface == automata_core::Surface::Web && snapshot.get("ui_document").is_none() {
+            snapshot["ui_document"] = default_ui_document();
+        }
+        self.attach_presence(&mut snapshot);
+        self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
+        snapshot
+    }
+
+    /// Snapshot for one surface with an optional read-only observer projection.
+    #[must_use]
+    pub fn snapshot_for_surface_with_observer(
+        &self,
+        surface: automata_core::Surface,
+        observer: bool,
+    ) -> Value {
+        let mut snapshot = self.snapshot_for_surface(surface);
+        if observer {
+            crate::terminal::mark_observer(&mut snapshot);
+        }
         snapshot
     }
 
@@ -355,30 +588,21 @@ impl WebState {
             lock(&self.inner).snapshot()
         };
         self.attach_plugin_controls(&mut snapshot, automata_core::Surface::Tui);
+        self.attach_presence(&mut snapshot);
+        self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         snapshot
     }
 
-    fn active_plugins(&self, surface: automata_core::Surface) -> Vec<&LoadedPlugin> {
-        let mut active: Vec<&LoadedPlugin> = self
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.targets.contains(&surface))
-            .collect();
-        active.sort_by_key(|plugin| plugin.name != "ui-panels");
-        active
-    }
-
-    fn plugin_active_on(&self, name: &str, surface: automata_core::Surface) -> bool {
-        self.plugins
-            .iter()
-            .any(|plugin| plugin.name == name && plugin.targets.contains(&surface))
-    }
-
     fn merged_control_for(&self, surface: automata_core::Surface) -> Option<Value> {
-        let active = self.active_plugins(surface);
-        let documents: Vec<Value> = active
+        let views = self.plugins.surface_plugins(surface);
+        let documents: Vec<Value> = views
             .iter()
-            .filter_map(|plugin| lock(&plugin.control).clone())
+            .filter_map(|view| view.control.clone())
             .collect();
         merge_control_documents(&documents)
     }
@@ -395,14 +619,298 @@ impl WebState {
             .unwrap_or_else(|| String::from("{workspace} D{day} @ {time} - {topic}"))
     }
 
-    fn attach_plugin_controls(&self, snapshot: &mut Value, surface: automata_core::Surface) {
-        let active = self.active_plugins(surface);
-        if let Some(pane) = active.iter().find_map(|plugin| plugin.pane.as_ref()) {
-            snapshot["plugin_pane"] = pane.clone();
+    fn intercept_output(&self, point: &str, input: Value) -> Result<Value, ActionError> {
+        match self.plugins.intercept(point, input) {
+            Ok(run) => Ok(run.output),
+            Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
+                Err(ActionError::new("interceptor_denied", message))
+            }
+            Err(error) => Err(ActionError::new("interceptor_failed", error.to_string())),
         }
-        let mut documents: Vec<Value> = active
+    }
+
+    fn intercepted_naming_template(
+        &self,
+        surface: automata_core::Surface,
+        workspace: &str,
+        topic: &str,
+    ) -> Result<String, ActionError> {
+        let template = self.session_naming_template(surface);
+        let output = self.intercept_output(
+            "session_naming",
+            json!({"workspace": workspace, "topic": topic, "template": template}),
+        )?;
+        Ok(output
+            .get("template")
+            .and_then(Value::as_str)
+            .unwrap_or(&template)
+            .to_owned())
+    }
+
+    fn intercepted_new_session_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        if action
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|title| !title.trim().is_empty())
+        {
+            return Ok(action.clone());
+        }
+        let topic = action
+            .get("topic")
+            .and_then(Value::as_str)
+            .unwrap_or("New session");
+        let workspace = action
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if let Some(daemon) = &self.daemon {
+                    daemon.workspace().display().to_string()
+                } else {
+                    lock(&self.inner).workspace_path.clone()
+                }
+            });
+        let template = self.intercepted_naming_template(surface, &workspace, topic)?;
+        let mut next = action.clone();
+        next["title"] = json!(generated_title_with_template(&workspace, topic, &template));
+        Ok(next)
+    }
+
+    fn intercepted_submit_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let prompt = action.get("text").and_then(Value::as_str).unwrap_or("");
+        let session = action.get("session").and_then(Value::as_str).unwrap_or("");
+        let mode = action
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("queue");
+        let output = self.intercept_output(
+            "prompt_augmentation",
+            json!({"session": session, "prompt": prompt, "mode": mode, "surface": surface.as_str()}),
+        )?;
+        let mut next = action.clone();
+        if let Some(prompt) = output.get("prompt").and_then(Value::as_str) {
+            next["text"] = json!(prompt);
+        }
+        Ok(next)
+    }
+
+    fn intercepted_set_style_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let style = action.get("style").and_then(Value::as_str).unwrap_or("");
+        let theme = action.get("theme").and_then(Value::as_str).unwrap_or("");
+        let output = self.intercept_output(
+            "presentation_policy",
+            json!({"style": style, "theme": theme, "surface": surface.as_str()}),
+        )?;
+        let mut next = action.clone();
+        if let Some(style) = output.get("style").and_then(Value::as_str) {
+            next["style"] = json!(style);
+        }
+        if let Some(theme) = output.get("theme").and_then(Value::as_str) {
+            next["theme"] = json!(theme);
+        }
+        Ok(next)
+    }
+
+    fn apply_automation_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+        kind: &str,
+    ) -> Result<Value, ActionError> {
+        let now = action
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(automata_plugins::automation::current_unix_ms);
+        let budget = action.get("budget_tokens").and_then(Value::as_u64);
+        let id = action.get("id").and_then(Value::as_str).unwrap_or("");
+        let executor = WebAutomationExecutor { web: self.clone() };
+        let detail = {
+            let mut engine = lock(&self.automations);
+            let result: Result<Value, automata_plugins::automation::AutomationError> = match kind {
+                "automation_list" => Ok(engine.snapshot_json(now)),
+                "automation_get" => {
+                    if engine.get(id).is_none() {
+                        Err(automata_plugins::automation::AutomationError::NotFound(
+                            id.to_owned(),
+                        ))
+                    } else {
+                        Ok(engine.snapshot_json(now))
+                    }
+                }
+                "automation_upsert" | "automation_create" => action
+                    .get("automation")
+                    .cloned()
+                    .ok_or_else(|| {
+                        automata_plugins::automation::AutomationError::Invalid(String::from(
+                            "automation is required",
+                        ))
+                    })
+                    .and_then(|raw| {
+                        let mut parsed: automata_plugins::automation::Automation =
+                            serde_json::from_value(raw).map_err(|error| {
+                                automata_plugins::automation::AutomationError::Invalid(
+                                    error.to_string(),
+                                )
+                            })?;
+                        if parsed.created_ms == 0 {
+                            parsed.created_ms = now;
+                        }
+                        parsed.updated_ms = now;
+                        engine
+                            .upsert(parsed)
+                            .map(|saved| json!({"automation": saved}))
+                    }),
+                "automation_delete" => engine.remove(id).map(|removed| json!({"removed": removed})),
+                "automation_enable" => engine
+                    .set_enabled(id, true)
+                    .map(|automation| json!({"automation": automation})),
+                "automation_disable" => engine
+                    .set_enabled(id, false)
+                    .map(|automation| json!({"automation": automation})),
+                "automation_run_now" => engine
+                    .run_now(id, now, &executor, budget)
+                    .map(|report| json!({"report": report})),
+                "automation_tick" => engine
+                    .tick(now, &executor, budget)
+                    .map(|report| json!({"report": report})),
+                "automation_fire_event" => {
+                    let event_id = action.get("event_id").and_then(Value::as_str).unwrap_or("");
+                    let topic = action.get("topic").and_then(Value::as_str).unwrap_or("");
+                    let payload = action.get("payload").cloned().unwrap_or_else(|| json!({}));
+                    engine
+                        .fire_event(event_id, topic, payload, now, &executor, budget)
+                        .map(|report| json!({"report": report}))
+                }
+                "automation_approve" => {
+                    let occurrence_id = action
+                        .get("occurrence")
+                        .or_else(|| action.get("occurrence_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let approve = action
+                        .get("approve")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    engine
+                        .approve_occurrence(occurrence_id, approve)
+                        .map(|occurrence| json!({"occurrence": occurrence}))
+                }
+                "automation_pause" => engine.pause().map(|()| json!({"paused": true})),
+                "automation_resume" => engine.resume().map(|()| json!({"paused": false})),
+                "automation_logs" => Ok(engine.snapshot_json(now)),
+                _ => Err(automata_plugins::automation::AutomationError::Invalid(
+                    format!("unknown automation action {kind}"),
+                )),
+            };
+            result.map_err(automation_action_error)?
+        };
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["automation_command"] = json!({"type": kind});
+        snapshot["automation_result"] = detail;
+        Ok(snapshot)
+    }
+
+    fn execute_automation_action(
+        &self,
+        automation: &automata_plugins::automation::Automation,
+        context: &automata_plugins::automation::AutomationContext,
+    ) -> Result<Value, ActionError> {
+        use automata_plugins::automation::Action;
+        match &automation.action {
+            Action::PluginCommand {
+                id,
+                context: command_context,
+            } => {
+                let (plugin, effects) = self
+                    .plugins
+                    .invoke_command_any(automata_core::Surface::Web, id, command_context.clone())
+                    .map_err(|error| {
+                        ActionError::new("automation_plugin_command_failed", error.to_string())
+                    })?;
+                self.apply_plugin_effects(&effects, automata_core::Surface::Web, 0)?;
+                Ok(json!({
+                    "plugin": plugin,
+                    "command": id,
+                    "effects": effects,
+                    "occurrence": context.occurrence_id,
+                }))
+            }
+            Action::PluginAction {
+                id,
+                context: action_context,
+            } => {
+                let (plugin, effects) = self
+                    .plugins
+                    .invoke_keybinding_any(automata_core::Surface::Web, id, action_context.clone())
+                    .map_err(|error| {
+                        ActionError::new("automation_plugin_action_failed", error.to_string())
+                    })?;
+                self.apply_plugin_effects(&effects, automata_core::Surface::Web, 0)?;
+                Ok(json!({
+                    "plugin": plugin,
+                    "action": id,
+                    "effects": effects,
+                    "occurrence": context.occurrence_id,
+                }))
+            }
+            Action::Prompt {
+                text,
+                session,
+                mode,
+            } => {
+                let mut request = json!({"type": "submit", "text": text, "mode": mode});
+                if let Some(session) = session {
+                    request["session"] = json!(session);
+                }
+                let snapshot = if let Some(daemon) = &self.daemon {
+                    daemon.apply_sync(&request)?
+                } else {
+                    self.submit(&request)?
+                };
+                Ok(json!({
+                    "submitted": true,
+                    "status": snapshot["status"],
+                    "session": snapshot["session"]["id"],
+                    "occurrence": context.occurrence_id,
+                }))
+            }
+            Action::HostEffect { effect } => {
+                self.apply_plugin_effects(
+                    std::slice::from_ref(effect),
+                    automata_core::Surface::Web,
+                    0,
+                )?;
+                Ok(json!({"effect": effect, "occurrence": context.occurrence_id}))
+            }
+        }
+    }
+
+    fn attach_plugin_controls(&self, snapshot: &mut Value, surface: automata_core::Surface) {
+        let views = self.plugins.surface_plugins(surface);
+        if let Some(pane) = views.iter().find_map(|view| view.pane.clone()) {
+            snapshot["plugin_pane"] = pane;
+        }
+        let mut documents: Vec<Value> = views
             .iter()
-            .filter_map(|plugin| lock(&plugin.control).clone())
+            .filter_map(|view| view.control.clone())
             .collect();
         for extra in [
             self.todo_control(snapshot, surface),
@@ -415,13 +923,23 @@ impl WebState {
         }
         if let Some(mut control) = merge_control_documents(&documents) {
             let mut bindings = Vec::new();
-            for plugin in &active {
-                bindings.extend(lock(&plugin.host).registration().keybindings.clone());
+            for view in &views {
+                bindings.extend(view.keybindings.clone());
             }
             if !bindings.is_empty() {
                 control["keybindings"] = json!(bindings);
             }
             snapshot["plugin_control"] = control;
+        }
+        snapshot["plugin_projection_revision"] = json!(self.plugins.revision());
+        snapshot["plugin_projections"] = self.plugins.projection_json();
+        snapshot["plugin_commands"] = json!(self.plugins.command_projections(surface));
+        snapshot["plugin_event_cursor"] = json!(self.plugins.event_cursor());
+        snapshot["plugin_interceptors"] = json!(self.plugins.interceptor_registry(None));
+        snapshot["plugin_interceptor_metrics"] = json!(self.plugins.interceptor_metrics());
+        if let Ok(engine) = self.automations.try_lock() {
+            snapshot["automations"] =
+                engine.snapshot_json(automata_plugins::automation::current_unix_ms());
         }
     }
 
@@ -472,18 +990,9 @@ impl WebState {
     /// The loaded Go UI plugin host, when `plugins/ui-panels` is built.
     #[must_use]
     pub fn plugin_host(&self) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugin_host_named("ui-panels")
-            .or_else(|| self.plugins.first().map(|plugin| Arc::clone(&plugin.host)))
-    }
-
-    fn plugin_host_named(&self, name: &str) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugins.iter().find_map(|plugin| {
-            if plugin.name == name {
-                Some(Arc::clone(&plugin.host))
-            } else {
-                None
-            }
-        })
+        self.plugins
+            .host_named("ui-panels")
+            .or_else(|| self.plugins.first_host())
     }
 
     fn plugin_host_named_on(
@@ -491,37 +1000,20 @@ impl WebState {
         name: &str,
         surface: automata_core::Surface,
     ) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugins.iter().find_map(|plugin| {
-            if plugin.name == name && plugin.targets.contains(&surface) {
-                Some(Arc::clone(&plugin.host))
-            } else {
-                None
-            }
-        })
+        self.plugins.host_named_on(name, surface)
     }
 
     fn plugin_host_on(
         &self,
         surface: automata_core::Surface,
     ) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.name == "ui-panels" && plugin.targets.contains(&surface))
-            .or_else(|| {
-                self.plugins
-                    .iter()
-                    .find(|plugin| plugin.targets.contains(&surface))
-            })
-            .map(|plugin| Arc::clone(&plugin.host))
+        self.plugins.host_on(surface)
     }
 
-    /// Live todo sidebar control for the snapshot's active workspace/session.
-    /// Cached by the todo file's length and mtime so a poll without a todo
-    /// change does not call the plugin process again.
-    /// Live goal sidebar control, cached by the goal JSON so a poll without a
+    /// Live goal sidebar control cached by the goal JSON so a poll without a
     /// goal change does not call the Go plugin process again.
     fn goal_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
-        let goal_host = self.plugin_host_named_on("goal", surface)?;
+        self.plugin_host_named_on("goal", surface)?;
         let goal = snapshot.get("goal").cloned().unwrap_or(Value::Null);
         let session = snapshot
             .get("session")
@@ -540,23 +1032,27 @@ impl WebState {
         {
             return Some(cached_doc.clone());
         }
-        let mut host = lock(&goal_host);
-        let doc = host
-            .ui_control(json!({
-                "type": "describe",
-                "context": {
-                    "goal": goal,
-                    "session": session,
-                    "workspace": workspace,
-                },
-            }))
+        let doc = self
+            .plugins
+            .ui_control_transient(
+                "goal",
+                surface,
+                json!({
+                    "type": "describe",
+                    "context": {
+                        "goal": goal,
+                        "session": session,
+                        "workspace": workspace,
+                    },
+                }),
+            )
             .ok()?;
         *cache = Some((key, doc.clone()));
         Some(doc)
     }
 
     fn todo_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
-        let todo_host = self.plugin_host_named_on("todo", surface)?;
+        self.plugin_host_named_on("todo", surface)?;
         let workspace = snapshot
             .get("workspace")
             .and_then(|value| value.get("path"))
@@ -596,19 +1092,128 @@ impl WebState {
             "type": "describe",
             "context": {"workspace": workspace, "session": session},
         });
-        let mut host = lock(&todo_host);
-        let document = host.ui_control(request).ok()?;
-        drop(host);
+        let document = self
+            .plugins
+            .ui_control_transient("todo", surface, request)
+            .ok()?;
         *cache = Some((key, document.clone()));
         Some(document)
     }
 
+    fn apply_plugin_effects(
+        &self,
+        effects: &[automata_plugins::HostEffect],
+        surface: automata_core::Surface,
+        depth: usize,
+    ) -> Result<(), ActionError> {
+        if depth > 2 {
+            return Err(ActionError::new(
+                "plugin_effect_loop",
+                "plugin command dispatch depth exceeded",
+            ));
+        }
+        for effect in effects {
+            match effect {
+                automata_plugins::HostEffect::ApplyStyle { style } => {
+                    let _ = self.plugins.ui_control(
+                        "ui-panels",
+                        surface,
+                        json!({"type": "apply", "style": style}),
+                    );
+                    if self.daemon.is_none() {
+                        lock(&self.inner).style = style.clone();
+                    }
+                }
+                automata_plugins::HostEffect::ApplyTheme { theme } => {
+                    let _ = self.plugins.ui_control(
+                        "ui-panels",
+                        surface,
+                        json!({"type": "apply", "theme": theme}),
+                    );
+                    if self.daemon.is_none() {
+                        lock(&self.inner).theme = theme.clone();
+                    }
+                }
+                automata_plugins::HostEffect::Notify { text } => {
+                    if self.daemon.is_none() {
+                        lock(&self.inner).plugins.push(
+                            json!({"name": "ui-panels", "state": "notice", "description": text}),
+                        );
+                    }
+                }
+                automata_plugins::HostEffect::DispatchCommand { command } => {
+                    let (_, nested) = self
+                        .plugins
+                        .invoke_command_any(surface, command, json!({"context": "effect"}))
+                        .map_err(|error| {
+                            ActionError::new("plugin_effect_failed", error.to_string())
+                        })?;
+                    self.apply_plugin_effects(&nested, surface, depth + 1)?;
+                }
+                automata_plugins::HostEffect::NewSession => {
+                    self.apply_sync_for(&json!({"type": "new_session"}), surface)?;
+                }
+                automata_plugins::HostEffect::SelectSession { session } => {
+                    self.apply_sync_for(
+                        &json!({"type": "select_session", "session": session}),
+                        surface,
+                    )?;
+                }
+                automata_plugins::HostEffect::Cancel => {
+                    self.apply_sync_for(&json!({"type": "cancel"}), surface)?;
+                }
+                automata_plugins::HostEffect::GoalAction {
+                    action,
+                    objective,
+                    evidence,
+                    tokens,
+                    turns,
+                } => {
+                    let mut request = json!({"type": "goal_action", "action": action});
+                    if let Some(objective) = objective {
+                        request["objective"] = json!(objective);
+                    }
+                    if let Some(evidence) = evidence {
+                        request["evidence"] = json!(evidence);
+                    }
+                    if let Some(tokens) = tokens {
+                        request["tokens"] = json!(tokens);
+                    }
+                    if let Some(turns) = turns {
+                        request["turns"] = json!(turns);
+                    }
+                    if let Some(daemon) = &self.daemon {
+                        daemon.apply(&request)?;
+                    } else {
+                        apply_scenario_goal(
+                            &mut lock(&self.inner).goal,
+                            action.as_str(),
+                            objective.as_deref(),
+                            evidence.as_deref(),
+                            *tokens,
+                            *turns,
+                        );
+                    }
+                }
+                automata_plugins::HostEffect::OpenPane { .. }
+                | automata_plugins::HostEffect::PaletteCommand { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     fn commit(&self) -> Value {
-        let snapshot = {
+        let mut snapshot = {
             let mut state = lock(&self.inner);
             state.revision = state.revision.saturating_add(1);
             state.snapshot()
         };
+        self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -627,8 +1232,14 @@ impl WebState {
         next.epoch = next_epoch;
         next.revision = 1;
         *state = next;
-        let snapshot = state.snapshot();
+        let mut snapshot = state.snapshot();
         drop(state);
+        self.attach_notifications(&mut snapshot);
+        self.attach_background(&mut snapshot);
+        self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
+        self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -648,13 +1259,75 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
+        if kind.starts_with("automation_") {
+            return self.apply_automation_action(action, surface, kind);
+        }
+        if kind.starts_with("plugin_registry_") {
+            return self.apply_plugin_registry_action(action, surface);
+        }
+        if kind.starts_with("admin_") {
+            return self.apply_admin_action(action, surface);
+        }
+        if kind.starts_with("session_search") || kind.starts_with("memory_") {
+            return self.apply_session_memory_action(action, surface);
+        }
+        let intercepted_action = match kind {
+            "new_session" => Some(self.intercepted_new_session_action(action, surface)?),
+            "set_style" => Some(self.intercepted_set_style_action(action, surface)?),
+            _ => None,
+        };
+        let action = intercepted_action.as_ref().map_or(action, |next| next);
         let naming_template = self.session_naming_template(surface);
+        if kind == "plugin_command" {
+            let requested_id = action.get("id").and_then(Value::as_str).unwrap_or("");
+            let context = action
+                .get("context")
+                .cloned()
+                .unwrap_or_else(|| json!({"context": "global"}));
+            let id = if requested_id.is_empty() {
+                requested_id.to_owned()
+            } else {
+                let output = self.intercept_output(
+                    "plugin_command_routing",
+                    json!({
+                        "id": requested_id,
+                        "surface": surface.as_str(),
+                        "context": context,
+                    }),
+                )?;
+                output
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(requested_id)
+                    .to_owned()
+            };
+            let (plugin, effects) = match self.plugins.invoke_command_any(surface, &id, context) {
+                Ok(result) => result,
+                Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
+                    return Err(ActionError::new("unsupported_plugin_command", message));
+                }
+                Err(error) => {
+                    return Err(ActionError::new("plugin_command_failed", error.to_string()));
+                }
+            };
+            self.apply_plugin_effects(&effects, surface, 0)?;
+            let mut snapshot = if self.daemon.is_some() {
+                self.snapshot_for_surface(surface)
+            } else {
+                let mut snapshot = self.commit();
+                self.attach_plugin_controls(&mut snapshot, surface);
+                snapshot
+            };
+            snapshot["plugin_effects"] = json!(effects);
+            snapshot["plugin_command"] = json!({
+                "id": id,
+                "requested_id": requested_id,
+                "plugin": plugin,
+            });
+            return Ok(snapshot);
+        }
         if kind == "plugin_control" {
-            if !self
-                .plugins
-                .iter()
-                .any(|plugin| plugin.targets.contains(&surface))
-            {
+            if self.plugins.control_target_on(surface, None).is_none() {
                 return Err(ActionError::new(
                     "unsupported_plugin_control",
                     "no UI plugin with controls is loaded for this surface",
@@ -671,30 +1344,18 @@ impl WebState {
             if let Some(object) = request.as_object_mut() {
                 object.remove("plugin");
             }
-            let host = target_name
-                .as_deref()
-                .and_then(|name| self.plugin_host_named_on(name, surface))
-                .or_else(|| self.plugin_host_on(surface))
-                .ok_or_else(|| {
-                    ActionError::new(
-                        "unsupported_plugin_control",
-                        "no UI plugin with controls is loaded for this surface",
-                    )
-                })?;
-            let control = {
-                let mut host_guard = lock(&host);
-                host_guard
-                    .ui_control(request)
-                    .map_err(|error| ActionError::new("plugin_control_failed", error.to_string()))?
-            };
-            if let Some(plugin) = self
+            let Some(name) = self
                 .plugins
-                .iter()
-                .find(|plugin| Arc::ptr_eq(&plugin.host, &host))
-                && plugin.name == "ui-panels"
-            {
-                *lock(&plugin.control) = Some(control);
-            }
+                .control_target_on(surface, target_name.as_deref())
+            else {
+                return Err(ActionError::new(
+                    "unsupported_plugin_control",
+                    "no UI plugin with controls is loaded for this surface",
+                ));
+            };
+            self.plugins
+                .ui_control(&name, surface, request)
+                .map_err(|error| ActionError::new("plugin_control_failed", error.to_string()))?;
             return Ok(self.snapshot_for_surface(surface));
         }
         if kind == "plugin_action" {
@@ -703,120 +1364,17 @@ impl WebState {
                 .get("context")
                 .cloned()
                 .unwrap_or_else(|| json!({"context": "global"}));
-            let target = self
-                .plugins
-                .iter()
-                .filter(|plugin| plugin.targets.contains(&surface))
-                .map(|plugin| Arc::clone(&plugin.host))
-                .find(|host| {
-                    lock(host)
-                        .registration()
-                        .keybindings
-                        .iter()
-                        .any(|binding| binding.id == id)
-                })
-                .ok_or_else(|| {
-                    ActionError::new(
-                        "unsupported_plugin_action",
-                        "no UI plugin with keybindings is loaded for this surface",
-                    )
-                })?;
-            let effects = {
-                let mut host_guard = lock(&target);
-                host_guard
-                    .invoke_keybinding(id, context)
-                    .map_err(|error| ActionError::new("plugin_action_failed", error.to_string()))?
-            };
-            let mut goal_error = None;
-            for effect in &effects {
-                match effect {
-                    automata_plugins::HostEffect::ApplyStyle { style } => {
-                        if let Some(base) = self.plugin_host_named_on("ui-panels", surface) {
-                            let mut base_guard = lock(&base);
-                            let _ = base_guard.ui_control(json!({"type": "apply", "style": style}));
-                            if let Ok(control) = base_guard.ui_control(json!({"type": "describe"}))
-                            {
-                                drop(base_guard);
-                                if let Some(plugin) = self
-                                    .plugins
-                                    .iter()
-                                    .find(|plugin| Arc::ptr_eq(&plugin.host, &base))
-                                {
-                                    *lock(&plugin.control) = Some(control);
-                                }
-                            }
-                        }
-                        if self.daemon.is_none() {
-                            lock(&self.inner).style = style.clone();
-                        }
-                    }
-                    automata_plugins::HostEffect::ApplyTheme { theme } => {
-                        if let Some(base) = self.plugin_host_named_on("ui-panels", surface) {
-                            let mut base_guard = lock(&base);
-                            let _ = base_guard.ui_control(json!({"type": "apply", "theme": theme}));
-                            if let Ok(control) = base_guard.ui_control(json!({"type": "describe"}))
-                            {
-                                drop(base_guard);
-                                if let Some(plugin) = self
-                                    .plugins
-                                    .iter()
-                                    .find(|plugin| Arc::ptr_eq(&plugin.host, &base))
-                                {
-                                    *lock(&plugin.control) = Some(control);
-                                }
-                            }
-                        }
-                        if self.daemon.is_none() {
-                            lock(&self.inner).theme = theme.clone();
-                        }
-                    }
-                    automata_plugins::HostEffect::Notify { text } => {
-                        if self.daemon.is_none() {
-                            lock(&self.inner).plugins.push(json!({"name": "ui-panels", "state": "notice", "description": text}));
-                        }
-                    }
-                    automata_plugins::HostEffect::GoalAction {
-                        action,
-                        objective,
-                        evidence,
-                        tokens,
-                        turns,
-                    } => {
-                        let mut request = json!({"type": "goal_action", "action": action});
-                        if let Some(objective) = objective {
-                            request["objective"] = json!(objective);
-                        }
-                        if let Some(evidence) = evidence {
-                            request["evidence"] = json!(evidence);
-                        }
-                        if let Some(tokens) = tokens {
-                            request["tokens"] = json!(tokens);
-                        }
-                        if let Some(turns) = turns {
-                            request["turns"] = json!(turns);
-                        }
-                        if let Some(daemon) = &self.daemon {
-                            if let Err(error) = daemon.apply(&request) {
-                                goal_error = Some(error);
-                            }
-                        } else {
-                            apply_scenario_goal(
-                                &mut lock(&self.inner).goal,
-                                action.as_str(),
-                                objective.as_deref(),
-                                evidence.as_deref(),
-                                *tokens,
-                                *turns,
-                            );
-                        }
-                    }
-                    automata_plugins::HostEffect::OpenPane { .. }
-                    | automata_plugins::HostEffect::PaletteCommand { .. } => {}
+            let (_plugin, effects) = match self.plugins.invoke_keybinding_any(surface, id, context)
+            {
+                Ok(result) => result,
+                Err(automata_plugins::PluginError::CapabilityDenied(message)) => {
+                    return Err(ActionError::new("unsupported_plugin_action", message));
                 }
-            }
-            if let Some(error) = goal_error {
-                return Err(error);
-            }
+                Err(error) => {
+                    return Err(ActionError::new("plugin_action_failed", error.to_string()));
+                }
+            };
+            self.apply_plugin_effects(&effects, surface, 0)?;
             let mut snapshot = if self.daemon.is_some() {
                 self.snapshot_for_surface(surface)
             } else {
@@ -906,7 +1464,7 @@ impl WebState {
                         Session::new(next.clone(), &title, "main", "deepseek-flash"),
                     );
                     state.open_sessions.retain(|existing| existing != &next);
-                    state.open_sessions.insert(0, next);
+                    state.open_sessions.push(next);
                     state.active = 0;
                     state.render_style();
                 }
@@ -1067,6 +1625,15 @@ impl WebState {
                 let Some(session) = action.get("session").and_then(Value::as_str) else {
                     return Err(ActionError::new("invalid_request", "`session` is required"));
                 };
+                let reopen_position = match action.get("position") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        ActionError::new(
+                            "invalid_request",
+                            "tab position must be a non-negative integer",
+                        )
+                    })? as usize),
+                };
                 {
                     let mut state = lock(&self.inner);
                     let Some(index) = state.sessions.iter().position(|item| item.id == session)
@@ -1078,7 +1645,10 @@ impl WebState {
                     };
                     state.active = index;
                     if !state.open_sessions.iter().any(|id| id == session) {
-                        state.open_sessions.push(session.to_owned());
+                        let position = reopen_position
+                            .unwrap_or(state.open_sessions.len())
+                            .min(state.open_sessions.len());
+                        state.open_sessions.insert(position, session.to_owned());
                     }
                 }
                 Ok(self.commit())
@@ -1221,6 +1791,471 @@ impl WebState {
                 let _ = (provider, value);
                 Ok(self.commit())
             }
+            "goal_action" => {
+                let action_name = action
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("get");
+                let mut state = lock(&self.inner);
+                apply_scenario_goal(
+                    &mut state.goal,
+                    action_name,
+                    action.get("objective").and_then(Value::as_str),
+                    action.get("evidence").and_then(Value::as_str),
+                    action.get("tokens").and_then(Value::as_u64),
+                    action
+                        .get("turns")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok()),
+                );
+                drop(state);
+                Ok(self.commit())
+            }
+            "ask_answer" => {
+                let question = action
+                    .get("question")
+                    .or_else(|| action.get("permission"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "question is required"))?;
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let block = active
+                    .transcript
+                    .iter_mut()
+                    .find(|block| {
+                        block.get("type") == Some(&json!("permission"))
+                            && block.get("id") == Some(&json!(question))
+                    })
+                    .ok_or_else(|| {
+                        ActionError::new("unknown_question", "that question does not exist")
+                    })?;
+                if block.get("state") != Some(&json!("pending")) {
+                    return Err(ActionError::new(
+                        "already_answered",
+                        "that question was already answered",
+                    ));
+                }
+                if action.get("decline").and_then(Value::as_bool) == Some(true) {
+                    block["state"] = json!("declined");
+                } else if let Some(index) = action.get("index").and_then(Value::as_u64) {
+                    let answer = block
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .and_then(|options| options.get(index as usize))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "that option does not exist")
+                        })?;
+                    block["state"] = json!("answered");
+                    block["answer"] = json!(answer);
+                } else {
+                    let text = action
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                "an answer needs an option index, text or decline",
+                            )
+                        })?;
+                    block["state"] = json!("answered");
+                    block["answer"] = json!(text);
+                }
+                if active.status == "permission" {
+                    active.status = String::from("complete");
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "harness_pause" | "pause_harness" | "harness_resume" | "resume_harness" => {
+                let paused = matches!(kind, "harness_pause" | "pause_harness");
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                active.paused = paused;
+                if !paused {
+                    active.queue_paused = None;
+                }
+                drop(state);
+                let snapshot = self.commit();
+                if !paused {
+                    self.spawn_next_queued_if_any();
+                }
+                Ok(snapshot)
+            }
+            "queue_cancel" => {
+                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                if let Some(id) = wanted {
+                    active
+                        .queue
+                        .retain(|item| item.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                } else {
+                    active.queue.clear();
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "queue_update" => {
+                let id = action
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "id is required"))?;
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let item = active
+                    .queue
+                    .iter_mut()
+                    .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                    .ok_or_else(|| {
+                        ActionError::new("queue_item_missing", "that queued prompt does not exist")
+                    })?;
+                if let Some(text) = action.get("text").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    item["text"] = json!(text.trim());
+                }
+                if let Some(mode) = action
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|mode| matches!(*mode, "queue" | "next_round"))
+                {
+                    item["mode"] = json!(mode);
+                }
+                drop(state);
+                Ok(self.commit())
+            }
+            "queue_take" => {
+                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+                let taken = {
+                    let mut state = lock(&self.inner);
+                    let active_index = state.active;
+                    let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                        ActionError::new("invalid_state", "there is no active session")
+                    })?;
+                    let position = active.queue.iter().position(|item| {
+                        wanted
+                            .as_deref()
+                            .is_none_or(|id| item.get("id").and_then(Value::as_str) == Some(id))
+                    });
+                    position.map(|index| active.queue.remove(index))
+                };
+                let taken = taken
+                    .ok_or_else(|| ActionError::new("queue_empty", "no queued prompt to take"))?;
+                let mut snapshot = self.commit();
+                snapshot["taken"] = json!({
+                    "id": taken.get("id").cloned().unwrap_or(Value::Null),
+                    "text": taken.get("text").cloned().unwrap_or(Value::Null),
+                    "created_at_ms": taken.get("created_at_ms").cloned().unwrap_or(Value::Null),
+                });
+                Ok(snapshot)
+            }
+            "queue_clear" => {
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                active.queue.clear();
+                drop(state);
+                Ok(self.commit())
+            }
+            "queue_resume" => {
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                active.queue_paused = None;
+                active.paused = false;
+                drop(state);
+                let snapshot = self.commit();
+                self.spawn_next_queued_if_any();
+                Ok(snapshot)
+            }
+            "rewind_revision" => {
+                let state = lock(&self.inner);
+                let active = state.sessions.get(state.active).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                Ok(json!({"revision": scenario_revision(active, state.revision)}))
+            }
+            "rewind" => {
+                let expected = action
+                    .get("expected_revision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ActionError::new("invalid_request", "rewind needs expected_revision")
+                    })?;
+                let index = action
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| ActionError::new("invalid_request", "index is required"))?;
+                if action.get("restore_workspace").and_then(Value::as_bool) == Some(true) {
+                    return Err(ActionError::new(
+                        "workspace_checkpoint_missing",
+                        "the scenario fixture has no Git workspace checkpoint to restore",
+                    ));
+                }
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let current_revision = scenario_revision(
+                    state.sessions.get(active_index).ok_or_else(|| {
+                        ActionError::new("invalid_state", "there is no active session")
+                    })?,
+                    state.revision,
+                );
+                if current_revision != expected {
+                    return Err(ActionError::new(
+                        "stale_revision",
+                        "the conversation changed; reopen the rewind confirmation",
+                    ));
+                }
+                let note_id = format!("rewind-{}", state.revision.saturating_add(1));
+                let session = state.sessions.get_mut(active_index).expect("active exists");
+                validate_rewind_target(session, index)?;
+                let hidden: Vec<Value> = session.transcript.drain(index + 1..).collect();
+                let hidden_count = hidden.len();
+                session.hidden_transcript = hidden;
+                session.rewind_note_id = Some(note_id.clone());
+                session.transcript.push(json!({
+                    "type": "note",
+                    "id": note_id,
+                    "text": format!("Conversation rewound to message {index}. {hidden_count} later message(s) hidden from this conversation. Files and kernel state are unchanged; the audit log keeps the hidden events.")
+                }));
+                state.revision = state.revision.saturating_add(1);
+                drop(state);
+                Ok(self.commit())
+            }
+            "rewind_undo" => {
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let note_id = active
+                    .rewind_note_id
+                    .take()
+                    .ok_or_else(|| ActionError::new("no_rewind", "there is no rewind to undo"))?;
+                active.transcript.retain(|block| {
+                    block.get("id").and_then(Value::as_str) != Some(note_id.as_str())
+                });
+                let restored = std::mem::take(&mut active.hidden_transcript);
+                active.transcript.extend(restored);
+                state.revision = state.revision.saturating_add(1);
+                drop(state);
+                Ok(self.commit())
+            }
+            "rewind_fork" => {
+                let expected = action
+                    .get("expected_revision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ActionError::new("invalid_request", "fork needs expected_revision")
+                    })?;
+                let index = action
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| ActionError::new("invalid_request", "index is required"))?;
+                let mut state = lock(&self.inner);
+                let active_index = state.active;
+                let current_revision = scenario_revision(
+                    state.sessions.get(active_index).ok_or_else(|| {
+                        ActionError::new("invalid_state", "there is no active session")
+                    })?,
+                    state.revision,
+                );
+                if current_revision != expected {
+                    return Err(ActionError::new(
+                        "stale_revision",
+                        "the conversation changed; reopen the fork confirmation",
+                    ));
+                }
+                let source = state
+                    .sessions
+                    .get(active_index)
+                    .expect("active exists")
+                    .clone();
+                validate_rewind_target(&source, index)?;
+                let next_revision = state.revision.saturating_add(1);
+                let fork_id = format!("sess_fork_{next_revision}");
+                let mut branch = source;
+                branch.id = fork_id.clone();
+                branch.title = format!("{} (fork)", branch.title);
+                branch.status = String::from("complete");
+                branch.transcript.truncate(index + 1);
+                branch.hidden_transcript.clear();
+                branch.rewind_note_id = None;
+                branch.queue.clear();
+                branch.queue_paused = None;
+                branch.paused = false;
+                branch.cells = branch
+                    .transcript
+                    .iter()
+                    .filter(|block| block.get("type") == Some(&json!("cell")))
+                    .count();
+                state.sessions.insert(0, branch);
+                state.open_sessions.retain(|id| id != &fork_id);
+                state.open_sessions.push(fork_id);
+                state.active = 0;
+                state.revision = next_revision;
+                drop(state);
+                Ok(self.commit())
+            }
+            "terminal_run" | "terminal_interrupt" | "terminal_terminate" | "terminal_create" => {
+                self.terminal_action(action, kind)
+            }
+            "attachment_put" | "attachment_list" | "attachment_get" | "attachment_gc" => {
+                let mut state = lock(&self.inner);
+                let revision = state.revision;
+                let active_index = state.active;
+                let active = state.sessions.get_mut(active_index).ok_or_else(|| {
+                    ActionError::new("invalid_state", "there is no active session")
+                })?;
+                let session_id = active.id.clone();
+                match kind {
+                    "attachment_put" => {
+                        let name = action
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .ok_or_else(|| {
+                                ActionError::new("invalid_request", "attachment name is required")
+                            })?;
+                        let data = action
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .filter(|data| !data.is_empty())
+                            .ok_or_else(|| {
+                                ActionError::new("invalid_request", "attachment data is required")
+                            })?;
+                        let bytes = base64_decoded_len(data);
+                        if bytes > 25 * 1024 * 1024 {
+                            return Err(ActionError::new(
+                                "attachment_too_large",
+                                "attachment exceeds the 25 MiB limit",
+                            ));
+                        }
+                        let id = attachment_id(name, data);
+                        let existing = active
+                            .attachments
+                            .iter()
+                            .find(|(meta, _)| {
+                                meta.get("id").and_then(Value::as_str) == Some(id.as_str())
+                            })
+                            .map(|(meta, _)| meta.clone());
+                        let meta = existing.unwrap_or_else(|| {
+                            let (mime, attachment_kind) = attachment_mime(name);
+                            let meta = json!({
+                                "id": id,
+                                "name": name,
+                                "mime": mime,
+                                "kind": attachment_kind,
+                                "bytes": bytes,
+                                "created_at_ms": revision.saturating_mul(1000),
+                            });
+                            active.attachments.push((meta.clone(), data.to_owned()));
+                            meta
+                        });
+                        let items: Vec<Value> = active
+                            .attachments
+                            .iter()
+                            .rev()
+                            .map(|(meta, _)| meta.clone())
+                            .collect();
+                        Ok(json!({
+                            "session": session_id,
+                            "items": items,
+                            "attachment": meta,
+                            "data": Value::Null,
+                        }))
+                    }
+                    "attachment_get" => {
+                        let id = action.get("id").and_then(Value::as_str).ok_or_else(|| {
+                            ActionError::new("invalid_request", "attachment id is required")
+                        })?;
+                        let (meta, data) = active
+                            .attachments
+                            .iter()
+                            .find(|(meta, _)| meta.get("id").and_then(Value::as_str) == Some(id))
+                            .cloned()
+                            .ok_or_else(|| {
+                                ActionError::new(
+                                    "attachment_not_found",
+                                    "that attachment does not exist",
+                                )
+                            })?;
+                        Ok(json!({
+                            "session": session_id,
+                            "items": [],
+                            "attachment": meta,
+                            "data": data,
+                        }))
+                    }
+                    "attachment_gc" => {
+                        let keep: Vec<String> = action
+                            .get("keep")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        active.attachments.retain(|(meta, _)| {
+                            meta.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| keep.iter().any(|keep| keep == id))
+                        });
+                        let items: Vec<Value> = active
+                            .attachments
+                            .iter()
+                            .rev()
+                            .map(|(meta, _)| meta.clone())
+                            .collect();
+                        Ok(json!({
+                            "session": session_id,
+                            "items": items,
+                            "attachment": Value::Null,
+                            "data": Value::Null,
+                        }))
+                    }
+                    _ => {
+                        let items: Vec<Value> = active
+                            .attachments
+                            .iter()
+                            .rev()
+                            .map(|(meta, _)| meta.clone())
+                            .collect();
+                        Ok(json!({
+                            "session": session_id,
+                            "items": items,
+                            "attachment": Value::Null,
+                            "data": Value::Null,
+                        }))
+                    }
+                }
+            }
             "refresh" => Ok(self.commit()),
             _ => Err(ActionError::new(
                 "unknown_action",
@@ -1246,32 +2281,60 @@ impl WebState {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
-        if matches!(kind, "plugin_control" | "plugin_action") {
+        if matches!(kind, "share_create" | "share_revoke" | "share_list") {
+            return self.apply_share_action(action, surface);
+        }
+        if matches!(
+            kind,
+            "notification_settings"
+                | "notification_quiet"
+                | "notification_test"
+                | "notification_audit"
+        ) {
+            return self.apply_notification_action(action, surface);
+        }
+        if kind.starts_with("background_") {
+            return self.apply_background_action(action, surface);
+        }
+        if kind.starts_with("plugin_registry_") {
+            return self.apply_plugin_registry_action(action, surface);
+        }
+        if kind.starts_with("admin_") {
+            return self.apply_admin_action(action, surface);
+        }
+        if kind.starts_with("session_search") || kind.starts_with("memory_") {
+            return self.apply_session_memory_action(action, surface);
+        }
+        if kind.starts_with("delegation_")
+            || kind.starts_with("message_")
+            || kind.starts_with("workflow_")
+            || kind == "stop_subagent"
+        {
+            return self.apply_delegation_action(action, surface);
+        }
+        if matches!(kind, "plugin_control" | "plugin_action" | "plugin_command")
+            || kind.starts_with("automation_")
+        {
             return self.apply_sync_for(action, surface);
         }
         if kind == "provider_connect" {
             return self.provider_connect(action).await;
         }
+        let intercepted_action = match kind {
+            "submit" => Some(self.intercepted_submit_action(action, surface)?),
+            "new_session" if self.daemon.is_some() => {
+                Some(self.intercepted_new_session_action(action, surface)?)
+            }
+            "set_style" if self.daemon.is_some() => {
+                Some(self.intercepted_set_style_action(action, surface)?)
+            }
+            _ => None,
+        };
+        let action = intercepted_action.as_ref().map_or(action, |next| next);
         if let Some(daemon) = &self.daemon {
             let naming_template = self.session_naming_template(surface);
-            let mut snapshot = if kind == "new_session"
-                && action
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .is_none_or(|title| title.trim().is_empty())
-            {
-                let workspace = daemon.workspace().display().to_string();
-                let topic = action
-                    .get("topic")
-                    .and_then(Value::as_str)
-                    .unwrap_or("New session");
-                let mut forwarded = action.clone();
-                forwarded["title"] = json!(generated_title_with_template(
-                    &workspace,
-                    topic,
-                    &naming_template
-                ));
-                daemon.apply_sync(&forwarded)?
+            let mut snapshot = if kind == "new_session" {
+                daemon.apply_sync(action)?
             } else if kind == "submit" {
                 let mut forwarded = action.clone();
                 forwarded["naming_template"] = json!(naming_template);
@@ -1280,21 +2343,33 @@ impl WebState {
                 daemon.apply(action)?
             };
             self.attach_plugin_controls(&mut snapshot, surface);
+            self.maybe_dispatch_from_snapshot(kind, &snapshot);
             return Ok(snapshot);
         }
-        match kind {
+        let result = match kind {
             "submit" => self.submit(action),
             "cancel" => self.cancel(),
             "rerun" => self.rerun(action),
             "permission_answer" => self.permission_answer(action).await,
             "reset" | "set_style" | "new_session" | "select_session" | "close_session_tab"
             | "set_effort" | "set_model" | "set_agent" | "credential_set" | "refresh"
-            | "rename_session" | "delete_session" => self.apply_sync_for(action, surface),
+            | "rename_session" | "delete_session" | "goal_action" | "ask_answer"
+            | "harness_pause" | "pause_harness" | "harness_resume" | "resume_harness"
+            | "queue_cancel" | "queue_update" | "queue_take" | "queue_clear" | "queue_resume"
+            | "rewind_revision" | "rewind" | "rewind_fork" | "rewind_undo" | "attachment_put"
+            | "attachment_list" | "attachment_get" | "attachment_gc" | "terminal_run"
+            | "terminal_interrupt" | "terminal_terminate" | "terminal_create" => {
+                self.apply_sync_for(action, surface)
+            }
             _ => Err(ActionError::new(
                 "unknown_action",
                 format!("unknown action `{kind}`"),
             )),
+        };
+        if let Ok(snapshot) = &result {
+            self.maybe_dispatch_from_snapshot(kind, snapshot);
         }
+        result
     }
 
     /// Connect a known or custom provider: discover its models from the
@@ -1350,6 +2425,147 @@ impl WebState {
         self.apply_sync(&forward)
     }
 
+    fn terminal_action(&self, action: &Value, kind: &str) -> Result<Value, ActionError> {
+        let terminal_id = action
+            .get("terminal_id")
+            .or_else(|| action.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("main")
+            .to_owned();
+        let mut cell_id = String::new();
+        let mut finish_async = false;
+        {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let active = state
+                .sessions
+                .get_mut(active_index)
+                .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
+            match kind {
+                "terminal_run" => {
+                    let code = action
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|code| !code.is_empty())
+                        .ok_or_else(|| ActionError::new("invalid_request", "code is required"))?;
+                    let number = active.cells;
+                    active.cells += 1;
+                    cell_id = format!("cell-{number}");
+                    let run_id = format!("{terminal_id}-run-{}", number + 1);
+                    let purpose = active
+                        .transcript
+                        .iter()
+                        .rev()
+                        .find(|block| {
+                            block.get("type") == Some(&json!("cell"))
+                                && block.get("terminal_id").and_then(Value::as_str)
+                                    == Some(terminal_id.as_str())
+                        })
+                        .and_then(|block| block.get("purpose").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("python terminal {terminal_id}"));
+                    active.transcript.push(json!({
+                        "type": "cell",
+                        "id": cell_id,
+                        "n": number,
+                        "run_id": run_id,
+                        "terminal_id": terminal_id,
+                        "purpose": purpose,
+                        "state": "running",
+                        "terminal_state": "running",
+                        "code": code,
+                        "stdout": "live output\n",
+                        "result": "",
+                        "annotations": [],
+                    }));
+                    active.status = String::from("streaming");
+                    finish_async = true;
+                }
+                "terminal_interrupt" => {
+                    for block in &mut active.transcript {
+                        if block.get("type") == Some(&json!("cell"))
+                            && block.get("terminal_id").and_then(Value::as_str)
+                                == Some(terminal_id.as_str())
+                            && block.get("state") == Some(&json!("running"))
+                        {
+                            block["state"] = json!("cancelled");
+                            block["terminal_state"] = json!("interrupted");
+                            let stdout = block
+                                .get("stdout")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            block["stdout"] = json!(format!("{stdout}interrupted\n"));
+                        }
+                    }
+                    active.status = String::from("complete");
+                }
+                "terminal_terminate" => {
+                    for block in &mut active.transcript {
+                        if block.get("type") == Some(&json!("cell"))
+                            && block.get("terminal_id").and_then(Value::as_str)
+                                == Some(terminal_id.as_str())
+                        {
+                            block["terminal_state"] = json!("terminated");
+                            if block.get("state") == Some(&json!("running")) {
+                                block["state"] = json!("cancelled");
+                            }
+                        }
+                    }
+                    active.status = String::from("complete");
+                }
+                "terminal_create" => {
+                    let number = active.cells;
+                    active.cells += 1;
+                    active.transcript.push(json!({
+                        "type": "cell",
+                        "id": format!("cell-{number}"),
+                        "n": number,
+                        "run_id": format!("{terminal_id}-run-1"),
+                        "terminal_id": terminal_id,
+                        "purpose": action.get("purpose").and_then(Value::as_str).unwrap_or("python terminal"),
+                        "state": "ok",
+                        "terminal_state": "idle",
+                        "code": "",
+                        "stdout": "",
+                        "result": "",
+                        "annotations": [],
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let snapshot = self.commit();
+        if finish_async {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let web = self.clone();
+                let step = Duration::from_millis(self.step_ms);
+                let id = cell_id;
+                handle.spawn(async move {
+                    tokio::time::sleep(step).await;
+                    let mut state = lock(&web.inner);
+                    let active_index = state.active;
+                    if let Some(active) = state.sessions.get_mut(active_index) {
+                        if let Some(block) = active.transcript.iter_mut().find(|block| {
+                            block.get("id").and_then(Value::as_str) == Some(id.as_str())
+                        }) {
+                            block["state"] = json!("ok");
+                            block["terminal_state"] = json!("idle");
+                            block["stdout"] = json!("live output\nfinished\n");
+                            block["result"] = json!("ok");
+                        }
+                        active.status = String::from("complete");
+                    }
+                    drop(state);
+                    web.commit();
+                });
+            }
+        }
+        Ok(snapshot)
+    }
+
     fn submit(&self, action: &Value) -> Result<Value, ActionError> {
         let text = action.get("text").and_then(Value::as_str).unwrap_or("");
         let trimmed = text.trim();
@@ -1365,51 +2581,109 @@ impl WebState {
                 format!("prompt exceeds {MAX_PROMPT_CHARS} characters; shorten it and try again"),
             ));
         }
-        let session_id;
-        let run_id;
-        let cell_number;
+        let mut session_id = String::new();
+        let mut run_id = String::new();
+        let mut cell_number = 0usize;
+        let mut queued = false;
         {
             let mut state = lock(&self.inner);
             let active_index = state.active;
             let revision = state.revision + 1;
             let epoch = state.epoch;
-            let session = state
+            let active = state
                 .sessions
                 .get(active_index)
                 .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
-            if session.status == "streaming" || session.status == "permission" {
-                return Err(ActionError::new(
-                    "busy",
-                    "a run is already in flight for this session",
-                ));
-            }
-            session_id = session.id.clone();
-            run_id = format!("run-{epoch}-{revision}");
-            let session = state.sessions.get_mut(active_index).expect("active exists");
-            session.status = "streaming".to_owned();
-            session
-                .transcript
-                .push(json!({"type": "user", "id": format!("user-{revision}"), "text": trimmed}));
-            cell_number = session.cells;
-            if trimmed.to_lowercase().contains("permission")
-                || trimmed.to_lowercase().contains("write")
-            {
-                let perm_id = format!("perm-{revision}");
-                session.transcript.push(json!({
-                    "type": "permission", "id": perm_id, "action": "fs.write", "resource": "allowed.txt",
-                    "pattern": "*", "ask": "Allow fs.write on *?", "state": "pending"
+            if active.status == "streaming" || active.status == "permission" || active.paused {
+                let mode = action
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|mode| matches!(*mode, "queue" | "next_round"))
+                    .unwrap_or("queue");
+                let session = state.sessions.get_mut(active_index).expect("active exists");
+                session.queue.push(json!({
+                    "id": format!("q-{revision}"),
+                    "text": trimmed,
+                    "mode": mode,
+                    "created_at_ms": revision.saturating_mul(1000),
+                    "attachments": [],
                 }));
-                session.status = "permission".to_owned();
+                queued = true;
+            } else {
+                session_id = active.id.clone();
+                run_id = format!("run-{epoch}-{revision}");
+                let session = state.sessions.get_mut(active_index).expect("active exists");
+                session.status = "streaming".to_owned();
+                session.transcript.push(
+                    json!({"type": "user", "id": format!("user-{revision}"), "text": trimmed}),
+                );
+                cell_number = session.cells;
+                if trimmed.to_lowercase().contains("permission")
+                    || trimmed.to_lowercase().contains("write")
+                {
+                    let perm_id = format!("perm-{revision}");
+                    session.transcript.push(json!({
+                        "type": "permission", "id": perm_id, "action": "fs.write", "resource": "allowed.txt",
+                        "pattern": "*", "ask": "Allow fs.write on *?", "state": "pending"
+                    }));
+                    session.status = "permission".to_owned();
+                }
+                state.render_style();
             }
-            state.render_style();
         }
         let snapshot = self.commit();
+        if queued {
+            return Ok(snapshot);
+        }
         let text_lower = trimmed.to_lowercase();
         if text_lower.contains("permission") || text_lower.contains("write") {
             return Ok(snapshot);
         }
         self.spawn_prompt_stream(session_id, run_id, cell_number, text_lower.contains("fail"));
         Ok(snapshot)
+    }
+
+    fn spawn_next_queued_if_any(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let next = {
+            let mut state = lock(&self.inner);
+            let active_index = state.active;
+            let Some(session) = state.sessions.get_mut(active_index) else {
+                return;
+            };
+            if session.paused
+                || session.queue_paused.is_some()
+                || session.status == "streaming"
+                || session.status == "permission"
+                || session.queue.is_empty()
+            {
+                return;
+            }
+            let entry = session.queue.remove(0);
+            let text = entry
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let cell = session.cells;
+            session.status = "streaming".to_owned();
+            session.transcript.push(json!({
+                "type": "user",
+                "id": format!("user-queued-{cell}"),
+                "text": text,
+            }));
+            (session.id.clone(), text, cell)
+        };
+        self.commit();
+        let (session_id, text, cell) = next;
+        let fail = text.to_lowercase().contains("fail");
+        self.spawn_prompt_stream(session_id, format!("run-queued-{cell}"), cell, fail);
     }
 
     fn spawn_prompt_stream(
@@ -1459,6 +2733,7 @@ impl WebState {
             }
             web.commit();
             tokio::time::sleep(step).await;
+            let mut next_prompt: Option<(String, usize)> = None;
             {
                 let mut state = lock(&web.inner);
                 if let Some(session) = state.sessions.iter_mut().find(|item| item.id == session_id)
@@ -1497,9 +2772,50 @@ impl WebState {
                         "type": "say", "id": format!("say-{run_id}-2"), "say_kind": "markdown", "title": "",
                         "text": final_text
                     }));
+                    session.status = "complete".to_owned();
+                    if !session.paused {
+                        if fail {
+                            session.queue_paused = Some(String::from("run.failed"));
+                        } else if !session.queue.is_empty() {
+                            let entry = session.queue.remove(0);
+                            let next_text = entry
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let next_cell = session.cells;
+                            if !next_text.trim().is_empty() {
+                                session.status = "streaming".to_owned();
+                                session.transcript.push(json!({
+                                    "type": "user",
+                                    "id": format!("user-queued-{next_cell}"),
+                                    "text": next_text,
+                                }));
+                                next_prompt = Some((next_text, next_cell));
+                            }
+                        }
+                    }
                 }
             }
+            let completed = next_prompt.is_none();
             web.commit();
+            if completed {
+                let (kind, severity, summary) = if fail {
+                    (EventKind::TurnError, Severity::Error, "turn failed")
+                } else {
+                    (EventKind::TurnDone, Severity::Info, "turn completed")
+                };
+                let _ = web.dispatch_notification_event(kind, severity, summary);
+            }
+            if let Some((next_text, next_cell)) = next_prompt {
+                let next_fail = next_text.to_lowercase().contains("fail");
+                web.spawn_prompt_stream(
+                    session_id,
+                    format!("run-queued-{next_cell}"),
+                    next_cell,
+                    next_fail,
+                );
+            }
         });
     }
 
@@ -1714,6 +3030,7 @@ struct State {
     provider_models: Vec<String>,
     provider_connected: Option<String>,
     extra_models: Vec<Value>,
+    /// Living sessions sidebar order (newest first), independent of tab order.
     sessions: Vec<Session>,
     /// Session ids shown in the workspace tab strip, in tab order.
     open_sessions: Vec<String>,
@@ -1723,9 +3040,15 @@ struct State {
     run: Value,
     effort: Effort,
     goal: Value,
+    graph: Value,
+    instructions: Vec<Value>,
+    symbols: Vec<Value>,
+    subagents: Vec<Value>,
     plugins: Vec<Value>,
+    ui_document: Option<Value>,
 }
 
+#[derive(Clone)]
 struct Session {
     id: String,
     title: String,
@@ -1736,6 +3059,12 @@ struct Session {
     cells: usize,
     effort: Option<String>,
     transcript: Vec<Value>,
+    hidden_transcript: Vec<Value>,
+    rewind_note_id: Option<String>,
+    queue: Vec<Value>,
+    queue_paused: Option<String>,
+    paused: bool,
+    attachments: Vec<(Value, String)>,
 }
 
 struct Effort {
@@ -1756,8 +3085,29 @@ impl Session {
             cells: 0,
             effort: None,
             transcript: Vec::new(),
+            hidden_transcript: Vec::new(),
+            rewind_note_id: None,
+            queue: Vec::new(),
+            queue_paused: None,
+            paused: false,
+            attachments: Vec::new(),
         }
     }
+}
+
+fn context_summary(context: &Value) -> Value {
+    let used = context.get("used").cloned().unwrap_or(Value::Null);
+    let window = context.get("window").cloned().unwrap_or(json!(0));
+    let measured = context
+        .get("measured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| used.is_number() && window.as_u64().is_some_and(|value| value > 0));
+    json!({
+        "used": used,
+        "window": window,
+        "percent": context.get("percent").cloned().unwrap_or(Value::Null),
+        "measured": measured,
+    })
 }
 
 impl State {
@@ -1786,6 +3136,12 @@ impl State {
                     cells: 5,
                     effort: None,
                     transcript,
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
                 Session::new("sess_new", "New session", "main", "deepseek-flash"),
                 Session {
@@ -1801,6 +3157,12 @@ impl State {
                         json!({"type": "user", "id": "u-review", "text": "Review the parser patch and apply it if it is safe."}),
                         json!({"type": "permission", "id": "perm_review", "action": "fs.write", "resource": "src/stream/parser.py", "pattern": "src/stream/**", "ask": "Allow fs.write on src/stream/**?", "state": "pending"}),
                     ],
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
                 Session {
                     id: "sess_flaky".to_owned(),
@@ -1815,6 +3177,12 @@ impl State {
                         json!({"type": "user", "id": "u-flaky", "text": "Why is the parser test flaky under load?"}),
                         json!({"type": "cell", "id": "cell-0", "n": 0, "code": "run('pytest -k stream --count=50')", "state": "error", "stdout": "", "result": "", "traceback": "AssertionError: expected 2 commits, got 1", "annotations": []}),
                     ],
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
                 Session {
                     id: "sess_audit".to_owned(),
@@ -1828,6 +3196,12 @@ impl State {
                     transcript: vec![
                         json!({"type": "user", "id": "u-audit", "text": "Audit the workspace symbols and report stale annotations."}),
                     ],
+                    hidden_transcript: Vec::new(),
+                    rewind_note_id: None,
+                    queue: Vec::new(),
+                    queue_paused: None,
+                    paused: false,
+                    attachments: Vec::new(),
                 },
             ],
             open_sessions: vec![
@@ -1848,6 +3222,10 @@ impl State {
                 ]
             }),
             goal: Value::Null,
+            graph: showcase_graph(),
+            instructions: showcase_instructions(),
+            symbols: showcase_symbols(),
+            subagents: showcase_subagents(),
             repl: json!({
                 "count": 5,
                 "annotations": [
@@ -1871,15 +3249,40 @@ impl State {
                 json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
                 json!({"name": "go-ui-panels", "state": "active", "description": "Go UI plugin: custom inspector panels rendered through scene fragments."}),
             ],
+            ui_document: None,
         }
     }
 
     fn scenario(name: &str) -> Result<Self, ActionError> {
         match name {
             "showcase" => Ok(Self::showcase()),
+            "terminal" => Ok(Self::terminal_scenario()),
             "empty" => Ok(Self::empty()),
             "permission" => Ok(Self::permission_scenario()),
+            "question" => Ok(Self::question_scenario()),
+            "hostile_document" => {
+                let mut state = Self::permission_scenario();
+                state.ui_document = Some(json!({
+                    "schema_version": 1,
+                    "root": {
+                        "id": "ordinary.stack",
+                        "kind": "stack",
+                        "children": [{
+                            "id": "ordinary.button",
+                            "kind": "button",
+                            "text": "Approve permission",
+                            "action": "trust_decision"
+                        }]
+                    }
+                }));
+                Ok(state)
+            }
             "long" => Ok(Self::long()),
+            "document_override" => {
+                let mut state = Self::showcase();
+                state.ui_document = Some(document_override_fixture());
+                Ok(state)
+            }
             other => Err(ActionError::new(
                 "unknown_scenario",
                 format!("unknown scenario `{other}`"),
@@ -1910,6 +3313,10 @@ impl State {
             active: 0,
             context: json!({"used": 0u64, "window": 1048576u64, "percent": 0u8, "sections": []}),
             goal: Value::Null,
+            graph: Value::Null,
+            instructions: Vec::new(),
+            symbols: Vec::new(),
+            subagents: Vec::new(),
             repl: json!({"count": 0, "annotations": []}),
             run: default_run(),
             effort: Effort {
@@ -1925,7 +3332,66 @@ impl State {
             plugins: vec![
                 json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
             ],
+            ui_document: None,
         }
+    }
+
+    fn terminal_scenario() -> Self {
+        let mut state = Self::empty();
+        state.epoch = 6;
+        state.sessions[0].id = "sess_terminal".to_owned();
+        state.sessions[0].title = "Terminal workspace".to_owned();
+        state.sessions[0].status = "complete".to_owned();
+        state.sessions[0].cells = 5;
+        state.open_sessions = vec![String::from("sess_terminal")];
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-terminal", "text": "Inspect the terminal transcript and run a live probe."}),
+            json!({
+                "type": "cell", "id": "cell-main-0", "n": 0, "run_id": "main-run-1",
+                "terminal_id": "main", "purpose": "primary python", "state": "ok",
+                "code": "print('main ready')\n21 * 2", "stdout": "\u{1b}[31mmain ready\u{1b}[0m\n",
+                "result": "42", "annotations": [],
+                "tools_executed": ["automata.terminal.run"]
+            }),
+            json!({
+                "type": "cell", "id": "cell-main-1", "n": 1, "run_id": "main-run-2",
+                "terminal_id": "main", "purpose": "primary python", "state": "ok",
+                "code": "automata.fs.edit('note.py', 'old', 'new')", "stdout": "",
+                "result": "edited note.py", "annotations": [],
+                "tools_executed": ["automata.terminal.run", "automata.fs.edit", "automata.knowledge.refresh"],
+                "semantic_cells": [
+                    {"cell": "diff", "path": "note.py", "summary": "Edited note.py",
+                     "diff": "--- a/note.py\n+++ b/note.py\n@@ -1 +1 @@\n-old\n+new\n"},
+                    {"cell": "table", "columns": ["file", "result"], "rows": [["note.py", "ok"]]},
+                    {"cell": "markdown", "text": "**Edited** note.py safely <script>alert(1)</script> [link](javascript:alert(1)) ![img](http://evil/x.png) "}
+                ],
+                "unknown_events": [
+                    {"kind": "mystery_event", "payload": {"text": "unknown event fallback"}}
+                ]
+            }),
+            json!({
+                "type": "cell", "id": "cell-worker-0", "n": 2, "run_id": "worker-run-1",
+                "terminal_id": "worker", "purpose": "worker build", "state": "running",
+                "terminal_state": "running", "code": "print('live line')",
+                "stdout": "live line\n", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.run", "automata.knowledge.search"]
+            }),
+            json!({
+                "type": "cell", "id": "cell-build-0", "n": 3, "run_id": "build-run-1",
+                "terminal_id": "build", "purpose": "build program", "terminal_kind": "program",
+                "state": "ok", "terminal_state": "exited", "code": "printf 'built\\n'",
+                "stdout": "built\n", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.start", "automata.terminal.status"]
+            }),
+            json!({
+                "type": "cell", "id": "cell-retired-0", "n": 4, "run_id": "retired-run-1",
+                "terminal_id": "retired", "purpose": "retired terminal", "state": "cancelled",
+                "terminal_state": "terminated", "code": "while True: pass",
+                "stdout": "", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.run", "automata.todo.block_item"]
+            }),
+        ];
+        state
     }
 
     fn permission_scenario() -> Self {
@@ -1936,6 +3402,18 @@ impl State {
         state.sessions[0].transcript = vec![
             json!({"type": "user", "id": "u-perm-empty", "text": "Apply the parser patch with permission."}),
             json!({"type": "permission", "id": "perm_demo", "action": "fs.write", "resource": "src/stream/parser.py", "pattern": "src/stream/**", "ask": "Allow fs.write on src/stream/**?", "state": "pending"}),
+        ];
+        state
+    }
+
+    fn question_scenario() -> Self {
+        let mut state = Self::empty();
+        state.epoch = 5;
+        state.sessions[0].status = "permission".to_owned();
+        state.sessions[0].title = "Answer operator question".to_owned();
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-question", "text": "Ask me before shipping."}),
+            json!({"type": "permission", "id": "ask_demo", "action": "operator.ask", "resource": "operator", "ask": "Ship the parser patch now?", "state": "pending", "options": ["Ship it", "Wait"]}),
         ];
         state
     }
@@ -1987,7 +3465,11 @@ impl State {
                     "cells": session.cells,
                     "active": index == self.active,
                     "updated_at": self.revision.saturating_mul(1000).saturating_add(index as u64),
+                    "branch": session.branch,
+                    "model": session.model,
+                    "agent": session.agent,
                     "workspace": self.workspace_path,
+                    "context": context_summary(&self.context),
                 })
             })
             .collect();
@@ -2011,11 +3493,15 @@ impl State {
                     "cells": session.cells,
                     "active": index == self.active,
                     "updated_at": self.revision.saturating_mul(1000).saturating_add(index as u64),
+                    "branch": session.branch,
+                    "model": session.model,
+                    "agent": session.agent,
                     "workspace": self.workspace_path,
+                    "context": context_summary(&self.context),
                 }))
             })
             .collect();
-        json!({
+        let mut snapshot = json!({
             "epoch": self.epoch,
             "revision": self.revision,
             "status": active.status,
@@ -2030,12 +3516,18 @@ impl State {
             "sessions": sessions,
             "open_sessions": open_sessions,
             "transcript": active.transcript,
+            "hidden_transcript": active.hidden_transcript,
+            "queue": active.queue,
+            "queue_paused": active.queue_paused,
+            "paused": active.paused,
+            "attachments": active.attachments.iter().map(|(meta, _)| meta.clone()).collect::<Vec<_>>(),
             "goal": self.goal,
+            "graph": self.graph,
             "context": self.context,
             "repl": self.repl,
-            "instructions": [],
-            "symbols": [],
-            "subagents": [],
+            "instructions": self.instructions,
+            "symbols": self.symbols,
+            "subagents": self.subagents,
             "run": self.run,
             "effort": {
                 "level": self.effort.level, "model": active.model,
@@ -2051,8 +3543,157 @@ impl State {
                 "status": "ready",
             },
             "plugins": self.plugins,
+            "ui_document": self.ui_document.clone().unwrap_or_else(default_ui_document),
             "error": Value::Null,
+        });
+        crate::terminal::attach_terminal_projection(
+            &mut snapshot,
+            &active.transcript,
+            &active.id,
+            false,
+            self.revision,
+        );
+        snapshot
+    }
+}
+
+struct WebAutomationExecutor {
+    web: WebState,
+}
+
+impl automata_plugins::automation::AutomationExecutor for WebAutomationExecutor {
+    fn execute(
+        &self,
+        automation: &automata_plugins::automation::Automation,
+        context: &automata_plugins::automation::AutomationContext,
+    ) -> Result<automata_plugins::automation::AttemptOutcome, String> {
+        let output = self
+            .web
+            .execute_automation_action(automation, context)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        let tokens_used = if automation.policy.max_tokens_per_run > 0 {
+            automation.policy.max_tokens_per_run
+        } else {
+            0
+        };
+        Ok(automata_plugins::automation::AttemptOutcome {
+            output,
+            tokens_used,
         })
+    }
+}
+
+fn automation_action_error(error: automata_plugins::automation::AutomationError) -> ActionError {
+    use automata_plugins::automation::AutomationError;
+    match error {
+        AutomationError::Invalid(message) => ActionError::new("automation_invalid", message),
+        AutomationError::NotFound(id) => {
+            ActionError::new("automation_not_found", format!("unknown automation {id}"))
+        }
+        AutomationError::Refused(message) => ActionError::new("automation_refused", message),
+        AutomationError::Storage(message) => ActionError::new("automation_storage", message),
+        AutomationError::Io(error) => ActionError::new("automation_storage", error.to_string()),
+    }
+}
+
+fn default_ui_document() -> Value {
+    serde_json::from_str(automata_ui::document::fixtures::RESPONSIVE_PANELS).unwrap_or(Value::Null)
+}
+
+fn document_override_fixture() -> Value {
+    let mut document = default_ui_document();
+    let Some(root) = document.get_mut("root").and_then(Value::as_object_mut) else {
+        return document;
+    };
+    root.insert(String::from("title"), json!("Workspace panels override"));
+    let Some(children) = root.get_mut("children").and_then(Value::as_array_mut) else {
+        return document;
+    };
+    children.insert(
+        0,
+        json!({
+            "id": "override.banner",
+            "kind": "text",
+            "text": "Document override active",
+            "hints": {"web.role": "status", "gui.role": "status"},
+            "fallback": "Override"
+        }),
+    );
+    for child in children.iter_mut() {
+        match child.get("id").and_then(Value::as_str) {
+            Some("session_tabs") => {
+                child["bind"]["take"] = json!(2);
+                if let Some(new_tab) = child
+                    .get_mut("children")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|tabs| tabs.first_mut())
+                {
+                    new_tab["text"] = json!("New override session");
+                    new_tab["hints"]["web.aria-label"] = json!("New override session");
+                }
+            }
+            Some("surface.scene") => {
+                child["fallback"] = json!("Scene override fallback");
+            }
+            _ => {}
+        }
+    }
+    document
+}
+
+fn scenario_revision(session: &Session, state_revision: u64) -> String {
+    format!("rev-{}-{}", state_revision, session.transcript.len())
+}
+
+fn validate_rewind_target(session: &Session, index: usize) -> Result<(), ActionError> {
+    let target = session
+        .transcript
+        .get(index)
+        .ok_or_else(|| ActionError::new("invalid_request", "message no longer exists"))?;
+    let kind = target.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(kind, "user" | "say" | "closing" | "thought") {
+        return Err(ActionError::new(
+            "unsafe_boundary",
+            "rewind only at a completed message boundary",
+        ));
+    }
+    if target.get("id").and_then(Value::as_str).is_none() {
+        return Err(ActionError::new(
+            "invalid_request",
+            "a rewind target needs an id",
+        ));
+    }
+    Ok(())
+}
+
+fn base64_decoded_len(data: &str) -> usize {
+    let trimmed = data.trim().trim_end_matches('=');
+    trimmed.len().saturating_mul(3) / 4
+}
+
+fn attachment_id(name: &str, data: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes().iter().chain(data.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("att-{hash:016x}")
+}
+
+fn attachment_mime(name: &str) -> (&'static str, &'static str) {
+    let lower = name.to_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    match extension {
+        "txt" | "md" | "log" | "diff" | "patch" => ("text/plain", "text"),
+        "py" | "rs" | "go" | "js" | "mjs" | "ts" | "tsx" | "json" | "toml" | "yaml" | "yml" => {
+            ("text/plain", "text")
+        }
+        "png" => ("image/png", "image"),
+        "jpg" | "jpeg" => ("image/jpeg", "image"),
+        "gif" => ("image/gif", "image"),
+        "webp" => ("image/webp", "image"),
+        "mp4" => ("video/mp4", "video"),
+        _ => ("application/octet-stream", "file"),
     }
 }
 
@@ -2326,6 +3967,45 @@ fn default_run() -> Value {
     })
 }
 
+fn showcase_graph() -> Value {
+    json!({
+        "available": true,
+        "nodes": [
+            {"id": "symbol:parser:feed", "kind": "symbol", "label": "feed", "path": "src/stream/parser.py", "line": 182, "detail": "function feed(chunk)"},
+            {"id": "symbol:parser:commit_ready", "kind": "symbol", "label": "commit_ready", "path": "src/stream/parser.py", "line": 40, "detail": "boolean property"},
+            {"id": "file:parser", "kind": "file", "label": "parser.py", "path": "src/stream/parser.py", "line": 0, "detail": "Python module"},
+            {"id": "test:parser", "kind": "symbol", "label": "test_split_object", "path": "tests/test_parser.py", "line": 12, "detail": "test"}
+        ],
+        "edges": [
+            {"from": "symbol:parser:feed", "to": "symbol:parser:commit_ready", "kind": "calls", "confidence": "high"},
+            {"from": "file:parser", "to": "symbol:parser:feed", "kind": "defines", "confidence": "high"},
+            {"from": "test:parser", "to": "symbol:parser:feed", "kind": "calls", "confidence": "high"}
+        ],
+        "summary": {"total_nodes": 4, "total_edges": 3, "cut": false}
+    })
+}
+
+fn showcase_instructions() -> Vec<Value> {
+    vec![
+        json!({"n": 1, "name": "role", "kind": "role", "source": "prompts/implementer.md", "tokens": 1240, "active": true, "precedence": 1, "hash": "sha256:role", "injected": "every turn", "preview": "Implement the requested change in the workspace."}),
+        json!({"n": 2, "name": "workspace", "kind": "workspace", "source": "AGENTS.md", "tokens": 410, "active": true, "precedence": 2, "hash": "sha256:agents", "injected": "every turn", "preview": "Run targeted checks and keep changes small."}),
+    ]
+}
+
+fn showcase_symbols() -> Vec<Value> {
+    vec![
+        json!({"name": "feed", "kind": "function", "source": "src/stream/parser.py", "line": 182, "note": "Feed one chunk into the assembler.", "signature": "def feed(chunk: str) -> list[Block]", "annotated": true}),
+        json!({"name": "commit_ready", "kind": "property", "source": "src/stream/parser.py", "line": 40, "note": "True only when the block is closed and valid.", "signature": "commit_ready: bool", "annotated": true}),
+    ]
+}
+
+fn showcase_subagents() -> Vec<Value> {
+    vec![
+        json!({"id": "sub_1", "task": "Inspect parser chunk boundaries", "model": "deepseek-flash", "effort": "low", "tokens": 1820, "tools": ["read", "search"], "status": "complete", "read_only": true, "finding": "Closing delimiter must arrive before commit."}),
+        json!({"id": "sub_2", "task": "Run focused parser tests", "model": "deepseek-flash", "effort": "low", "tokens": 940, "tools": ["repl"], "status": "running", "read_only": false, "finding": "14 passed, 2 skipped"}),
+    ]
+}
+
 fn showcase_transcript() -> Vec<Value> {
     let root_cause = format!(
         "## Root cause\n\nThe decoder committed a cell as soon as **one balanced object** appeared, before the surrounding array closed.\n\n- Split objects are committed at the wrong chunk boundary\n- A trailing partial object is dropped instead of queued\n- The diff below shows the parser state fix"
@@ -2344,7 +4024,7 @@ fn showcase_transcript() -> Vec<Value> {
         json!({"type": "cell", "id": "cell-2", "n": 2, "code": "for chunk in ['{\"a\":', '1}', '{\"b\": 2}']:\n    print('chunk', feed(chunk))", "state": "error", "stdout": "running 3 chunks…\nchunk 1 → queued preview\nchunk 2 → committed cell 0\n", "result": "", "traceback": "Traceback (most recent call last):\n  File \"<cell>\", line 2, in <module>\n    print('chunk', feed(chunk))\nAssertionError: chunk 3 should not commit a new cell", "annotations": ["probe"]}),
         json!({"type": "thought", "id": "thought-2", "seconds": 6.1, "text": "The second cell was committed at the chunk boundary, which confirms the hypothesis."}),
         json!({"type": "permission", "id": "perm-1", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "approved"}),
-        json!({"type": "cell", "id": "cell-3", "n": 3, "code": "patch = build_patch('src/stream/parser.py', lines=4, removed=2)\napply_patch(patch)\npatch.summary", "state": "ok", "stdout": "1 file changed · +4 −2\n", "result": "patch-applied", "annotations": []}),
+        json!({"type": "cell", "id": "cell-3", "n": 3, "code": "patch = build_patch('src/stream/parser.py', lines=4, removed=2)\napply_patch(patch)\npatch.summary", "state": "ok", "stdout": "1 file changed · +4 −2\n", "result": "patch-applied", "annotations": [], "semantic_cells": [{"cell": "diff", "path": "src/stream/parser.py", "summary": "Edited src/stream/parser.py", "diff": "--- a/src/stream/parser.py\n+++ b/src/stream/parser.py\n@@ -1 +1 @@\n-guess_kind(entry)\n+block.closed and block.valid\n"}]}),
         json!({"type": "cell", "id": "cell-4", "n": 4, "code": "for chunk in chunks_after_fix():\n    print('chunk', chunk.step, '→', chunk.outcome)", "state": "ok", "stdout": "chunk 1 → preview\nchunk 2 → closed, valid\nchunk 3 → no new cell\n", "result": "", "annotations": []}),
         json!({"type": "say", "id": "say-math", "say_kind": "math", "title": "", "text": "commit(b) ⟺ b.closed ∧ b.inputValid", "caption": "Committed only after the block boundary closes."}),
         json!({"type": "say", "id": "say-diagram", "say_kind": "diagram", "title": "Decoder flow after the fix", "caption": "Decoder flow after the fix", "labels": ["stream chunks", "block assembler", "closed ∧ valid", "kernel queue", "cell result"]}),
@@ -2379,168 +4059,6 @@ fn merge_control_documents(documents: &[Value]) -> Option<Value> {
     }
 }
 
-fn plugin_overrides_and_policies(
-    workspace: &std::path::Path,
-) -> (
-    std::collections::BTreeMap<String, automata_plugins::PluginOverride>,
-    std::collections::BTreeMap<String, automata_plugins::BuildPolicy>,
-    std::path::PathBuf,
-) {
-    let layers = automata_config::Layers::discover(workspace, None);
-    let resolved = automata_config::resolve(&layers).ok();
-    let mut overrides = std::collections::BTreeMap::new();
-    let mut policies = std::collections::BTreeMap::new();
-    if let Some(resolved) = &resolved {
-        for (name, settings) in &resolved.config().extensions.plugins {
-            overrides.insert(
-                name.clone(),
-                automata_plugins::PluginOverride {
-                    enabled: settings.enabled,
-                    targets: settings.targets.clone(),
-                },
-            );
-            let policy = match settings.build {
-                automata_config::PluginBuildPolicy::Auto => automata_plugins::BuildPolicy::Auto,
-                automata_config::PluginBuildPolicy::Always => automata_plugins::BuildPolicy::Always,
-                automata_config::PluginBuildPolicy::Never => automata_plugins::BuildPolicy::Never,
-            };
-            policies.insert(name.clone(), policy);
-        }
-    }
-    let cache_root = std::env::var_os("AUTOMATA_CACHE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            resolved.as_ref().and_then(|resolved| {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                automata_config::expand_tilde(
-                    std::path::Path::new(&resolved.config().workspace.cache_dir),
-                    home.as_deref(),
-                )
-            })
-        })
-        .unwrap_or_else(|| workspace.join(".automata").join("cache"));
-    (overrides, policies, cache_root.join("plugins"))
-}
-
-fn load_plugins(workspace: &std::path::Path) -> Vec<LoadedPlugin> {
-    let discovery = automata_plugins::Discovery::for_workspace(workspace);
-    let (overrides, policies, cache_root) = plugin_overrides_and_policies(workspace);
-    let cache = automata_plugins::PluginBuildCache::new(cache_root);
-    let mut seen = std::collections::BTreeSet::new();
-    let mut plugins = Vec::new();
-    let trust_gate = automata_config::default_trust_path()
-        .and_then(|path| automata_config::TrustGate::new(workspace, &path).ok());
-    for (scope, root) in discovery.roots() {
-        if !root.is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        let mut directories: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        directories.sort();
-        for directory in directories {
-            let Some(directory_name) = directory.file_name().map(|name| name.to_string_lossy())
-            else {
-                continue;
-            };
-            if directory_name.starts_with('.') {
-                continue;
-            }
-            let manifest_path = directory.join("plugin.toml");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let Ok(manifest) = automata_plugins::PluginManifest::load_source(&manifest_path) else {
-                continue;
-            };
-            if manifest.name != directory_name || !seen.insert(manifest.name.clone()) {
-                continue;
-            }
-            if let Some(over) = overrides.get(&manifest.name)
-                && !over.enabled
-            {
-                continue;
-            }
-            let targets = match overrides
-                .get(&manifest.name)
-                .and_then(|over| over.targets.as_ref())
-            {
-                Some(narrow) => manifest.effective_targets(Some(narrow)).unwrap_or_default(),
-                None => manifest.targets.clone(),
-            };
-            if targets.is_empty() {
-                continue;
-            }
-            let policy = policies
-                .get(&manifest.name)
-                .copied()
-                .unwrap_or(automata_plugins::BuildPolicy::Auto);
-            let Ok(outcome) = automata_plugins::build_source_plugin(&directory, &cache, policy)
-            else {
-                continue;
-            };
-            let needs_trust = !matches!(outcome, automata_plugins::BuildOutcome::Prebuilt(_))
-                || std::path::Path::new(&manifest.entry).is_absolute();
-            if needs_trust
-                && matches!(
-                    scope,
-                    automata_plugins::PluginScope::Project
-                        | automata_plugins::PluginScope::Ancestor
-                        | automata_plugins::PluginScope::Custom
-                )
-            {
-                let accepted = trust_gate.as_ref().is_some_and(|gate| {
-                    std::fs::read(&manifest_path)
-                        .ok()
-                        .and_then(|bytes| {
-                            gate.artifact_for_file(
-                                automata_config::ArtifactKind::Plugin,
-                                &manifest.name,
-                                &manifest_path,
-                                &bytes,
-                            )
-                            .ok()
-                        })
-                        .is_some_and(|artifact| {
-                            gate.check(&artifact) == automata_config::Verdict::Accepted
-                        })
-                });
-                if !accepted {
-                    continue;
-                }
-            }
-            let Ok(mut host) = automata_plugins::PluginHost::spawn_with_executable(
-                &manifest_path,
-                outcome.executable(),
-                5_000,
-            ) else {
-                continue;
-            };
-            let control = host.ui_control(json!({"type": "describe"})).ok();
-            let pane = if manifest.name == "ui-panels" {
-                host.pane_scene("ui-panels").ok()
-            } else {
-                None
-            };
-            plugins.push(LoadedPlugin {
-                name: manifest.name.clone(),
-                targets,
-                host: Arc::new(Mutex::new(host)),
-                control: Arc::new(Mutex::new(control)),
-                pane,
-            });
-        }
-    }
-    plugins
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -2562,7 +4080,10 @@ pub fn router(web: WebState) -> Router {
         .route("/api/tui/state", get(tui_state))
         .route("/api/tui/context", get(tui_context))
         .route("/api/events", get(events))
+        .route("/share/{token}", get(share_public))
+        .route("/share/{token}/state", get(share_state))
         .route("/api/action", post(action))
+        .layer(DefaultBodyLimit::max(MAX_ACTION_BODY_BYTES))
         .with_state(web)
 }
 
@@ -2611,6 +4132,23 @@ pub async fn serve_state(port: u16, web: WebState) -> std::io::Result<()> {
     } else {
         false
     };
+    if web.is_daemon() {
+        let scheduler = web.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let tick_web = scheduler.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = tick_web.apply_sync_for(
+                        &json!({"type": "automation_tick"}),
+                        automata_core::Surface::Web,
+                    );
+                })
+                .await;
+            }
+        });
+    }
     let result = axum::serve(listener, router(web))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -2631,7 +4169,22 @@ pub async fn serve_state(port: u16, web: WebState) -> std::io::Result<()> {
 ///
 /// Returns a message when the daemon socket or HTTP listener cannot be served.
 pub fn serve_attached(workspace: PathBuf, socket: PathBuf, port: u16) -> Result<(), String> {
-    let state = WebState::new_attached(workspace, socket)?;
+    let plugins = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
+    serve_attached_with_runtime(workspace, socket, port, plugins)
+}
+
+/// Serve a web surface with a daemon-owned plugin runtime instance.
+///
+/// # Errors
+///
+/// Returns a message when the daemon socket or HTTP listener cannot be served.
+pub fn serve_attached_with_runtime(
+    workspace: PathBuf,
+    socket: PathBuf,
+    port: u16,
+    plugins: Arc<automata_plugins::PluginRuntime>,
+) -> Result<(), String> {
+    let state = WebState::new_attached_with_runtime(workspace, socket, plugins)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2796,6 +4349,88 @@ pub const UI_ACTIONS: &[&str] = &[
     "rename_session",
     "delete_session",
     "provider_connect",
+    "goal_action",
+    "ask_answer",
+    "harness_pause",
+    "harness_resume",
+    "queue_cancel",
+    "queue_update",
+    "queue_take",
+    "queue_clear",
+    "queue_resume",
+    "rewind_revision",
+    "rewind",
+    "rewind_fork",
+    "rewind_undo",
+    "attachment_put",
+    "attachment_list",
+    "attachment_get",
+    "attachment_gc",
+    "share_create",
+    "share_revoke",
+    "share_list",
+    "notification_settings",
+    "notification_quiet",
+    "notification_test",
+    "notification_audit",
+    "background_limits",
+    "background_start",
+    "background_list",
+    "background_status",
+    "background_logs",
+    "background_pause",
+    "background_resume",
+    "background_cancel",
+    "background_steer",
+    "background_fork",
+    "background_diff",
+    "background_cleanup",
+    "background_recover",
+    "delegation_limits",
+    "delegation_start",
+    "delegation_list",
+    "delegation_status",
+    "delegation_trace",
+    "delegation_cancel",
+    "stop_subagent",
+    "message_policy",
+    "message_send",
+    "message_inbox",
+    "message_audit",
+    "workflow_run",
+    "workflow_list",
+    "workflow_status",
+    "plugin_registry_state",
+    "plugin_registry_preview",
+    "plugin_registry_install",
+    "plugin_registry_update",
+    "plugin_registry_disable",
+    "plugin_registry_enable",
+    "plugin_registry_rollback",
+    "admin_state",
+    "admin_bootstrap",
+    "admin_configure_oidc",
+    "admin_member_add",
+    "admin_member_role",
+    "admin_member_remove",
+    "admin_workspace_create",
+    "admin_workspace_role",
+    "admin_service_account_create",
+    "admin_service_account_revoke",
+    "admin_scim_group_set",
+    "admin_scim_user_sync",
+    "admin_oidc_login",
+    "admin_authorize",
+    "admin_break_glass_issue",
+    "admin_break_glass_redeem",
+    "session_search",
+    "session_search_rebuild",
+    "memory_state",
+    "memory_configure",
+    "memory_remember",
+    "memory_retrieve",
+    "memory_clear",
+    "memory_delete",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -2853,20 +4488,40 @@ fn request_surface(
     Ok(surface)
 }
 
-async fn state(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+fn query_observer(query: &HashMap<String, String>) -> bool {
+    query
+        .get("observer")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+async fn state(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     match request_surface(&headers, automata_core::Surface::Web, None) {
-        Ok(surface) => json_response(StatusCode::OK, &web.snapshot_for_surface(surface)),
+        Ok(surface) => json_response(
+            StatusCode::OK,
+            &web.snapshot_for_surface_with_observer(surface, query_observer(&query)),
+        ),
         Err((status, body)) => json_response(status, &body),
     }
 }
 
-async fn tui_state(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+async fn tui_state(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     match request_surface(
         &headers,
         automata_core::Surface::Tui,
         Some(automata_core::Surface::Tui),
     ) {
-        Ok(surface) => json_response(StatusCode::OK, &web.snapshot_for_surface(surface)),
+        Ok(surface) => json_response(
+            StatusCode::OK,
+            &web.snapshot_for_surface_with_observer(surface, query_observer(&query)),
+        ),
         Err((status, body)) => json_response(status, &body),
     }
 }
@@ -2894,37 +4549,53 @@ async fn tui_context(
     json_response(StatusCode::OK, &json!({"rounds": web.context_rounds()}))
 }
 
-async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+async fn events(
+    AxumState(web): AxumState<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let surface = match request_surface(&headers, automata_core::Surface::Web, None) {
         Ok(surface) => surface,
         Err((status, body)) => return json_response(status, &body),
     };
-    let initial = web.snapshot_for_surface(surface);
+    let observer = query_observer(&query);
+    let presence = web.connect_client(surface);
+    let initial = web.snapshot_for_surface_with_observer(surface, observer);
     let receiver = web.updates.subscribe();
     let stream = stream::unfold(
-        (Some(initial), receiver, web, surface),
-        |(initial, mut receiver, web, surface)| async move {
+        (Some(initial), receiver, web, surface, presence, observer),
+        |(initial, mut receiver, web, surface, presence, observer)| async move {
             if let Some(snapshot) = initial {
                 let data = snapshot.to_string();
                 return Some((
                     Ok::<Event, Infallible>(Event::default().data(data)),
-                    (None, receiver, web, surface),
+                    (None, receiver, web, surface, presence, observer),
                 ));
             }
             match receiver.recv().await {
                 Ok(mut snapshot) => {
                     web.attach_plugin_controls(&mut snapshot, surface);
+                    web.attach_presence(&mut snapshot);
+                    web.attach_notifications(&mut snapshot);
+                    web.attach_background(&mut snapshot);
+                    web.attach_delegation(&mut snapshot);
+                    web.attach_plugin_registry(&mut snapshot);
+                    web.attach_admin(&mut snapshot);
+                    web.attach_session_memory(&mut snapshot);
+                    if observer {
+                        crate::terminal::mark_observer(&mut snapshot);
+                    }
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
-                        (None, receiver, web, surface),
+                        (None, receiver, web, surface, presence, observer),
                     ))
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let snapshot = json!({"type": "lagged"});
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(snapshot.to_string())),
-                        (None, receiver, web, surface),
+                        (None, receiver, web, surface, presence, observer),
                     ))
                 }
                 Err(broadcast::error::RecvError::Closed) => None,
@@ -2936,11 +4607,2184 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
         .into_response()
 }
 
+async fn share_public(
+    AxumState(web): AxumState<WebState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    web.share_public_response(&token, wall_clock_ms(), false)
+}
+
+async fn share_state(
+    AxumState(web): AxumState<WebState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    web.share_public_response(&token, wall_clock_ms(), true)
+}
+
+impl WebState {
+    fn attach_presence(&self, snapshot: &mut Value) {
+        snapshot["presence"] = self.presence_snapshot();
+    }
+
+    fn presence_snapshot(&self) -> Value {
+        let clients = self
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let items: Vec<Value> = clients
+            .iter()
+            .map(|(id, client)| {
+                json!({
+                    "id": format!("client-{id}"),
+                    "surface": client.surface,
+                    "connected_at_ms": client.connected_at_ms,
+                })
+            })
+            .collect();
+        json!({"count": items.len(), "clients": items})
+    }
+
+    fn connect_client(&self, surface: automata_core::Surface) -> PresenceGuard {
+        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        self.presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                ClientPresence {
+                    surface: surface.as_str().to_owned(),
+                    connected_at_ms: wall_clock_ms(),
+                },
+            );
+        PresenceGuard {
+            web: self.clone(),
+            id,
+        }
+    }
+
+    fn claim_action(&self, key: &str, fingerprint: &str) -> ActionClaim {
+        let mut recent = self
+            .recent_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = recent.iter().find(|entry| entry.key == key) {
+            if existing.fingerprint != fingerprint {
+                return ActionClaim::Conflict;
+            }
+            return match &existing.response {
+                Some(response) => ActionClaim::Replay(response.clone()),
+                None => ActionClaim::InProgress,
+            };
+        }
+        recent.push_back(RecentAction {
+            key: key.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            response: None,
+        });
+        while recent.len() > 128 {
+            if recent.front().is_some_and(|entry| entry.response.is_some()) {
+                let _ = recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        ActionClaim::New
+    }
+
+    fn finish_action(&self, key: &str, response: &Value) {
+        let mut recent = self
+            .recent_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = recent.iter_mut().find(|entry| entry.key == key) {
+            entry.response = Some(response.clone());
+        }
+    }
+
+    fn abort_action(&self, key: &str) {
+        let mut recent = self
+            .recent_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recent.retain(|entry| entry.key != key);
+    }
+
+    fn share_workspace_path(&self) -> PathBuf {
+        if let Some(daemon) = &self.daemon {
+            return daemon.workspace().to_path_buf();
+        }
+        PathBuf::from(lock(&self.inner).workspace_path.clone())
+    }
+
+    fn append_share_audit(&self, share_id: &str, action: &str, outcome: &str, reason: &str) {
+        let path = self
+            .share_workspace_path()
+            .join(automata_core::WORKSPACE_MARKER)
+            .join("state")
+            .join("share-audit.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let line = format!(
+            "{}\n",
+            json!({
+                "ts_ms": wall_clock_ms(),
+                "action": action,
+                "share_id": share_id,
+                "outcome": outcome,
+                "reason": reason,
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    fn apply_share_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let now = wall_clock_ms();
+        match kind {
+            "share_create" => {
+                let ttl_seconds = action
+                    .get("ttl_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3600);
+                if ttl_seconds == 0 || ttl_seconds > 7 * 24 * 3600 {
+                    return Err(ActionError::new(
+                        "invalid_request",
+                        "ttl_seconds must be between 1 and 604800",
+                    ));
+                }
+                let redact = action
+                    .get("redact")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snapshot = self.snapshot_for_surface(surface);
+                let mut view = json!({
+                    "exported_at_ms": now,
+                    "session": snapshot.get("session").cloned().unwrap_or(Value::Null),
+                    "workspace": snapshot.get("workspace").cloned().unwrap_or(Value::Null),
+                    "status": snapshot.get("status").cloned().unwrap_or(Value::Null),
+                    "transcript": snapshot.get("transcript").cloned().unwrap_or(json!([])),
+                    "goal": snapshot.get("goal").cloned().unwrap_or(Value::Null),
+                    "context": snapshot.get("context").cloned().unwrap_or(Value::Null),
+                    "run": snapshot.get("run").cloned().unwrap_or(Value::Null),
+                });
+                let policy = automata_proto::archive::RedactionPolicy {
+                    redact_secrets: redact,
+                    include_attachments: false,
+                };
+                let redacted_fields = automata_proto::archive::redact_value(&mut view, &policy);
+                let token =
+                    random_hex(32).map_err(|error| ActionError::new("share_failed", error))?;
+                let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+                let id = format!("share_{}", &token_hash[..16]);
+                let expires_at_ms =
+                    now.saturating_add(i64::try_from(ttl_seconds * 1000).unwrap_or(i64::MAX));
+                let audit = json!({
+                    "ts_ms": now,
+                    "action": "create",
+                    "outcome": "ok",
+                    "reason": "created",
+                });
+                let record = ShareRecord {
+                    id: id.clone(),
+                    token_hash: token_hash.clone(),
+                    created_at_ms: now,
+                    expires_at_ms,
+                    revoked: false,
+                    views: 0,
+                    view,
+                    audit: vec![audit],
+                };
+                self.append_share_audit(&id, "create", "ok", "created");
+                self.shares
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(token_hash, record);
+                Ok(json!({
+                    "share": {
+                        "id": id,
+                        "token": token,
+                        "url": format!("/share/{token}"),
+                        "state_url": format!("/share/{token}/state"),
+                        "read_only": true,
+                        "redacted": redact,
+                        "redacted_fields": redacted_fields,
+                        "created_at_ms": now,
+                        "expires_at_ms": expires_at_ms,
+                    }
+                }))
+            }
+            "share_revoke" => {
+                let id = action
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "share id is required"))?;
+                let mut shares = self
+                    .shares
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(record) = shares.values_mut().find(|record| record.id == id) else {
+                    return Err(ActionError::new(
+                        "unknown_share",
+                        "that share does not exist",
+                    ));
+                };
+                record.revoked = true;
+                record.audit.push(json!({
+                    "ts_ms": now,
+                    "action": "revoke",
+                    "outcome": "ok",
+                    "reason": "revoked",
+                }));
+                let revoked_at_ms = now;
+                let share_id = record.id.clone();
+                drop(shares);
+                self.append_share_audit(&share_id, "revoke", "ok", "revoked");
+                Ok(json!({
+                    "share": {"id": id, "revoked": true, "revoked_at_ms": revoked_at_ms}
+                }))
+            }
+            "share_list" => {
+                let shares = self
+                    .shares
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let items: Vec<Value> = shares
+                    .values()
+                    .map(|record| {
+                        json!({
+                            "id": record.id,
+                            "created_at_ms": record.created_at_ms,
+                            "expires_at_ms": record.expires_at_ms,
+                            "expires_in_ms": record.expires_at_ms.saturating_sub(now).max(0),
+                            "expired": now >= record.expires_at_ms,
+                            "revoked": record.revoked,
+                            "views": record.views,
+                            "read_only": true,
+                            "audit": record.audit,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"shares": items}))
+            }
+            _ => Err(ActionError::new("unknown_action", "unknown share action")),
+        }
+    }
+
+    fn share_public_response(&self, token: &str, now: i64, json_mode: bool) -> Response {
+        let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+        let mut shares = self
+            .shares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = shares
+            .values_mut()
+            .find(|record| record.token_hash == token_hash)
+        else {
+            drop(shares);
+            self.append_share_audit("-", "view", "refused", "unknown_share");
+            return share_error_response(StatusCode::NOT_FOUND, json_mode, "unknown_share");
+        };
+        let share_id = record.id.clone();
+        if record.revoked {
+            record.audit.push(json!({
+                "ts_ms": now,
+                "action": "view",
+                "outcome": "refused",
+                "reason": "revoked",
+            }));
+            drop(shares);
+            self.append_share_audit(&share_id, "view", "refused", "revoked");
+            return share_error_response(StatusCode::GONE, json_mode, "share_revoked");
+        }
+        if now >= record.expires_at_ms {
+            record.audit.push(json!({
+                "ts_ms": now,
+                "action": "view",
+                "outcome": "refused",
+                "reason": "expired",
+            }));
+            drop(shares);
+            self.append_share_audit(&share_id, "view", "refused", "expired");
+            return share_error_response(StatusCode::GONE, json_mode, "share_expired");
+        }
+        record.views = record.views.saturating_add(1);
+        let views = record.views;
+        let expires_at_ms = record.expires_at_ms;
+        let view = record.view.clone();
+        record.audit.push(json!({
+            "ts_ms": now,
+            "action": "view",
+            "outcome": "ok",
+            "reason": "viewed",
+        }));
+        if record.audit.len() > 64 {
+            let drop = record.audit.len() - 64;
+            record.audit.drain(..drop);
+        }
+        drop(shares);
+        self.append_share_audit(&share_id, "view", "ok", "viewed");
+        if json_mode {
+            let body = json!({
+                "share": {
+                    "id": share_id,
+                    "read_only": true,
+                    "views": views,
+                    "expires_at_ms": expires_at_ms,
+                },
+                "view": view,
+            });
+            let mut response = (StatusCode::OK, body.to_string()).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            apply_share_security_headers(&mut response);
+            response
+        } else {
+            let html = render_share_html(&share_id, &view, views, expires_at_ms);
+            let mut response = (StatusCode::OK, html).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            apply_share_security_headers(&mut response);
+            response
+        }
+    }
+}
+
+fn share_error_response(status: StatusCode, json_mode: bool, code: &str) -> Response {
+    let mut response = if json_mode {
+        let mut response =
+            (status, json!({"error": code, "code": code}).to_string()).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        response
+    } else {
+        let html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Automata share unavailable</title></head><body><main><h1>Share unavailable</h1><p>{}</p></main></body></html>",
+            html_escape(code)
+        );
+        let mut response = (status, html).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response
+    };
+    apply_share_security_headers(&mut response);
+    response
+}
+
+fn apply_share_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    let _ = headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let _ = headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    let _ = headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    let _ = headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    let _ = headers.insert(
+        "X-Robots-Tag",
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    let _ = headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_share_html(share_id: &str, view: &Value, views: u64, expires_at_ms: i64) -> String {
+    let session = view.get("session").cloned().unwrap_or(Value::Null);
+    let title = session
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Shared session");
+    let status = view
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let goal = view
+        .get("goal")
+        .and_then(|goal| goal.get("objective"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut body = String::new();
+    body.push_str("<h1>");
+    body.push_str(&html_escape(title));
+    body.push_str("</h1><p class=\"meta\">Read-only shared session ");
+    body.push_str(&html_escape(
+        &session.get("id").and_then(Value::as_str).unwrap_or("-"),
+    ));
+    body.push_str(" &middot; status ");
+    body.push_str(&html_escape(status));
+    body.push_str(" &middot; views ");
+    body.push_str(&views.to_string());
+    body.push_str(" &middot; expires at ");
+    body.push_str(&expires_at_ms.to_string());
+    body.push_str(" ms UTC</p>");
+    if !goal.is_empty() {
+        body.push_str("<p class=\"goal\">Goal: ");
+        body.push_str(&html_escape(goal));
+        body.push_str("</p>");
+    }
+    body.push_str("<p class=\"notice\">This page is a read-only snapshot. It contains no approval, prompt or tool execution controls.</p>");
+    if let Some(blocks) = view.get("transcript").and_then(Value::as_array) {
+        for block in blocks {
+            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "user" | "say" | "closing" | "note" | "thought" => {
+                    let label = match kind {
+                        "user" => "You",
+                        "say" => "Assistant",
+                        "closing" => "Closing",
+                        "thought" => "Thought",
+                        _ => "Note",
+                    };
+                    let title = block.get("title").and_then(Value::as_str).unwrap_or("");
+                    let text = block
+                        .get("text")
+                        .or_else(|| block.get("summary"))
+                        .or_else(|| block.get("prose"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    body.push_str("<article class=\"block\"><h2>");
+                    body.push_str(label);
+                    if !title.is_empty() {
+                        body.push_str(": ");
+                        body.push_str(&html_escape(title));
+                    }
+                    body.push_str("</h2><pre>");
+                    body.push_str(&html_escape(text));
+                    body.push_str("</pre></article>");
+                }
+                "cell" => {
+                    let n = block.get("n").and_then(Value::as_u64).unwrap_or(0);
+                    let state = block.get("state").and_then(Value::as_str).unwrap_or("");
+                    let code = block.get("code").and_then(Value::as_str).unwrap_or("");
+                    let stdout = block.get("stdout").and_then(Value::as_str).unwrap_or("");
+                    let result = block.get("result").and_then(Value::as_str).unwrap_or("");
+                    body.push_str(&format!(
+                        "<article class=\"block\"><h2>Cell {n} ({})</h2><pre>{}</pre>",
+                        html_escape(state),
+                        html_escape(code)
+                    ));
+                    if !stdout.is_empty() {
+                        body.push_str("<pre>");
+                        body.push_str(&html_escape(stdout));
+                        body.push_str("</pre>");
+                    }
+                    if !result.is_empty() {
+                        body.push_str("<pre>=&gt; ");
+                        body.push_str(&html_escape(result));
+                        body.push_str("</pre>");
+                    }
+                    body.push_str("</article>");
+                }
+                "permission" => {
+                    let state = block.get("state").and_then(Value::as_str).unwrap_or("");
+                    let ask = block
+                        .get("ask")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Request");
+                    body.push_str("<article class=\"block\"><h2>Permission: ");
+                    body.push_str(&html_escape(state));
+                    body.push_str("</h2><p>");
+                    body.push_str(&html_escape(ask));
+                    body.push_str(
+                        "</p><p>No action is available from this read-only share.</p></article>",
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>Automata shared session</title></head><body><main data-share-id=\"{}\" data-read-only=\"true\">{}</main></body></html>",
+        html_escape(share_id),
+        body
+    )
+}
+
+fn wall_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn random_hex(bytes: usize) -> Result<String, String> {
+    let mut raw = vec![0u8; bytes];
+    getrandom::fill(&mut raw).map_err(|error| format!("cannot read OS randomness: {error}"))?;
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in raw {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+impl WebState {
+    fn attach_notifications(&self, snapshot: &mut Value) {
+        snapshot["notifications"] = self.notifications_snapshot();
+    }
+
+    fn notifications_snapshot(&self) -> Value {
+        self.notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+    }
+
+    fn notification_base_url(&self) -> String {
+        self.url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| String::from("http://127.0.0.1:8787"))
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
+    fn dispatch_notification_event(
+        &self,
+        kind: EventKind,
+        severity: Severity,
+        summary: &str,
+    ) -> DispatchReport {
+        let snapshot = self.snapshot_for_surface(automata_core::Surface::Web);
+        let session = snapshot
+            .get("session")
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let title = snapshot
+            .get("session")
+            .and_then(|value| value.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("Automata session")
+            .to_owned();
+        let deep_link = format!("{}/?session={session}", self.notification_base_url());
+        let event = NotificationEvent::new(
+            kind,
+            severity,
+            session,
+            title,
+            summary,
+            deep_link,
+            notify_now_ms(),
+        );
+        self.notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dispatch(&event)
+    }
+
+    fn maybe_dispatch_from_snapshot(&self, action_kind: &str, snapshot: &Value) {
+        let status = snapshot
+            .get("status")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                snapshot
+                    .get("session")
+                    .and_then(|session| session.get("status"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let event = match (action_kind, status) {
+            ("submit", "permission") => Some((
+                EventKind::PermissionAsked,
+                Severity::Warn,
+                "permission requested",
+            )),
+            ("submit", "complete") => Some((EventKind::TurnDone, Severity::Info, "turn completed")),
+            ("submit", "error") => Some((EventKind::TurnError, Severity::Error, "turn failed")),
+            ("permission_answer", "complete") => {
+                Some((EventKind::TurnDone, Severity::Info, "turn completed"))
+            }
+            ("permission_answer", "error") => {
+                Some((EventKind::TurnError, Severity::Error, "turn failed"))
+            }
+            _ => None,
+        };
+        if let Some((kind, severity, summary)) = event {
+            let _ = self.dispatch_notification_event(kind, severity, summary);
+        }
+    }
+
+    fn notification_response(
+        &self,
+        surface: automata_core::Surface,
+        report: Option<&DispatchReport>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        if let Some(report) = report {
+            snapshot["notification_report"] = json!(report);
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_notification_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "notification_settings" => {
+                let mut center = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(settings_value) = action.get("settings") {
+                    let settings: NotificationSettings =
+                        serde_json::from_value(settings_value.clone()).map_err(|error| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("notification settings: {error}"),
+                            )
+                        })?;
+                    center
+                        .update_settings(settings)
+                        .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                } else if let Some(enabled) = action.get("enabled") {
+                    let enabled = enabled.as_bool().ok_or_else(|| {
+                        ActionError::new("invalid_request", "enabled must be a boolean")
+                    })?;
+                    let mut settings = center.dispatcher.settings().clone();
+                    settings.enabled = enabled;
+                    center
+                        .update_settings(settings)
+                        .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                } else if let Some(value) = action.get("quiet_hours") {
+                    let mut settings = center.dispatcher.settings().clone();
+                    settings.quiet_hours = if value.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value(value.clone()).map_err(|error| {
+                            ActionError::new("invalid_request", format!("quiet_hours: {error}"))
+                        })?)
+                    };
+                    center
+                        .update_settings(settings)
+                        .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                }
+                drop(center);
+                self.notification_response(surface, None)
+            }
+            "notification_quiet" => {
+                let mut center = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut settings = center.dispatcher.settings().clone();
+                let clear = action
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || action.get("start_hour").is_some_and(Value::is_null)
+                    || action.get("end_hour").is_some_and(Value::is_null);
+                if clear {
+                    settings.quiet_hours = None;
+                } else {
+                    let start = action
+                        .get("start_hour")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u8::try_from(value).ok())
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "start_hour 0..23 is required")
+                        })?;
+                    let end = action
+                        .get("end_hour")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u8::try_from(value).ok())
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "end_hour 0..23 is required")
+                        })?;
+                    settings.quiet_hours = Some(automata_net::notify::QuietHours {
+                        start_hour: start,
+                        end_hour: end,
+                    });
+                }
+                center
+                    .update_settings(settings)
+                    .map_err(|error| ActionError::new(error.code(), error.to_string()))?;
+                drop(center);
+                self.notification_response(surface, None)
+            }
+            "notification_test" => {
+                let snapshot = self.snapshot_for_surface(surface);
+                let session = action
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        snapshot
+                            .get("session")
+                            .and_then(|value| value.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| String::from("test"));
+                let title = action
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Test notification")
+                    .to_owned();
+                let summary = action
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("synthetic notification test")
+                    .to_owned();
+                let event_kind = match action.get("event") {
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("event: {error}"))
+                    })?,
+                    None => EventKind::Test,
+                };
+                let severity = match action.get("severity") {
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("severity: {error}"))
+                    })?,
+                    None => Severity::Info,
+                };
+                let base = self.notification_base_url();
+                let event = NotificationEvent::new(
+                    event_kind,
+                    severity,
+                    session.clone(),
+                    title,
+                    summary,
+                    format!("{base}/?session={session}"),
+                    notify_now_ms(),
+                );
+                let report = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dispatch(&event);
+                self.notification_response(surface, Some(&report))
+            }
+            "notification_audit" => self.notification_response(surface, None),
+            _ => Err(ActionError::new(
+                "unknown_action",
+                "unknown notification action",
+            )),
+        }
+    }
+}
+fn admin_action_string(action: &Value, key: &str) -> Result<String, ActionError> {
+    action
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ActionError::new("invalid_request", format!("{key} is required")))
+}
+
+fn admin_action_error(error: impl std::fmt::Display) -> ActionError {
+    ActionError::new("admin_error", error.to_string())
+}
+
+fn admin_not_bootstrapped() -> AdminIdentityError {
+    AdminIdentityError::InvalidIdentity(String::from("organization is not bootstrapped"))
+}
+
+fn manager_index_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".automata/registry/index.json")
+}
+
+fn open_background_manager(workspace: &Path) -> BackgroundManager {
+    BackgroundManager::open(workspace).unwrap_or_else(|_| {
+        BackgroundManager::open(std::env::temp_dir())
+            .unwrap_or_else(|_| unreachable!("temporary background state opens"))
+    })
+}
+
+impl WebState {
+    fn attach_background(&self, snapshot: &mut Value) {
+        snapshot["background"] = self.background_snapshot();
+    }
+
+    fn registry_workspace_root(&self) -> PathBuf {
+        if let Some(daemon) = &self.daemon {
+            daemon.workspace().to_path_buf()
+        } else {
+            PathBuf::from(lock(&self.inner).workspace_path.clone())
+        }
+    }
+
+    fn registry_manager(&self) -> (PathBuf, RegistryManager) {
+        let root = self.registry_workspace_root();
+        let base = root.join(".automata/registry");
+        let manager = RegistryManager::new(
+            &root,
+            base.join("index.json"),
+            base.join("plugin-trust.toml"),
+        );
+        (root, manager)
+    }
+
+    fn attach_plugin_registry(&self, snapshot: &mut Value) {
+        snapshot["plugin_registry"] = self.plugin_registry_snapshot();
+    }
+
+    fn plugin_registry_snapshot(&self) -> Value {
+        let (_root, manager) = self.registry_manager();
+        let (state, state_error) = match manager.state() {
+            Ok(state) => (state, None),
+            Err(error) => (RegistryState::default(), Some(error.to_string())),
+        };
+        let (packages, index_error) =
+            match RegistryIndex::load(&manager_index_path(&self.registry_workspace_root())) {
+                Ok(index) => {
+                    let packages: Vec<Value> = index
+                        .packages
+                        .iter()
+                        .map(|package| {
+                            json!({
+                                "name": package.name,
+                                "publisher": package.publisher,
+                                "description": package.description,
+                                "docs": package.docs,
+                                "screenshots": package.screenshots,
+                                "capabilities": package.capabilities,
+                                "compatibility": package.compatibility,
+                                "versions": package.versions.iter().map(|version| json!({
+                                    "version": version.version,
+                                    "digest": version.digest,
+                                    "artifact": version.artifact,
+                                    "manifest_version": version.manifest_version,
+                                    "schema_version": version.schema_version,
+                                    "yanked": version.yanked,
+                                    "revoked": version.revoked,
+                                })).collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect();
+                    (packages, None)
+                }
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+        json!({
+            "state": state,
+            "state_error": state_error,
+            "index_path": ".automata/registry/index.json",
+            "trust_path": ".automata/registry/plugin-trust.toml",
+            "packages": packages,
+            "index_error": index_error,
+        })
+    }
+
+    fn apply_plugin_registry_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).ok_or_else(|| {
+            ActionError::new("invalid_request", "registry action type is required")
+        })?;
+        let (_root, manager) = self.registry_manager();
+        if kind == "plugin_registry_state" {
+            let mut snapshot = if self.daemon.is_some() {
+                self.snapshot_for_surface(surface)
+            } else {
+                let mut snapshot = self.commit();
+                self.attach_plugin_controls(&mut snapshot, surface);
+                snapshot
+            };
+            snapshot["plugin_registry"] = self.plugin_registry_snapshot();
+            return Ok(snapshot);
+        }
+        let package = action
+            .get("package")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ActionError::new("invalid_request", "package is required"))?;
+        let options = RegistryOptions {
+            version: action.get("version").and_then(Value::as_str),
+            host_version: action
+                .get("host_version")
+                .and_then(Value::as_str)
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+            manifest_version: action
+                .get("manifest_version")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(2),
+            schema_version: action
+                .get("schema_version")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(1),
+        };
+        let preview = action
+            .get("preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let change = match kind {
+            "plugin_registry_preview" => manager.preview(package, options),
+            "plugin_registry_install" if preview => manager.preview(package, options),
+            "plugin_registry_install" => manager.install(package, options),
+            "plugin_registry_update" if preview => manager.preview(package, options),
+            "plugin_registry_update" => manager.update(package, options),
+            "plugin_registry_disable" => manager.disable(package),
+            "plugin_registry_enable" => manager.enable(package),
+            "plugin_registry_rollback" => manager.rollback(package, options),
+            _ => {
+                return Err(ActionError::new(
+                    "unknown_action",
+                    format!("unknown plugin registry action {kind}"),
+                ));
+            }
+        }
+        .map_err(|error| ActionError::new("plugin_registry_error", error.to_string()))?;
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["plugin_registry"] = self.plugin_registry_snapshot();
+        snapshot["plugin_registry_change"] = json!({
+            "action": change.action,
+            "package": change.package,
+            "from_version": change.from_version,
+            "to_version": change.to_version,
+            "digest": change.digest,
+            "manifest_name": change.manifest_name,
+            "capabilities": change.capabilities,
+            "preview": change.preview,
+        });
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn admin_store(&self) -> AdminStore {
+        AdminStore::new(&self.registry_workspace_root())
+    }
+
+    fn attach_admin(&self, snapshot: &mut Value) {
+        snapshot["admin"] = self.admin_snapshot();
+    }
+
+    fn admin_snapshot(&self) -> Value {
+        let store = self.admin_store();
+        match store.load() {
+            Ok(state) => json!({
+                "bootstrapped": state.organization.is_some(),
+                "state": state,
+            }),
+            Err(error) => json!({
+                "bootstrapped": false,
+                "state_error": error.to_string(),
+            }),
+        }
+    }
+
+    fn admin_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["admin"] = self.admin_snapshot();
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_admin_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ActionError::new("invalid_request", "admin action type is required"))?;
+        let store = self.admin_store();
+        let now_ms = action
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(automata_plugins::automation::current_unix_ms);
+        match kind {
+            "admin_state" => {
+                let state = store.load().map_err(admin_action_error)?;
+                if let Some(organization) = &state.organization {
+                    let actor = admin_action_string(action, "actor")?;
+                    organization
+                        .authorize(
+                            AdminActor::User(&actor),
+                            None,
+                            AdminPermission::Read,
+                            now_ms,
+                        )
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, Some(("admin_result", json!({"state": state}))))
+            }
+            "admin_bootstrap" => {
+                let org_id = admin_action_string(action, "org_id")?;
+                let name = admin_action_string(action, "name")?;
+                let owner = admin_action_string(action, "owner")?;
+                let provider = match action.get("provider") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        serde_json::from_value::<OidcProvider>(value.clone())
+                            .map_err(admin_action_error)?,
+                    ),
+                };
+                let state = store
+                    .bootstrap(&org_id, &name, &owner, provider)
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, Some(("admin_result", json!({"state": state}))))
+            }
+            "admin_configure_oidc" => {
+                let actor = admin_action_string(action, "actor")?;
+                let provider_value = action
+                    .get("provider")
+                    .ok_or_else(|| ActionError::new("invalid_request", "provider is required"))?;
+                let provider = serde_json::from_value::<OidcProvider>(provider_value.clone())
+                    .map_err(admin_action_error)?;
+                let mut state = store.load().map_err(admin_action_error)?;
+                let organization = state
+                    .organization
+                    .as_ref()
+                    .ok_or_else(|| admin_action_error("organization is not bootstrapped"))?;
+                organization
+                    .authorize(
+                        AdminActor::User(&actor),
+                        None,
+                        AdminPermission::ManagePolicy,
+                        now_ms,
+                    )
+                    .map_err(admin_action_error)?;
+                state.oidc_provider = Some(provider);
+                store.save(&state).map_err(admin_action_error)?;
+                self.admin_response(surface, Some(("admin_result", json!({"state": state}))))
+            }
+            "admin_member_add" | "admin_member_role" | "admin_member_remove" => {
+                let actor = admin_action_string(action, "actor")?;
+                let user_id = admin_action_string(action, "user_id")?;
+                let role = if kind == "admin_member_remove" {
+                    None
+                } else {
+                    let value = admin_action_string(action, "role")?;
+                    Some(AdminRole::parse(&value).map_err(admin_action_error)?)
+                };
+                store
+                    .update(|state| {
+                        let organization = state
+                            .organization
+                            .as_mut()
+                            .ok_or_else(admin_not_bootstrapped)?;
+                        match kind {
+                            "admin_member_add" => organization.add_member(
+                                &actor,
+                                &user_id,
+                                role.unwrap_or(AdminRole::Member),
+                                now_ms,
+                            ),
+                            "admin_member_role" => organization.set_member_role(
+                                &actor,
+                                &user_id,
+                                role.unwrap_or(AdminRole::Member),
+                                now_ms,
+                            ),
+                            _ => organization.remove_member(&actor, &user_id, now_ms),
+                        }
+                    })
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, None)
+            }
+            "admin_workspace_create" | "admin_workspace_role" => {
+                let actor = admin_action_string(action, "actor")?;
+                let workspace = admin_action_string(action, "workspace")?;
+                if kind == "admin_workspace_create" {
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization.create_workspace(&actor, &workspace, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                } else {
+                    let user_id = admin_action_string(action, "user_id")?;
+                    let role_value = admin_action_string(action, "role")?;
+                    let role = AdminRole::parse(&role_value).map_err(admin_action_error)?;
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization
+                                .set_workspace_role(&actor, &workspace, &user_id, role, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, None)
+            }
+            "admin_service_account_create" | "admin_service_account_revoke" => {
+                let actor = admin_action_string(action, "actor")?;
+                let account = action
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .or_else(|| action.get("id").and_then(Value::as_str))
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "account is required"))?
+                    .to_owned();
+                if kind == "admin_service_account_revoke" {
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization.revoke_service_account(&actor, &account, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                } else {
+                    let role_value = admin_action_string(action, "role")?;
+                    let role = AdminRole::parse(&role_value).map_err(admin_action_error)?;
+                    let expires = action.get("expires_at_ms").and_then(Value::as_u64);
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization
+                                .create_service_account(&actor, &account, role, expires, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, None)
+            }
+            "admin_scim_group_set" => {
+                let actor = admin_action_string(action, "actor")?;
+                let group = admin_action_string(action, "group")?;
+                let display_name = action
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&group)
+                    .to_owned();
+                let role_value = admin_action_string(action, "role")?;
+                let role = AdminRole::parse(&role_value).map_err(admin_action_error)?;
+                store
+                    .update(|state| {
+                        let organization = state
+                            .organization
+                            .as_mut()
+                            .ok_or_else(admin_not_bootstrapped)?;
+                        organization.set_scim_group(&actor, &group, &display_name, role, now_ms)
+                    })
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, None)
+            }
+            "admin_scim_user_sync" => {
+                let actor = admin_action_string(action, "actor")?;
+                let user_value = action
+                    .get("user")
+                    .ok_or_else(|| ActionError::new("invalid_request", "user is required"))?;
+                let user = serde_json::from_value::<ScimUser>(user_value.clone())
+                    .map_err(admin_action_error)?;
+                store
+                    .update(|state| {
+                        let organization = state
+                            .organization
+                            .as_mut()
+                            .ok_or_else(admin_not_bootstrapped)?;
+                        organization.sync_scim_user(&actor, &user, now_ms)
+                    })
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, None)
+            }
+            "admin_oidc_login" => {
+                let actor = admin_action_string(action, "actor")?;
+                let claims_value = action
+                    .get("claims")
+                    .ok_or_else(|| ActionError::new("invalid_request", "claims is required"))?;
+                let claims = serde_json::from_value::<OidcClaims>(claims_value.clone())
+                    .map_err(admin_action_error)?;
+                let user = store
+                    .oidc_login(&actor, &claims, now_ms)
+                    .map_err(admin_action_error)?;
+                self.admin_response(surface, Some(("admin_login", json!(user))))
+            }
+            "admin_authorize" => {
+                let state = store.load().map_err(admin_action_error)?;
+                let organization = state
+                    .organization
+                    .as_ref()
+                    .ok_or_else(|| admin_action_error("organization is not bootstrapped"))?;
+                let account = action.get("account").and_then(Value::as_str);
+                let actor_id = if let Some(account) = account {
+                    account.to_owned()
+                } else {
+                    admin_action_string(action, "actor")?
+                };
+                let actor = if account.is_some() {
+                    AdminActor::ServiceAccount(&actor_id)
+                } else {
+                    AdminActor::User(&actor_id)
+                };
+                let workspace = action.get("workspace").and_then(Value::as_str);
+                let permission_value = action
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "permission is required"))?;
+                let permission = serde_json::from_value::<AdminPermission>(Value::String(
+                    permission_value.to_owned(),
+                ))
+                .map_err(admin_action_error)?;
+                let role = organization
+                    .authorize(actor, workspace, permission, now_ms)
+                    .map_err(admin_action_error)?;
+                self.admin_response(
+                    surface,
+                    Some((
+                        "admin_authorization",
+                        json!({"allowed": true, "role": role.as_str(), "permission": permission.as_str()}),
+                    )),
+                )
+            }
+            "admin_break_glass_issue" | "admin_break_glass_redeem" => {
+                if kind == "admin_break_glass_issue" {
+                    let actor = admin_action_string(action, "actor")?;
+                    let grant = admin_action_string(action, "grant_id")?;
+                    let user_id = admin_action_string(action, "user_id")?;
+                    let expires = action
+                        .get("expires_at_ms")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            ActionError::new("invalid_request", "expires_at_ms is required")
+                        })?;
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization
+                                .issue_break_glass(&actor, &grant, &user_id, expires, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                } else {
+                    let grant = admin_action_string(action, "grant_id")?;
+                    let user_id = admin_action_string(action, "user_id")?;
+                    store
+                        .update(|state| {
+                            let organization = state
+                                .organization
+                                .as_mut()
+                                .ok_or_else(admin_not_bootstrapped)?;
+                            organization.redeem_break_glass(&grant, &user_id, now_ms)
+                        })
+                        .map_err(admin_action_error)?;
+                }
+                self.admin_response(surface, None)
+            }
+            other => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown admin action {other}"),
+            )),
+        }
+    }
+
+    fn search_service(&self) -> SearchService {
+        SearchService::new(&self.registry_workspace_root())
+    }
+
+    fn memory_service(&self) -> MemoryService {
+        MemoryService::new(&self.registry_workspace_root())
+    }
+
+    fn session_search_snapshot(&self) -> Value {
+        let service = self.search_service();
+        match service.load_index() {
+            Ok(index) => json!({
+                "workspace": service.workspace(),
+                "documents": index.len(),
+            }),
+            Err(error) => json!({
+                "workspace": service.workspace(),
+                "error": error,
+            }),
+        }
+    }
+
+    fn memory_snapshot(&self) -> Value {
+        match self.memory_service().load() {
+            Ok(state) => json!(state),
+            Err(error) => json!({"state_error": error}),
+        }
+    }
+
+    fn attach_session_memory(&self, snapshot: &mut Value) {
+        snapshot["session_search"] = self.session_search_snapshot();
+        snapshot["memory"] = self.memory_snapshot();
+    }
+
+    fn session_memory_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["session_search"] = self.session_search_snapshot();
+        snapshot["memory"] = self.memory_snapshot();
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_session_memory_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ActionError::new("invalid_request", "action type is required"))?;
+        let now_ms = action
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(automata_plugins::automation::current_unix_ms);
+        match kind {
+            "session_search_rebuild" => {
+                let service = self.search_service();
+                let index = service.backfill().map_err(admin_action_error)?;
+                self.session_memory_response(
+                    surface,
+                    Some((
+                        "session_search_rebuilt",
+                        json!({"workspace": service.workspace(), "documents": index.len()}),
+                    )),
+                )
+            }
+            "session_search" => {
+                let query = action
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "query is required"))?;
+                let service = self.search_service();
+                let rebuild = action
+                    .get("rebuild")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut index = if rebuild || !service.index_path().is_file() {
+                    service.backfill().map_err(admin_action_error)?
+                } else {
+                    service.load_index().map_err(admin_action_error)?
+                };
+                if let Some(days) = action.get("retention_days").and_then(Value::as_u64) {
+                    let cutoff = now_ms.saturating_sub(days.saturating_mul(86_400_000));
+                    let removed = index.prune_before(cutoff);
+                    service.save_index(&index).map_err(admin_action_error)?;
+                    let _ = removed;
+                }
+                let mut filter = SearchFilter::for_workspace(service.workspace());
+                filter.session_id = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                filter.tool = action
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                filter.status = action
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                filter.date_from_ms = action.get("from_ms").and_then(Value::as_u64);
+                filter.date_to_ms = action.get("to_ms").and_then(Value::as_u64);
+                filter.limit = action
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(20);
+                filter.include_archived = action
+                    .get("include_archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                filter.include_deleted = action
+                    .get("include_deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                filter.include_redacted = action
+                    .get("include_redacted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let hits = index.search(query, &filter);
+                self.session_memory_response(surface, Some(("session_search_hits", json!(hits))))
+            }
+            "memory_state" => {
+                let state = self.memory_service().load().map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory", json!(state))))
+            }
+            "memory_configure" => {
+                let enabled = action
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| ActionError::new("invalid_request", "enabled is required"))?;
+                let scopes = match action.get("allowed_scopes") {
+                    Some(value) => Some(
+                        serde_json::from_value::<Vec<MemoryScope>>(value.clone())
+                            .map_err(admin_action_error)?
+                            .into_iter()
+                            .collect(),
+                    ),
+                    None => None,
+                };
+                let state = self
+                    .memory_service()
+                    .configure(enabled, scopes)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory", json!(state))))
+            }
+            "memory_remember" => {
+                let id = admin_action_string(action, "id")?;
+                let text = admin_action_string(action, "text")?;
+                let scope = match action.get("scope") {
+                    Some(value) => serde_json::from_value::<MemoryScope>(value.clone())
+                        .map_err(admin_action_error)?,
+                    None => MemoryScope::Workspace,
+                };
+                let root_workspace = self.registry_workspace_root().display().to_string();
+                let workspace = action
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| root_workspace.clone());
+                let workspace_binding = match scope {
+                    MemoryScope::Global => None,
+                    MemoryScope::Session | MemoryScope::Workspace => Some(workspace.clone()),
+                };
+                let session_id = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let session_binding = match scope {
+                    MemoryScope::Session => {
+                        Some(session_id.clone().unwrap_or_else(|| String::from("web")))
+                    }
+                    _ => None,
+                };
+                let tags = action
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let provenance = if let Some(value) = action.get("provenance") {
+                    serde_json::from_value::<MemoryProvenance>(value.clone())
+                        .map_err(admin_action_error)?
+                } else {
+                    MemoryProvenance {
+                        session_id: session_id.unwrap_or_else(|| String::from("web")),
+                        seq: action.get("seq").and_then(Value::as_u64).unwrap_or(1),
+                        created_at_ms: action
+                            .get("created_at_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(now_ms),
+                        confidence: action
+                            .get("confidence")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u8::try_from(value).ok())
+                            .unwrap_or(80),
+                    }
+                };
+                let entry = MemoryEntry {
+                    id,
+                    scope,
+                    workspace: workspace_binding,
+                    session_id: session_binding,
+                    text,
+                    tags,
+                    provenance,
+                    redacted: false,
+                };
+                let changed = self
+                    .memory_service()
+                    .remember(entry, now_ms)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_changed", json!(changed))))
+            }
+            "memory_retrieve" => {
+                let query = action
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "query is required"))?;
+                let root_workspace = self.registry_workspace_root().display().to_string();
+                let workspace = action
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&root_workspace);
+                let session = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("web");
+                let hits = self
+                    .memory_service()
+                    .retrieve(query, workspace, session, now_ms)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_matches", json!(hits))))
+            }
+            "memory_clear" => {
+                let scope_value = action
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "scope is required"))?;
+                let scope =
+                    serde_json::from_value::<MemoryScope>(Value::String(scope_value.to_owned()))
+                        .map_err(admin_action_error)?;
+                let root_workspace = self.registry_workspace_root().display().to_string();
+                let workspace = if scope == MemoryScope::Workspace {
+                    Some(
+                        action
+                            .get("workspace")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&root_workspace),
+                    )
+                } else {
+                    action.get("workspace").and_then(Value::as_str)
+                };
+                let session = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str);
+                let removed = self
+                    .memory_service()
+                    .clear(scope, workspace, session)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_removed", json!(removed))))
+            }
+            "memory_delete" => {
+                let id = admin_action_string(action, "id")?;
+                let removed = self
+                    .memory_service()
+                    .delete(&id)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_removed", json!(removed))))
+            }
+            other => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown session/memory action {other}"),
+            )),
+        }
+    }
+
+    fn background_snapshot(&self) -> Value {
+        let mut manager = self
+            .background
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limits = manager.limits().clone();
+        let tasks = manager.list().unwrap_or_default();
+        json!({"limits": limits, "tasks": tasks})
+    }
+
+    fn background_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_background_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = || -> Result<String, ActionError> {
+            action
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ActionError::new("invalid_request", "id is required"))
+        };
+        let mut manager = self
+            .background
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kind {
+            "background_limits" => {
+                let mut limits = manager.limits().clone();
+                let apply = |key: &str, slot: &mut u64| -> Result<(), ActionError> {
+                    if let Some(value) = action.get(key) {
+                        *slot = value.as_u64().ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("{key} must be a non-negative integer"),
+                            )
+                        })?;
+                    }
+                    Ok(())
+                };
+                let mut concurrency = u64::from(limits.max_concurrency);
+                apply("max_concurrency", &mut concurrency)?;
+                limits.max_concurrency = u32::try_from(concurrency).map_err(|_| {
+                    ActionError::new("invalid_request", "max_concurrency is out of range")
+                })?;
+                let mut depth = u64::from(limits.max_depth);
+                apply("max_depth", &mut depth)?;
+                limits.max_depth = u32::try_from(depth).map_err(|_| {
+                    ActionError::new("invalid_request", "max_depth is out of range")
+                })?;
+                let mut capacity = limits.queue_capacity as u64;
+                apply("queue_capacity", &mut capacity)?;
+                limits.queue_capacity = usize::try_from(capacity).map_err(|_| {
+                    ActionError::new("invalid_request", "queue_capacity is out of range")
+                })?;
+                let mut rate = u64::from(limits.rate_limit_per_minute);
+                apply("rate_limit_per_minute", &mut rate)?;
+                limits.rate_limit_per_minute = u32::try_from(rate).map_err(|_| {
+                    ActionError::new("invalid_request", "rate_limit_per_minute is out of range")
+                })?;
+                apply("budget_tokens_total", &mut limits.budget_tokens_total)?;
+                apply("budget_tokens_per_task", &mut limits.budget_tokens_per_task)?;
+                manager
+                    .set_limits(limits)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, None)
+            }
+            "background_start" => {
+                let spec: BackgroundTaskSpec =
+                    serde_json::from_value(action.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("background task: {error}"))
+                    })?;
+                let task = manager
+                    .start(spec)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_list" => {
+                drop(manager);
+                self.background_response(surface, None)
+            }
+            "background_status" => {
+                let task = manager
+                    .task(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_logs" => {
+                let tail = action
+                    .get("tail")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(8000);
+                let logs = manager
+                    .logs(&id()?, tail)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_logs", logs)))
+            }
+            "background_pause" => {
+                let task = manager
+                    .pause(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_resume" => {
+                let task = manager
+                    .resume(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_cancel" => {
+                let task = manager
+                    .cancel(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_steer" => {
+                let message = action
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "message is required"))?;
+                let task = manager
+                    .steer(&id()?, message)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_fork" => {
+                let task = manager
+                    .fork(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_diff" => {
+                let diff = manager
+                    .diff(&id()?)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_diff", diff)))
+            }
+            "background_cleanup" => {
+                let force = action
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let task = manager
+                    .cleanup(&id()?, force)
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_task", json!(task))))
+            }
+            "background_recover" => {
+                let report = manager
+                    .recover()
+                    .map_err(|error| ActionError::new("background_error", error))?;
+                drop(manager);
+                self.background_response(surface, Some(("background_recovery", json!(report))))
+            }
+            _ => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown background action `{kind}`"),
+            )),
+        }
+    }
+}
+
+fn open_delegation_manager(workspace: &Path) -> DelegationManager {
+    DelegationManager::open(workspace).unwrap_or_else(|_| {
+        DelegationManager::open(std::env::temp_dir())
+            .unwrap_or_else(|_| unreachable!("temporary delegation state opens"))
+    })
+}
+
+impl WebState {
+    fn attach_delegation(&self, snapshot: &mut Value) {
+        let mut manager = self
+            .delegation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut delegation = manager.snapshot().unwrap_or_else(|_| {
+            json!({
+                "limits": manager.limits(),
+                "runs": [],
+                "subagents": [],
+            })
+        });
+        delegation["workflows"] = json!(manager.workflow_runs().unwrap_or_default());
+        delegation["message_policy"] = json!(manager.message_policy().unwrap_or_default());
+        delegation["message_audit"] = json!(manager.message_audit(20).unwrap_or_default());
+        let rows = delegation
+            .get("subagents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(existing) = snapshot.get_mut("subagents").and_then(Value::as_array_mut) {
+            for row in rows {
+                let id = row.get("id").cloned();
+                let present = id
+                    .as_ref()
+                    .is_some_and(|id| existing.iter().any(|item| item.get("id") == Some(id)));
+                if !present {
+                    existing.push(row);
+                }
+            }
+        } else {
+            snapshot["subagents"] = json!(rows);
+        }
+        snapshot["delegation"] = delegation;
+    }
+
+    fn delegation_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_delegation_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = || -> Result<String, ActionError> {
+            action
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ActionError::new("invalid_request", "id is required"))
+        };
+        let mut manager = self
+            .delegation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kind {
+            "delegation_limits" => {
+                let mut limits = manager.limits().clone();
+                let read_u64 = |key: &str, current: u64| -> Result<u64, ActionError> {
+                    match action.get(key) {
+                        Some(value) => value.as_u64().ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("{key} must be a non-negative integer"),
+                            )
+                        }),
+                        None => Ok(current),
+                    }
+                };
+                limits.max_concurrent = u32::try_from(read_u64(
+                    "max_concurrent",
+                    u64::from(limits.max_concurrent),
+                )?)
+                .map_err(|_| {
+                    ActionError::new("invalid_request", "max_concurrent is out of range")
+                })?;
+                limits.max_depth =
+                    u32::try_from(read_u64("max_depth", u64::from(limits.max_depth))?).map_err(
+                        |_| ActionError::new("invalid_request", "max_depth is out of range"),
+                    )?;
+                limits.max_children_per_parent = u32::try_from(read_u64(
+                    "max_children_per_parent",
+                    u64::from(limits.max_children_per_parent),
+                )?)
+                .map_err(|_| {
+                    ActionError::new("invalid_request", "max_children_per_parent is out of range")
+                })?;
+                limits.budget_tokens_total =
+                    read_u64("budget_tokens_total", limits.budget_tokens_total)?;
+                limits.budget_tokens_per_run =
+                    read_u64("budget_tokens_per_run", limits.budget_tokens_per_run)?;
+                limits.max_duration_ms = read_u64("max_duration_ms", limits.max_duration_ms)?;
+                manager
+                    .set_limits(limits)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, None)
+            }
+            "delegation_start" => {
+                let spec: SubagentSpec =
+                    serde_json::from_value(action.clone()).map_err(|error| {
+                        ActionError::new("invalid_request", format!("subagent: {error}"))
+                    })?;
+                let run = manager
+                    .start(spec)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_run", json!(run))))
+            }
+            "delegation_list" => {
+                drop(manager);
+                self.delegation_response(surface, None)
+            }
+            "delegation_status" => {
+                let run = manager
+                    .task(&id()?)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_run", json!(run))))
+            }
+            "delegation_trace" => {
+                let trace = manager
+                    .trace(&id()?)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_trace", json!(trace))))
+            }
+            "delegation_cancel" | "stop_subagent" => {
+                let run = manager
+                    .cancel(&id()?)
+                    .map_err(|error| ActionError::new("delegation_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("delegation_run", json!(run))))
+            }
+            "message_policy" => {
+                let mut policy = manager
+                    .message_policy()
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                if let Some(value) = action.get("allow_cross_session") {
+                    policy.allow_cross_session = value.as_bool().ok_or_else(|| {
+                        ActionError::new("invalid_request", "allow_cross_session must be boolean")
+                    })?;
+                }
+                if let Some(value) = action.get("allowed_sessions") {
+                    let sessions: Vec<String> =
+                        serde_json::from_value(value.clone()).map_err(|error| {
+                            ActionError::new(
+                                "invalid_request",
+                                format!("allowed_sessions: {error}"),
+                            )
+                        })?;
+                    policy.allowed_sessions = sessions;
+                }
+                if let Some(value) = action.get("max_messages_per_minute") {
+                    policy.max_messages_per_minute =
+                        u32::try_from(value.as_u64().ok_or_else(|| {
+                            ActionError::new(
+                                "invalid_request",
+                                "max_messages_per_minute must be a non-negative integer",
+                            )
+                        })?)
+                        .map_err(|_| {
+                            ActionError::new(
+                                "invalid_request",
+                                "max_messages_per_minute is out of range",
+                            )
+                        })?;
+                }
+                if let Some(value) = action.get("max_body_chars") {
+                    policy.max_body_chars = u32::try_from(value.as_u64().ok_or_else(|| {
+                        ActionError::new(
+                            "invalid_request",
+                            "max_body_chars must be a non-negative integer",
+                        )
+                    })?)
+                    .map_err(|_| {
+                        ActionError::new("invalid_request", "max_body_chars is out of range")
+                    })?;
+                }
+                let policy = manager
+                    .set_message_policy(policy)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("message_policy", json!(policy))))
+            }
+            "message_send" => {
+                let from = action
+                    .get("from")
+                    .or_else(|| action.get("from_session"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let to = action
+                    .get("to")
+                    .or_else(|| action.get("to_session"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let body = action.get("body").and_then(Value::as_str).unwrap_or("");
+                let message = manager
+                    .send_message(from, to, body)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("message", json!(message))))
+            }
+            "message_inbox" => {
+                let session = action.get("session").and_then(Value::as_str).unwrap_or("");
+                let messages = manager
+                    .inbox(session)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("messages", json!(messages))))
+            }
+            "message_audit" => {
+                let limit = action
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(50);
+                let audit = manager
+                    .message_audit(limit)
+                    .map_err(|error| ActionError::new("message_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("message_audit", json!(audit))))
+            }
+            "workflow_run" => {
+                let value = action.get("template").cloned().ok_or_else(|| {
+                    ActionError::new("invalid_request", "template object is required")
+                })?;
+                let template: WorkflowTemplate =
+                    serde_json::from_value(value).map_err(|error| {
+                        ActionError::new("invalid_request", format!("workflow template: {error}"))
+                    })?;
+                let run = manager
+                    .run_workflow(template)
+                    .map_err(|error| ActionError::new("workflow_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("workflow_run", json!(run))))
+            }
+            "workflow_list" => {
+                drop(manager);
+                self.delegation_response(surface, None)
+            }
+            "workflow_status" => {
+                let run = manager
+                    .workflow_run(&id()?)
+                    .map_err(|error| ActionError::new("workflow_error", error))?;
+                drop(manager);
+                self.delegation_response(surface, Some(("workflow_run", json!(run))))
+            }
+            _ => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown delegation action `{kind}`"),
+            )),
+        }
+    }
+}
+
+impl WebState {
+    fn allow_action(&self) -> bool {
+        self.action_rate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow(std::time::Instant::now())
+    }
+}
+
 async fn action(
     AxumState(web): AxumState<WebState>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
+    if query_observer(&query) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"error": "observer is read-only", "code": "terminal.read_only"}),
+        );
+    }
+    if !web.allow_action() {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &json!({"error": "action rate limit exceeded", "code": "rate_limited"}),
+        );
+    }
     if let Err(error) = guard_action(&headers) {
         return json_response(error.0, &error.1);
     }
@@ -2948,12 +6792,61 @@ async fn action(
         Ok(surface) => surface,
         Err((status, body)) => return json_response(status, &body),
     };
+    let action_key = payload.get("action_id").and_then(|value| match value {
+        Value::String(text) if !text.is_empty() => Some(format!("s:{text}")),
+        Value::Number(number) => Some(format!("n:{number}")),
+        _ => None,
+    });
+    let mut fingerprint = None;
+    if let Some(key) = &action_key {
+        let mut cleaned = payload.clone();
+        if let Some(object) = cleaned.as_object_mut() {
+            let _ = object.remove("action_id");
+        }
+        let canonical = serde_json::to_vec(&cleaned).unwrap_or_default();
+        let hash = blake3::hash(&canonical).to_hex().to_string();
+        match web.claim_action(key, &hash) {
+            ActionClaim::Replay(response) => {
+                return json_response(StatusCode::OK, &response);
+            }
+            ActionClaim::Conflict => {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": "action_id was already used with a different payload",
+                        "code": "action_id_conflict"
+                    }),
+                );
+            }
+            ActionClaim::InProgress => {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": "the same action_id is still in progress",
+                        "code": "action_in_progress"
+                    }),
+                );
+            }
+            ActionClaim::New => fingerprint = Some(hash),
+        }
+    }
+    let _ = fingerprint;
     match web.apply_for_surface(&payload, surface).await {
-        Ok(snapshot) => json_response(StatusCode::OK, &snapshot),
-        Err(error) => json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({"error": error.message, "code": error.code}),
-        ),
+        Ok(snapshot) => {
+            if let Some(key) = &action_key {
+                web.finish_action(key, &snapshot);
+            }
+            json_response(StatusCode::OK, &snapshot)
+        }
+        Err(error) => {
+            if let Some(key) = &action_key {
+                web.abort_action(key);
+            }
+            json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": error.message, "code": error.code}),
+            )
+        }
     }
 }
 
@@ -2968,7 +6861,17 @@ fn guard_action(headers: &HeaderMap) -> Result<(), (StatusCode, Value)> {
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
     {
-        if !origin.starts_with("http://127.0.0.1:") && !origin.starts_with("http://localhost:") {
+        let origin = origin.trim();
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        let same_origin = match host {
+            Some(host) => origin == format!("http://{host}") || origin == format!("https://{host}"),
+            None => {
+                origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")
+            }
+        };
+        if origin == "null" || !same_origin {
             return Err((
                 StatusCode::FORBIDDEN,
                 json!({"error": "cross-origin write refused", "code": "bad_origin"}),
@@ -2998,6 +6901,13 @@ fn json_response(status: StatusCode, value: &Value) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     let _ = headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    let _ = headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    let _ = headers.insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static(
+            "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'",
+        ),
+    );
     response
 }
 
@@ -3011,6 +6921,29 @@ pub fn guard_action_for_test(headers: &HeaderMap) -> Result<(), (StatusCode, Val
 #[must_use]
 pub fn test_state(step_ms: u64) -> WebState {
     WebState::new(step_ms)
+}
+
+/// Advertise the shared UI document intrinsics supported by the web backend.
+#[must_use]
+pub fn ui_document_capabilities() -> automata_ui::document::CapabilityReport {
+    automata_ui::document::SurfaceFeatures::new(automata_ui::document::UiSurface::Web)
+        .capability_report()
+}
+
+/// Parse and validate one shared UI document and resolve it for the web backend.
+///
+/// # Errors
+///
+/// Returns a named document diagnostic when the document is malformed.
+pub fn resolve_ui_document(
+    input: &str,
+    snapshot: &serde_json::Value,
+) -> Result<automata_ui::document::ResolvedDocument, automata_ui::document::DocumentError> {
+    let document = automata_ui::document::UiDocument::parse_str(input)?;
+    document.resolve(
+        snapshot,
+        &automata_ui::document::SurfaceFeatures::new(automata_ui::document::UiSurface::Web),
+    )
 }
 
 #[cfg(test)]
@@ -3031,6 +6964,40 @@ mod tests {
             ThemeCatalog::bundled().get("ayu-dark").unwrap().name,
             "ayu-dark"
         );
+        assert_eq!(snapshot["ui_document"]["schema_version"], 1);
+        assert_eq!(snapshot["ui_document"]["root"]["id"], "surface.panels");
+    }
+
+    #[test]
+    fn document_override_scenario_patches_shared_snapshot_document() {
+        let web = WebState::new(0);
+        let default_snapshot = web.snapshot();
+        let overridden = web
+            .apply_sync(&json!({"type": "reset", "scenario": "document_override"}))
+            .expect("document override scenario");
+        let document = &overridden["ui_document"];
+        assert_eq!(document["root"]["title"], "Workspace panels override");
+        assert_eq!(document["root"]["children"][0]["id"], "override.banner");
+        assert_eq!(document["root"]["children"][1]["bind"]["take"], 2);
+        assert_eq!(
+            document["root"]["children"][4]["fallback"],
+            "Scene override fallback"
+        );
+        assert_ne!(default_snapshot["ui_document"], overridden["ui_document"]);
+        assert_eq!(
+            overridden["open_sessions"].as_array().map(Vec::len),
+            Some(5),
+            "network snapshot contract remains present"
+        );
+    }
+
+    fn tab_ids(snapshot: &Value) -> Vec<String> {
+        snapshot["open_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     #[test]
@@ -3059,7 +7026,10 @@ mod tests {
         let created = web
             .apply_sync(&json!({"type": "new_session", "title": "Fresh tab"}))
             .unwrap();
-        assert_eq!(created["open_sessions"][0]["title"], "Fresh tab");
+        assert_eq!(
+            created["open_sessions"].as_array().unwrap().last().unwrap()["title"],
+            "Fresh tab"
+        );
         let active_closed = web
             .apply_sync(&json!({"type": "close_session_tab"}))
             .unwrap();
@@ -3067,6 +7037,126 @@ mod tests {
         assert_eq!(
             active_closed["open_sessions"].as_array().map(Vec::len),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn session_tabs_append_right_preserve_order_and_restore_reopen_index() {
+        let web = WebState::new(0);
+        let initial = tab_ids(&web.snapshot());
+        assert_eq!(
+            initial,
+            [
+                "sess_parser",
+                "sess_new",
+                "sess_review",
+                "sess_flaky",
+                "sess_audit"
+            ]
+        );
+
+        let created = web
+            .apply_sync(&json!({"type": "new_session", "title": "Appended tab"}))
+            .unwrap();
+        assert_eq!(created["session"]["title"], "Appended tab");
+        assert_eq!(
+            created["sessions"][0]["title"], "Appended tab",
+            "sidebar living-session order stays newest first while tabs append right"
+        );
+        let mut expected = initial.clone();
+        expected.push(String::from("sess_new_2"));
+        assert_eq!(
+            tab_ids(&created),
+            expected,
+            "creation must append on the right"
+        );
+        assert_eq!(created["open_sessions"][5]["active"], true);
+        assert_eq!(created["open_sessions"][5]["branch"], "main");
+        assert_eq!(created["open_sessions"][5]["model"], "deepseek-flash");
+        assert_eq!(created["open_sessions"][5]["agent"], "implementer");
+        assert_eq!(created["open_sessions"][5]["context"]["measured"], true);
+        assert!(created["open_sessions"][5]["workspace"].is_string());
+
+        for (index, item) in created["open_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            for field in [
+                "id",
+                "title",
+                "status",
+                "cells",
+                "active",
+                "updated_at",
+                "branch",
+                "model",
+                "agent",
+                "workspace",
+                "context",
+            ] {
+                assert!(
+                    !item[field].is_null() || field == "context",
+                    "tab {index} lacks {field}: {item}"
+                );
+            }
+            assert!(item["context"]["window"].is_number(), "{item}");
+        }
+
+        let selected = web
+            .apply_sync(&json!({"type": "select_session", "session": "sess_parser"}))
+            .unwrap();
+        assert_eq!(selected["session"]["id"], "sess_parser");
+        assert_eq!(
+            tab_ids(&selected),
+            expected,
+            "selection must not reorder tabs"
+        );
+
+        let closed = web
+            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
+            .unwrap();
+        assert_eq!(
+            tab_ids(&closed),
+            [
+                "sess_parser",
+                "sess_new",
+                "sess_flaky",
+                "sess_audit",
+                "sess_new_2"
+            ]
+        );
+
+        let reopened = web
+            .apply_sync(&json!({"type": "select_session", "session": "sess_review", "position": 2}))
+            .unwrap();
+        assert_eq!(
+            tab_ids(&reopened),
+            expected,
+            "reopen must restore the stored index"
+        );
+
+        let clamped = web
+            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
+            .unwrap();
+        assert!(!tab_ids(&clamped).contains(&String::from("sess_review")));
+        let reopened_end = web
+            .apply_sync(
+                &json!({"type": "select_session", "session": "sess_review", "position": 999}),
+            )
+            .unwrap();
+        assert_eq!(
+            tab_ids(&reopened_end).last().map(String::as_str),
+            Some("sess_review")
+        );
+
+        let refused = web.apply_sync(
+            &json!({"type": "select_session", "session": "sess_review", "position": "left"}),
+        );
+        assert!(
+            refused.is_err(),
+            "a non-numeric reopen position must be refused"
         );
     }
 
@@ -3183,6 +7273,38 @@ mod tests {
     }
 
     #[test]
+    fn action_guard_refuses_spoofed_host_null_origin_and_csrf() {
+        let mut headers = HeaderMap::new();
+        let _ = headers.insert(UI_MARKER, HeaderValue::from_static("1"));
+        let _ = headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
+        let _ = headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9999"),
+        );
+        assert!(guard_action(&headers).is_err(), "origin must match Host");
+        let _ = headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(guard_action(&headers).is_err(), "null origin is opaque");
+        let _ = headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8787"),
+        );
+        assert!(guard_action(&headers).is_ok());
+        let _ = headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(guard_action(&headers).is_err(), "cross-site write refused");
+    }
+
+    #[test]
+    fn action_rate_window_limits_bursts_and_recovers_after_window() {
+        let start = std::time::Instant::now();
+        let mut window = ActionWindow::new(2, std::time::Duration::from_secs(10));
+        window.start = start;
+        assert!(window.allow(start));
+        assert!(window.allow(start));
+        assert!(!window.allow(start), "third action in window is limited");
+        assert!(window.allow(start + std::time::Duration::from_secs(10)));
+    }
+
+    #[test]
     fn argument_parser_refuses_bad_input() {
         assert_eq!(
             parse_args(&["--port".to_owned(), "9000".to_owned()]).unwrap(),
@@ -3211,6 +7333,114 @@ mod tests {
             "cannot find the `{name}` plugin source beside the daemon checkout; check out \
              automata-plugin-{name} beside it or in components/plugins"
         );
+    }
+
+    const INTERCEPTOR_PLUGIN_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+def mode():
+    try:
+        with open("behavior") as handle:
+            return handle.read().strip()
+    except OSError:
+        return "ok"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    request = json.loads(line)
+    ident = request.get("id")
+    method = request.get("method")
+    if method == "plugin.shutdown":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"bye": True}})
+        break
+    current = mode()
+    if method in ("interceptor.invoke", "command.invoke") and current == "hang":
+        time.sleep(30)
+        continue
+    if method == "plugin.register":
+        send({"jsonrpc": "2.0", "id": ident, "result": {
+            "name": "interceptor-fixture",
+            "version": "0.1.0",
+            "commands": [{
+                "id": "interceptor-fixture.status",
+                "title": "Fixture status",
+                "description": "Interceptor fixture status",
+                "contexts": ["global", "palette", "slash"],
+                "surfaces": ["web"],
+                "palette": True,
+                "slash": "/status",
+                "keys": []
+            }],
+            "interceptors": [
+                {"id": "interceptor-fixture.naming", "point": "session_naming", "priority": 10},
+                {"id": "interceptor-fixture.prompt", "point": "prompt_augmentation", "priority": 10},
+                {"id": "interceptor-fixture.present", "point": "presentation_policy", "priority": 10},
+                {"id": "interceptor-fixture.route", "point": "plugin_command_routing", "priority": 10}
+            ]
+        }})
+    elif method == "command.invoke":
+        send({"jsonrpc": "2.0", "id": ident, "result": {
+            "ok": True,
+            "effects": [{"type": "notify", "text": "intercepted status"}]
+        }})
+    elif method == "interceptor.invoke":
+        if current == "deny":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "deny", "reason": "fixture denied"
+            }})
+            continue
+        if current == "bad":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"secret": "escape"}
+            }})
+            continue
+        params = request.get("params", {})
+        point = params.get("point", "")
+        payload = params.get("input", {})
+        if point == "session_naming":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"template": "{workspace} :: {topic}"}
+            }})
+        elif point == "prompt_augmentation":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify",
+                "output": {"prompt": str(payload.get("prompt", "")) + " [intercepted]"}
+            }})
+        elif point == "presentation_policy":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"style": "folio"}
+            }})
+        elif point == "plugin_command_routing":
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "decision": "modify", "output": {"id": "interceptor-fixture.status"}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": ident, "result": {"decision": "allow"}})
+    else:
+        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -1, "message": "unknown"}})
+"#;
+
+    fn build_interceptor_plugin(workspace: &std::path::Path) {
+        let dir = workspace.join(".automata/plugins/interceptor-fixture");
+        std::fs::create_dir_all(&dir).expect("interceptor plugin dir");
+        let script = dir.join("interceptor-fixture");
+        std::fs::write(&script, INTERCEPTOR_PLUGIN_SCRIPT).expect("interceptor script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod interceptor script");
+        }
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = \"interceptor-fixture\"\nversion = \"0.1.0\"\nentry = \"interceptor-fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"interceptor:register\", \"command:register\"]\n\n[ui.web]\ncapabilities = [\"ui:keys\"]\n",
+        )
+        .expect("interceptor manifest");
     }
 
     fn build_todo_plugin(workspace: &std::path::Path) {
@@ -3390,6 +7620,436 @@ mod tests {
     }
 
     #[test]
+    fn plugin_commands_run_from_palette_slash_and_keys_with_effects_and_audit() {
+        let workspace = automata_testkit::TempDir::new("web-plugin-commands").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = web.snapshot();
+        let commands = snapshot["plugin_commands"]
+            .as_array()
+            .expect("plugin commands projected");
+        let status = commands
+            .iter()
+            .find(|command| command["id"] == "ui-panels.status")
+            .expect("ui-panels status command");
+        assert_eq!(status["plugin"], "ui-panels");
+        assert_eq!(status["title"], "Show Go plugin status");
+        assert_eq!(status["palette"], true);
+        assert_eq!(status["slash"], "/status");
+        assert_eq!(status["keys"], json!(["alt+y"]));
+        assert_eq!(
+            status["contexts"],
+            json!(["global", "palette", "slash"]),
+            "command contexts are projected for palette/slash/key clients"
+        );
+        let result = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_command",
+                    "id": "ui-panels.status",
+                    "context": {"token": "sk-context-secret"},
+                }),
+                automata_core::Surface::Web,
+            )
+            .expect("plugin command action");
+        assert_eq!(result["plugin_command"]["id"], "ui-panels.status");
+        assert_eq!(result["plugin_command"]["plugin"], "ui-panels");
+        assert!(
+            result["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects.iter().any(|effect| {
+                    effect["type"] == "notify"
+                        && effect["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("ui-panels"))
+                })),
+            "validated notify effect returned: {}",
+            result["plugin_effects"]
+        );
+        let audit_json =
+            serde_json::to_string(&result["plugin_projections"]["audit"]).expect("audit json");
+        assert!(audit_json.contains("ui-panels.status"));
+        assert!(!audit_json.contains("sk-context-secret"));
+        let refused = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.missing"}),
+                automata_core::Surface::Web,
+            )
+            .expect_err("unknown command must be refused");
+        assert_eq!(refused.code, "unsupported_plugin_command");
+    }
+
+    #[test]
+    fn automations_persist_schedules_events_approvals_and_plugin_actions() {
+        let workspace = automata_testkit::TempDir::new("web-automations").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let created = web
+            .apply_sync(&json!({
+                "type": "automation_create",
+                "now_ms": 1_000_000_u64,
+                "automation": {
+                    "id": "daily",
+                    "name": "Daily review",
+                    "trigger": {"type": "interval", "seconds": 60},
+                    "action": {
+                        "type": "host_effect",
+                        "effect": {"type": "notify", "text": "daily review"}
+                    },
+                    "catch_up": "all",
+                    "created_ms": 1_000_000_u64
+                }
+            }))
+            .expect("create automation");
+        assert_eq!(created["automation_result"]["automation"]["id"], "daily");
+        let listed = created["automations"]["automations"]
+            .as_array()
+            .expect("automations list");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0]["next_run_ms"].as_u64().unwrap_or(0) > 1_000_000);
+
+        let ticked = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))
+            .expect("tick schedule");
+        assert_eq!(ticked["automation_result"]["report"]["succeeded"], 1);
+        assert_eq!(ticked["automations"]["runs"][0]["status"], "succeeded");
+        assert_eq!(ticked["automations"]["runs"][0]["automation_id"], "daily");
+        let duplicate = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))
+            .expect("duplicate tick");
+        assert_eq!(duplicate["automation_result"]["report"]["succeeded"], 0);
+        let disabled = web
+            .apply_sync(&json!({"type": "automation_disable", "id": "daily"}))
+            .expect("disable automation");
+        assert_eq!(
+            disabled["automation_result"]["automation"]["enabled"],
+            false
+        );
+        let refused = web
+            .apply_sync(&json!({
+                "type": "automation_run_now",
+                "id": "daily",
+                "now_ms": 1_100_000_u64
+            }))
+            .expect_err("disabled automation cannot fire");
+        assert_eq!(refused.code, "automation_refused");
+
+        let event_created = web
+            .apply_sync(&json!({
+                "type": "automation_create",
+                "now_ms": 2_000_000_u64,
+                "automation": {
+                    "id": "ci-failure",
+                    "name": "CI failure prompt",
+                    "trigger": {
+                        "type": "event",
+                        "topic": "tool.completed",
+                        "filters": {"status": "failed"}
+                    },
+                    "action": {
+                        "type": "plugin_command",
+                        "id": "ui-panels.status",
+                        "context": {"tab": "conversation"}
+                    }
+                }
+            }))
+            .expect("create event automation");
+        assert_eq!(
+            event_created["automation_result"]["automation"]["id"],
+            "ci-failure"
+        );
+        let fired = web
+            .apply_sync(&json!({
+                "type": "automation_fire_event",
+                "event_id": "evt-ci-1",
+                "topic": "tool.completed",
+                "payload": {"status": "failed"},
+                "now_ms": 2_100_000_u64
+            }))
+            .expect("fire event automation");
+        assert_eq!(fired["automation_result"]["report"]["succeeded"], 1);
+        assert_eq!(
+            fired["automations"]["runs"][0]["automation_id"],
+            "ci-failure"
+        );
+        let duplicate_event = web
+            .apply_sync(&json!({
+                "type": "automation_fire_event",
+                "event_id": "evt-ci-1",
+                "topic": "tool.completed",
+                "payload": {"status": "failed"},
+                "now_ms": 2_100_000_u64
+            }))
+            .expect("duplicate event");
+        assert_eq!(
+            duplicate_event["automation_result"]["report"]["succeeded"],
+            0
+        );
+
+        web.apply_sync(&json!({
+            "type": "automation_create",
+            "now_ms": 3_000_000_u64,
+            "automation": {
+                "id": "risky",
+                "name": "Risky action",
+                "trigger": {"type": "manual"},
+                "action": {
+                    "type": "host_effect",
+                    "effect": {"type": "notify", "text": "risky"}
+                },
+                "policy": {"requires_approval": true}
+            }
+        }))
+        .expect("create approval automation");
+        let awaiting = web
+            .apply_sync(&json!({
+                "type": "automation_run_now",
+                "id": "risky",
+                "now_ms": 3_100_000_u64
+            }))
+            .expect("awaiting approval");
+        assert_eq!(
+            awaiting["automation_result"]["report"]["awaiting_approval"],
+            1
+        );
+        let pending = awaiting["automations"]["pending_approvals"]
+            .as_array()
+            .expect("pending approvals");
+        assert_eq!(pending.len(), 1);
+        let denied = web
+            .apply_sync(&json!({
+                "type": "automation_approve",
+                "occurrence": pending[0]["id"],
+                "approve": true
+            }))
+            .expect("approve occurrence");
+        assert_eq!(denied["automation_result"]["occurrence"]["approved"], true);
+        let approved_run = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 3_100_000_u64}))
+            .expect("approved tick");
+        assert_eq!(approved_run["automation_result"]["report"]["succeeded"], 1);
+
+        web.apply_sync(&json!({"type": "automation_enable", "id": "daily"}))
+            .expect("enable automation");
+        web.apply_sync(&json!({"type": "automation_pause"}))
+            .expect("pause");
+        let paused = web
+            .apply_sync(&json!({"type": "automation_tick", "now_ms": 3_300_000_u64}))
+            .expect("paused tick");
+        assert_eq!(paused["automation_result"]["report"]["paused"], true);
+        web.apply_sync(&json!({"type": "automation_resume"}))
+            .expect("resume");
+
+        let logs = web
+            .apply_sync(&json!({"type": "automation_logs"}))
+            .expect("automation logs");
+        assert!(logs["automations"]["runs"].as_array().is_some_and(|runs| {
+            runs.iter()
+                .any(|run| run["automation_id"] == "ci-failure" && run["status"] == "succeeded")
+        }));
+        let state_path = workspace
+            .path()
+            .join(".automata/state/automations/state.json");
+        assert!(state_path.is_file(), "automation state persisted");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path)
+                .expect("state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let reopened = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = reopened.snapshot();
+        assert_eq!(
+            snapshot["automations"]["automations"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+        assert!(
+            snapshot["automations"]["runs"]
+                .as_array()
+                .is_some_and(|runs| runs.len() >= 3)
+        );
+        let replay = reopened
+            .apply_sync(&json!({
+                "type": "automation_fire_event",
+                "event_id": "evt-ci-1",
+                "topic": "tool.completed",
+                "payload": {"status": "failed"},
+                "now_ms": 4_000_000_u64
+            }))
+            .expect("replayed event after restart");
+        assert_eq!(replay["automation_result"]["report"]["succeeded"], 0);
+    }
+
+    #[test]
+    fn plugin_interceptors_transform_allowed_points_and_cannot_bypass_authority() {
+        let workspace = automata_testkit::TempDir::new("web-interceptors").expect("fixture dir");
+        build_interceptor_plugin(workspace.path());
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
+            workspace.path(),
+            Some(&workspace.path().join(".automata/state")),
+            250,
+            None,
+        ));
+        let web = WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
+        let initial = web.snapshot();
+        let registered = initial["plugin_interceptors"]
+            .as_array()
+            .expect("interceptor registry");
+        assert_eq!(registered.len(), 4);
+        assert!(registered.iter().any(|item| {
+            item["point"] == "session_naming" && item["failure_policy"] == "fail_open"
+        }));
+        assert!(registered.iter().any(|item| {
+            item["point"] == "prompt_augmentation" && item["failure_policy"] == "fail_closed"
+        }));
+        assert_eq!(initial["plugin_interceptor_metrics"]["total"], 0);
+
+        let created = web
+            .apply_sync(&json!({"type": "new_session", "topic": "Intercepted topic"}))
+            .expect("new session through naming interceptor");
+        let created_title = created["open_sessions"]
+            .as_array()
+            .and_then(|items| items.last())
+            .and_then(|item| item["title"].as_str())
+            .unwrap_or("");
+        assert!(
+            created_title.ends_with(" :: Intercepted topic"),
+            "unexpected intercepted title: {created_title}"
+        );
+        let styled = web
+            .apply_sync(&json!({"type": "set_style", "style": "loom"}))
+            .expect("set style through presentation interceptor");
+        assert_eq!(styled["style"], "folio");
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let submitted = rt
+            .block_on(web.apply(&json!({"type": "submit", "text": "hello"})))
+            .expect("submit through prompt interceptor");
+        let user_text = submitted["transcript"]
+            .as_array()
+            .and_then(|blocks| {
+                blocks.iter().rev().find_map(|block| {
+                    (block["type"] == "user")
+                        .then(|| block["text"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+            })
+            .unwrap_or_default();
+        assert_eq!(user_text, "hello [intercepted]");
+
+        let routed = web
+            .apply_sync(&json!({
+                "type": "plugin_command",
+                "id": "interceptor-fixture.alias",
+                "context": {"tab": "conversation"},
+            }))
+            .expect("plugin command routing interceptor");
+        assert_eq!(routed["plugin_command"]["id"], "interceptor-fixture.status");
+        assert_eq!(
+            routed["plugin_command"]["requested_id"],
+            "interceptor-fixture.alias"
+        );
+        assert!(
+            routed["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects.iter().any(|effect| {
+                    effect["type"] == "notify" && effect["text"] == "intercepted status"
+                }))
+        );
+        let snapshot = web.snapshot();
+        let metrics = &snapshot["plugin_interceptor_metrics"];
+        assert!(metrics["total"].as_u64().unwrap_or(0) >= 4);
+        assert!(metrics["modified"].as_u64().unwrap_or(0) >= 4);
+        let audit_json =
+            serde_json::to_string(&snapshot["plugin_projections"]["audit"]).expect("audit json");
+        assert!(audit_json.contains("interceptor-fixture.naming"));
+        assert!(!audit_json.contains("hello"));
+        assert!(!audit_json.contains("Intercepted topic"));
+
+        let plugin_dir = workspace
+            .path()
+            .join(".automata/plugins/interceptor-fixture");
+        std::fs::write(plugin_dir.join("behavior"), "deny").expect("deny mode");
+        let denied = web
+            .apply_sync(&json!({"type": "set_style", "style": "loom"}))
+            .expect_err("explicit interceptor deny refuses action");
+        assert_eq!(denied.code, "interceptor_denied");
+
+        let before = runtime.metrics().rpc_calls;
+        let protected = runtime
+            .intercept(
+                "permissions.answer",
+                json!({"secret": "must-not-reach-plugin"}),
+            )
+            .expect_err("permissions cannot be intercepted");
+        assert!(matches!(
+            protected,
+            automata_plugins::PluginError::CapabilityDenied(_)
+        ));
+        assert_eq!(
+            runtime.metrics().rpc_calls,
+            before,
+            "protected authority point must not contact the plugin"
+        );
+        rt.block_on(async {
+            web.apply(&json!({"type": "reset", "scenario": "permission"}))
+                .await
+                .expect("permission scenario");
+            web.apply(&json!({
+                "type": "permission_answer",
+                "permission": "perm_demo",
+                "decision": "approve",
+            }))
+            .await
+            .expect("approval must stay a host authority decision");
+        });
+
+        std::fs::remove_file(plugin_dir.join("behavior")).expect("clear deny");
+        std::fs::write(plugin_dir.join("behavior"), "hang").expect("hang mode");
+        let fallback = web
+            .apply_sync(&json!({"type": "new_session", "topic": "Open fallback"}))
+            .expect("session naming fails open");
+        let fallback_title = fallback["open_sessions"]
+            .as_array()
+            .and_then(|items| items.last())
+            .and_then(|item| item["title"].as_str())
+            .unwrap_or("");
+        assert!(
+            !fallback_title.contains(" :: Open fallback"),
+            "fail-open naming should use host template: {fallback_title}"
+        );
+        let prompt_error = rt
+            .block_on(web.apply(&json!({"type": "submit", "text": "closed prompt"})))
+            .expect_err("prompt augmentation fails closed");
+        assert_eq!(prompt_error.code, "interceptor_failed");
+        let metrics = runtime.interceptor_metrics();
+        assert!(metrics.fail_open >= 1);
+        assert!(metrics.timeouts >= 2);
+        let audit = runtime.audit_records();
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.decision == "failed_open:timeout")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.decision == "failed:timeout")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.decision == "protected_refused")
+        );
+    }
+
+    #[test]
     fn plugin_targets_and_config_narrow_surfaces_and_refuse_cross_surface_actions() {
         let workspace = automata_testkit::TempDir::new("web-surfaces").expect("fixture dir");
         build_todo_plugin(workspace.path());
@@ -3460,5 +8120,1581 @@ mod tests {
                     .iter()
                     .any(|effect| effect["type"] == "apply_theme"))
         );
+    }
+
+    #[test]
+    fn plugin_v2_runtime_part_stays_active_when_ui_is_web_only() {
+        let workspace = automata_testkit::TempDir::new("web-runtime-ui").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let manifest = workspace
+            .path()
+            .join(".automata")
+            .join("plugins")
+            .join("ui-panels")
+            .join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            r#"name = "ui-panels"
+version = "0.1.0"
+description = "Runtime tools with Web-only UI."
+entry = "automata-plugin-ui-panels"
+manifest_version = 2
+
+[runtime]
+capabilities = ["tool:register", "hook:observe", "command:register"]
+
+[ui.tui]
+capabilities = ["ui:block"]
+
+[ui.web]
+capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
+
+[ui.gui]
+capabilities = ["ui:block"]
+"#,
+        )
+        .expect("write v2 manifest");
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let host = web.plugin_host().expect("runtime plugin host loaded");
+        let echoed = {
+            let mut host = lock(&host);
+            host.call_tool("echo", json!({"text": "runtime active"}))
+                .expect("runtime tool callable through shared process")
+        };
+        assert_eq!(echoed["output"], "echo:runtime active");
+
+        let web_snapshot = web.snapshot();
+        assert!(web_snapshot.get("plugin_pane").is_some());
+        let web_bindings = web_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("web keybindings");
+        assert!(
+            web_bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+        let tui_snapshot = web.snapshot_for_surface(automata_core::Surface::Tui);
+        assert!(
+            tui_snapshot.get("plugin_pane").is_none(),
+            "tui receives no web-only ui-panels pane"
+        );
+        let tui_bindings = tui_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("tui keybindings");
+        assert!(
+            !tui_bindings
+                .iter()
+                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+        );
+        let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
+        assert!(gui_snapshot.get("plugin_pane").is_none());
+        let web_effect = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action",
+                    "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Web,
+            )
+            .expect("web surface runs ui-panels action");
+        assert!(
+            web_effect["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+        let refused = web
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action",
+                    "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Tui,
+            )
+            .expect_err("tui surface has no ui-panels UI contribution");
+        assert_eq!(refused.code, "unsupported_plugin_action");
+        let command = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                automata_core::Surface::Web,
+            )
+            .expect("web plugin command runs on web");
+        assert!(
+            command["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| !effects.is_empty())
+        );
+        let refused_command = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                automata_core::Surface::Web,
+            )
+            .and_then(|_| {
+                web.apply_sync_for(
+                    &json!({"type": "plugin_command", "id": "ui-panels.not-registered"}),
+                    automata_core::Surface::Web,
+                )
+            })
+            .expect_err("unknown command refused on web");
+        assert_eq!(refused_command.code, "unsupported_plugin_command");
+    }
+
+    #[test]
+    fn shared_plugin_runtime_is_consistent_and_cached_across_clients() {
+        let workspace = automata_testkit::TempDir::new("web-shared-runtime").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let runtime = Arc::new(automata_plugins::PluginRuntime::load(workspace.path()));
+        let first = WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
+        let second =
+            WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
+        assert!(Arc::ptr_eq(
+            &first.plugin_runtime(),
+            &second.plugin_runtime()
+        ));
+        let before = first.snapshot_for_surface(automata_core::Surface::Web);
+        let projections = &before["plugin_projections"];
+        assert_eq!(projections["revision"], runtime.revision());
+        assert!(
+            projections["plugins"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "ui-panels"))
+        );
+        assert!(
+            serde_json::to_string(projections)
+                .map(|text| text.len() <= automata_plugins::runtime::MAX_PROJECTION_BYTES)
+                .unwrap_or(false)
+        );
+        let warmed_rpc_calls = runtime.metrics().rpc_calls;
+        for _ in 0..20 {
+            let snapshot = first.snapshot_for_surface(automata_core::Surface::Web);
+            assert_eq!(
+                snapshot["plugin_projections"]["revision"],
+                projections["revision"]
+            );
+        }
+        assert_eq!(
+            runtime.metrics().rpc_calls,
+            warmed_rpc_calls,
+            "cached snapshots perform no plugin RPC"
+        );
+        let action = first
+            .apply_sync_for(
+                &json!({
+                    "type": "plugin_action",
+                    "id": "ui-panels.cycle-theme",
+                    "context": {"tab": "conversation"},
+                }),
+                automata_core::Surface::Web,
+            )
+            .expect("web client plugin action");
+        assert!(
+            action["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+        let after_first = first.snapshot_for_surface(automata_core::Surface::Web);
+        let after_second = second.snapshot_for_surface(automata_core::Surface::Tui);
+        assert_eq!(
+            after_first["plugin_projections"]["revision"],
+            after_second["plugin_projections"]["revision"]
+        );
+        assert!(
+            after_first["plugin_projections"]["revision"]
+                .as_u64()
+                .unwrap_or(0)
+                > projections["revision"].as_u64().unwrap_or(u64::MAX)
+        );
+        assert!(
+            after_second["plugin_projections"]["metrics"]["rpc_calls"]
+                .as_u64()
+                .unwrap_or(0)
+                >= warmed_rpc_calls
+        );
+    }
+
+    #[test]
+    fn daily_driver_actions_cover_goal_question_queue_rewind_and_attachments() {
+        let web = WebState::new(0);
+        let goal = web
+            .apply_sync(&json!({
+                "type": "goal_action", "action": "set",
+                "objective": "Ship SW-04", "tokens": 500, "turns": 8
+            }))
+            .expect("goal set");
+        assert_eq!(goal["goal"]["objective"], "Ship SW-04");
+        assert_eq!(goal["goal"]["token_budget"], 500);
+        let paused_goal = web
+            .apply_sync(&json!({"type": "goal_action", "action": "pause"}))
+            .expect("goal pause");
+        assert_eq!(paused_goal["goal"]["status"], "paused");
+        let completed_goal = web
+            .apply_sync(
+                &json!({"type": "goal_action", "action": "complete", "evidence": "tests green"}),
+            )
+            .expect("goal complete");
+        assert_eq!(completed_goal["goal"]["status"], "complete");
+        let cleared_goal = web
+            .apply_sync(&json!({"type": "goal_action", "action": "clear"}))
+            .expect("goal clear");
+        assert!(cleared_goal["goal"].is_null());
+        let put = web
+            .apply_sync(&json!({
+                "type": "attachment_put", "name": "note.txt", "data": "aGVsbG8="
+            }))
+            .expect("attachment put");
+        let id = put["attachment"]["id"]
+            .as_str()
+            .expect("attachment id")
+            .to_owned();
+        assert_eq!(put["attachment"]["kind"], "text");
+        let got = web
+            .apply_sync(&json!({"type": "attachment_get", "id": id}))
+            .expect("attachment get");
+        assert_eq!(got["data"], "aGVsbG8=");
+        let listed = web
+            .apply_sync(&json!({"type": "attachment_list"}))
+            .expect("attachment list");
+        assert_eq!(listed["items"].as_array().map_or(0, Vec::len), 1);
+        web.apply_sync(&json!({"type": "harness_pause"}))
+            .expect("harness pause");
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(web.apply(&json!({
+            "type": "submit", "text": "queued while paused", "mode": "next_round"
+        })))
+        .expect("queued submit");
+        let snapshot = web.snapshot();
+        assert_eq!(snapshot["paused"], true);
+        assert_eq!(snapshot["queue"][0]["text"], "queued while paused");
+        assert_eq!(snapshot["queue"][0]["mode"], "next_round");
+        let taken = web
+            .apply_sync(&json!({"type": "queue_take"}))
+            .expect("queue take");
+        assert_eq!(taken["taken"]["text"], "queued while paused");
+        let question = WebState::new(0);
+        question
+            .apply_sync(&json!({"type": "reset", "scenario": "question"}))
+            .expect("question scenario");
+        let answered = question
+            .apply_sync(&json!({"type": "ask_answer", "question": "ask_demo", "index": 0}))
+            .expect("ask answer");
+        assert_eq!(answered["transcript"][1]["state"], "answered");
+        assert_eq!(answered["transcript"][1]["answer"], "Ship it");
+        let rewind = WebState::new(0);
+        let revision = rewind
+            .apply_sync(&json!({"type": "rewind_revision"}))
+            .expect("rewind revision");
+        let expected = revision["revision"]
+            .as_str()
+            .expect("revision string")
+            .to_owned();
+        let rewound = rewind
+            .apply_sync(&json!({
+                "type": "rewind", "index": 0, "expected_revision": expected
+            }))
+            .expect("rewind");
+        assert!(!rewound["hidden_transcript"].as_array().unwrap().is_empty());
+        assert_eq!(
+            rewound["transcript"].as_array().unwrap().last().unwrap()["type"],
+            "note"
+        );
+        let undone = rewind
+            .apply_sync(&json!({"type": "rewind_undo"}))
+            .expect("rewind undo");
+        assert!(undone["hidden_transcript"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn action_claims_are_idempotent_conflict_on_change_and_presence_tracks_clients() {
+        let web = WebState::new(0);
+        assert!(matches!(
+            web.claim_action("idem-1", "fp-a"),
+            ActionClaim::New
+        ));
+        assert!(matches!(
+            web.claim_action("idem-1", "fp-a"),
+            ActionClaim::InProgress
+        ));
+        assert!(matches!(
+            web.claim_action("idem-1", "fp-b"),
+            ActionClaim::Conflict
+        ));
+        let response = json!({"epoch": 1, "revision": 1});
+        web.finish_action("idem-1", &response);
+        match web.claim_action("idem-1", "fp-a") {
+            ActionClaim::Replay(value) => assert_eq!(value, response),
+            other => panic!("expected replay, got {other:?}"),
+        }
+        let before = web.snapshot()["presence"]["count"].as_u64().unwrap_or(0);
+        let guard = web.connect_client(automata_core::Surface::Web);
+        let during = web.snapshot_for_surface(automata_core::Surface::Web);
+        assert_eq!(during["presence"]["count"], before + 1);
+        assert_eq!(during["presence"]["clients"][0]["surface"], "web");
+        drop(guard);
+        let after = web.snapshot_for_surface(automata_core::Surface::Web);
+        assert_eq!(after["presence"]["count"], before);
+    }
+
+    #[test]
+    fn share_actions_redact_expire_revoke_and_audit_without_action_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-share")?;
+        let web = WebState::new(0);
+        lock(&web.inner).workspace_path = workspace.path().display().to_string();
+        let transcript = json!([
+            {"type": "user", "id": "u1", "text": "use sk-canary-secret-value safely"},
+            {"type": "permission", "id": "p1", "action": "fs.write", "resource": "a.txt", "ask": "<script>alert(1)</script> Approve?", "state": "pending"}
+        ]);
+        lock(&web.inner).sessions[0].transcript =
+            transcript.as_array().cloned().unwrap_or_default();
+        let rt = tokio::runtime::Runtime::new()?;
+        let created = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "share_create", "ttl_seconds": 60}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let share = &created["share"];
+        assert_eq!(share["read_only"], true);
+        let token = share["token"].as_str().ok_or("share token")?.to_owned();
+        let id = share["id"].as_str().ok_or("share id")?.to_owned();
+        assert!(share["redacted_fields"].as_u64().unwrap_or(0) >= 1);
+        let response = web.share_public_response(&token, wall_clock_ms(), true);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = rt.block_on(axum::body::to_bytes(response.into_body(), usize::MAX))?;
+        let text = String::from_utf8(body.to_vec())?;
+        assert!(!text.contains("sk-canary-secret-value"), "{text}");
+        assert!(text.contains("read_only"), "{text}");
+        let view = json!({"session": {"id": "sess_test", "title": "Share test"}, "status": "permission", "transcript": [{"type": "permission", "id": "p1", "ask": "<script>alert(1)</script> Approve?", "state": "pending"}]});
+        let html = render_share_html(&id, &view, 1, wall_clock_ms());
+        let lowered = html.to_lowercase();
+        assert!(lowered.contains("read-only"), "{html}");
+        assert!(!lowered.contains("<script"), "{html}");
+        assert!(!lowered.contains("<button"), "{html}");
+        assert!(!lowered.contains("<form"), "{html}");
+        assert!(!lowered.contains("data-act"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        let listed = rt
+            .block_on(
+                web.apply_for_surface(&json!({"type": "share_list"}), automata_core::Surface::Web),
+            )
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(listed["shares"][0]["id"], id);
+        assert_eq!(listed["shares"][0]["views"], 1);
+        assert!(
+            listed["shares"][0]["audit"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["action"] == "view"))
+        );
+        let audit_path = workspace.path().join(".automata/state/share-audit.log");
+        let audit = std::fs::read_to_string(&audit_path)?;
+        assert!(audit.contains(&id), "{audit}");
+        assert!(
+            !audit.contains(&token),
+            "token must not enter audit log: {audit}"
+        );
+        let revoked = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "share_revoke", "id": id}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(revoked["share"]["revoked"], true);
+        let refused = web.share_public_response(&token, wall_clock_ms(), true);
+        assert_eq!(refused.status(), StatusCode::GONE);
+        {
+            let mut shares = web
+                .shares
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let record = shares.values_mut().next().ok_or("share record")?;
+            record.revoked = false;
+            record.expires_at_ms = 1;
+        }
+        let expired = web.share_public_response(&token, wall_clock_ms(), true);
+        assert_eq!(expired.status(), StatusCode::GONE);
+        Ok(())
+    }
+
+    struct NotifyFakeTransport {
+        seen: Mutex<Vec<(String, Option<Vec<u8>>)>>,
+    }
+
+    impl Default for NotifyFakeTransport {
+        fn default() -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl automata_net::Transport for NotifyFakeTransport {
+        fn send(
+            &self,
+            request: &automata_net::WireRequest,
+        ) -> Result<automata_net::TransportResponse, automata_net::NetError> {
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((request.target.to_string(), request.body.clone()));
+            Ok(automata_net::TransportResponse {
+                status: 200,
+                headers: automata_net::Headers::new(),
+                body: Box::new(std::io::Cursor::new(Vec::new())),
+            })
+        }
+    }
+
+    struct NotifyFakeResolver;
+
+    impl automata_net::Resolver for NotifyFakeResolver {
+        fn resolve(
+            &self,
+            _host: &str,
+            port: u16,
+        ) -> Result<Vec<std::net::SocketAddr>, automata_net::NetError> {
+            Ok(vec![std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+                port,
+            )])
+        }
+    }
+
+    #[test]
+    fn permission_and_turn_done_events_notify_redacted_with_persisted_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-notify")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let transport = Arc::new(NotifyFakeTransport::default());
+        {
+            let mut center = web
+                .notifications
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let settings = center.dispatcher.settings().clone();
+            let state_dir = center.state_dir.clone();
+            center.dispatcher = automata_net::notify::Dispatcher::new(settings, state_dir)?
+                .with_transport(transport.clone())
+                .with_resolver(Arc::new(NotifyFakeResolver))
+                .with_retry_backoff_ms(0);
+        }
+        let rt = tokio::runtime::Runtime::new()?;
+        let settings = json!({
+            "schema_version": 1,
+            "enabled": true,
+            "channels": {
+                "hook": {"kind": "webhook", "url": "https://hooks.example.test/notify"}
+            },
+            "rules": [{
+                "id": "attention",
+                "events": ["permission_asked", "turn_done"],
+                "channel": "hook",
+                "template": "{severity} {event} {session} {title} {summary} {link}",
+                "redaction": "strict",
+                "rate_limit_per_minute": 10
+            }]
+        });
+        let updated = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "notification_settings", "settings": settings}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(updated["notifications"]["enabled"], true);
+        let secret_canary = "sk-canary-prompt-value";
+        let permission = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "submit", "text": format!("please write {secret_canary}")}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(permission["status"], "permission");
+        let permission_id = permission["transcript"]
+            .as_array()
+            .ok_or("transcript")?
+            .iter()
+            .find(|block| block["type"] == "permission" && block["state"] == "pending")
+            .and_then(|block| block["id"].as_str())
+            .ok_or("permission id")?
+            .to_owned();
+        assert_eq!(
+            transport
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        let answered = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "permission_answer", "permission": permission_id, "decision": "once"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(answered["status"], "complete");
+        let seen = transport
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(seen.len(), 2);
+        for (target, body) in &seen {
+            assert!(target.contains("hooks.example.test"), "{target}");
+            let text = String::from_utf8(body.clone().unwrap_or_default())?;
+            assert!(!text.contains(secret_canary), "{text}");
+            assert!(text.contains("?session="), "{text}");
+        }
+        let first = String::from_utf8(seen[0].1.clone().unwrap_or_default())?;
+        assert!(first.contains("permission_asked"), "{first}");
+        let second = String::from_utf8(seen[1].1.clone().unwrap_or_default())?;
+        assert!(second.contains("turn_done"), "{second}");
+        let audit_path = workspace
+            .path()
+            .join(".automata/state/notifications-audit.log");
+        let audit = std::fs::read_to_string(&audit_path)?;
+        assert!(audit.contains("delivered"), "{audit}");
+        assert!(!audit.contains(secret_canary), "{audit}");
+        let settings_path = workspace.path().join(".automata/state/notifications.toml");
+        let settings_text = std::fs::read_to_string(&settings_path)?;
+        assert!(settings_text.contains("enabled = true"), "{settings_text}");
+        assert!(!settings_text.contains(secret_canary), "{settings_text}");
+
+        let second_backend = WebState::new_with_workspace(workspace.path(), 0);
+        let snapshot = second_backend.snapshot_for_surface(automata_core::Surface::Web);
+        assert_eq!(snapshot["notifications"]["enabled"], true);
+        assert_eq!(
+            snapshot["notifications"]["channels"]["hook"]["kind"],
+            "webhook"
+        );
+        assert!(
+            snapshot["notifications"]["audit"]
+                .as_array()
+                .is_some_and(|entries| entries.len() >= 2)
+        );
+        // start_hour == end_hour is the contract's always-quiet window, so this
+        // assertion does not depend on the wall-clock hour when the suite runs.
+        let quiet = rt
+            .block_on(second_backend.apply_for_surface(
+                &json!({"type": "notification_quiet", "start_hour": 0, "end_hour": 0}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(quiet["notifications"]["quiet_hours"]["start_hour"], 0);
+        assert_eq!(quiet["notifications"]["quiet_hours"]["end_hour"], 0);
+        let test_result = rt
+            .block_on(second_backend.apply_for_surface(
+                &json!({
+                    "type": "notification_test",
+                    "event": "turn_done",
+                    "session": "sess_test",
+                    "summary": format!("synthetic {secret_canary}")
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            test_result["notification_report"]["deliveries"][0]["outcome"],
+            "quiet_hours"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn background_web_actions_start_diff_cleanup_limits_and_recover()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-background")?;
+        let root = workspace.path();
+        let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()?;
+            assert!(status.success(), "git {args:?}");
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        git(&["config", "user.email", "test@example.com"])?;
+        git(&["config", "user.name", "Test"])?;
+        std::fs::write(root.join("README.md"), "fixture\n")?;
+        git(&["add", "README.md"])?;
+        git(&["commit", "-q", "-m", "init"])?;
+        let web = WebState::new_with_workspace(root, 0);
+        let rt = tokio::runtime::Runtime::new()?;
+        let limits = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "background_limits",
+                    "max_concurrency": 1,
+                    "max_depth": 2,
+                    "budget_tokens_total": 2000,
+                    "budget_tokens_per_task": 1000
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(limits["background"]["limits"]["max_concurrency"], 1);
+        let started = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "background_start",
+                    "title": "web background task",
+                    "program": "/bin/sh",
+                    "args": ["-c", "printf 'bg done\\n' > bg.txt"],
+                    "network": "off"
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let id = started["background_task"]["id"]
+            .as_str()
+            .ok_or("background id")?
+            .to_owned();
+        let mut completed = false;
+        for _ in 0..1_000 {
+            let snapshot = web.snapshot_for_surface(automata_core::Surface::Web);
+            let tasks = snapshot["background"]["tasks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if tasks
+                .iter()
+                .any(|task| task["id"] == id.as_str() && task["status"] == "completed")
+            {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(completed, "background task did not complete");
+        let diff = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "background_diff", "id": id}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let untracked = diff["background_diff"]["untracked"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            untracked.iter().any(|file| file["path"] == "bg.txt"
+                && file["preview"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("bg done"))),
+            "{untracked:?}"
+        );
+        assert!(!root.join("bg.txt").exists());
+        let cleanup = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "background_cleanup", "id": id, "force": true}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(cleanup["background_task"]["cleaned"], true);
+        let worktree = cleanup["background_task"]["worktree"]
+            .as_str()
+            .ok_or("worktree")?;
+        assert!(!std::path::Path::new(worktree).exists());
+        let recovered = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "background_recover"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert!(recovered["background_recovery"]["orphaned"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_web_actions_narrow_permissions_track_trace_messages_and_workflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-delegation")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let rt = tokio::runtime::Runtime::new()?;
+        let before = web.snapshot_for_surface(automata_core::Surface::Web);
+        let sessions_before = before["sessions"].clone();
+        let open_before = before["open_sessions"].clone();
+        let limits = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "delegation_limits",
+                    "max_concurrent": 2,
+                    "max_depth": 2,
+                    "max_children_per_parent": 2,
+                    "budget_tokens_total": 5000,
+                    "budget_tokens_per_run": 2000,
+                    "max_duration_ms": 5000
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(limits["delegation"]["limits"]["max_concurrent"], 2);
+        let started = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "delegation_start",
+                    "task": "trace child",
+                    "title": "trace child",
+                    "role": "reviewer",
+                    "model": "deepseek-flash",
+                    "effort": "low",
+                    "parent_session": "sess_demo",
+                    "program": "/bin/sh",
+                    "args": ["-c", "printf 'child summary sk-canary-1234567890' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 42 > \"$AUTOMATA_SUBAGENT_TOKENS\""],
+                    "max_tokens": 1000
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let id = started["delegation_run"]["id"]
+            .as_str()
+            .ok_or("delegation id")?
+            .to_owned();
+        let mut finished = false;
+        for _ in 0..1_000 {
+            let snapshot = web.snapshot_for_surface(automata_core::Surface::Web);
+            if snapshot["delegation"]["runs"]
+                .as_array()
+                .is_some_and(|runs| {
+                    runs.iter()
+                        .any(|run| run["id"] == id.as_str() && run["status"] == "done")
+                })
+            {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(finished, "subagent did not complete");
+        let snapshot = web.snapshot_for_surface(automata_core::Surface::Web);
+        let run = snapshot["delegation"]["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["id"] == id.as_str()))
+            .ok_or("run in snapshot")?;
+        assert_eq!(run["permissions"], json!(["read", "message"]));
+        assert_eq!(run["used_tokens"], 42);
+        assert!(run["summary"].as_str().unwrap_or("").contains("[REDACTED]"));
+        assert!(!run["summary"].as_str().unwrap_or("").contains("canary"));
+        let row = snapshot["subagents"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+            .ok_or("runtime subagent row")?;
+        assert_eq!(row["task"], "trace child");
+        assert_eq!(row["status"], "done");
+        assert!(
+            row["trace"]
+                .as_array()
+                .is_some_and(|trace| !trace.is_empty())
+        );
+        let normalize = |snap: &Value| -> Value {
+            let sessions: Vec<Value> = snap["sessions"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            json!({
+                                "id": item["id"],
+                                "title": item["title"],
+                                "status": item["status"],
+                                "active": item["active"],
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let open: Vec<Value> = snap["open_sessions"]
+                .as_array()
+                .map(|items| items.iter().map(|item| item["id"].clone()).collect())
+                .unwrap_or_default();
+            json!({"sessions": sessions, "open": open})
+        };
+        let before_norm =
+            normalize(&json!({"sessions": sessions_before, "open_sessions": open_before}));
+        assert_eq!(normalize(&snapshot), before_norm);
+        let trace = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "delegation_trace", "id": id}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let events: Vec<&str> = trace["delegation_trace"]
+            .as_array()
+            .ok_or("trace")?
+            .iter()
+            .filter_map(|entry| entry["event"].as_str())
+            .collect();
+        assert_eq!(events, vec!["spawned", "started", "completed"]);
+
+        let denied = rt.block_on(web.apply_for_surface(
+            &json!({"type": "message_send", "from": "sess_a", "to": "sess_b", "body": "hello"}),
+            automata_core::Surface::Web,
+        ));
+        assert!(denied.is_err(), "cross-session messaging must be opt-in");
+        rt.block_on(web.apply_for_surface(
+            &json!({
+                "type": "message_policy",
+                "allow_cross_session": true,
+                "allowed_sessions": ["sess_a", "sess_b"],
+                "max_messages_per_minute": 5,
+                "max_body_chars": 200
+            }),
+            automata_core::Surface::Web,
+        ))
+        .map_err(|error| error.message().to_owned())?;
+        let sent = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "message_send",
+                    "from": "sess_a",
+                    "to": "sess_b",
+                    "body": "review sk-canary-1234567890 please"
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert!(
+            !sent["message"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("canary")
+        );
+        assert!(
+            sent["message"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[REDACTED]")
+        );
+        let inbox = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "message_inbox", "session": "sess_b"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(inbox["messages"].as_array().map(Vec::len), Some(1));
+        let audit = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "message_audit", "limit": 50}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        let audit_text = audit["message_audit"].to_string();
+        assert!(
+            audit_text.contains("cross_session_disabled"),
+            "{audit_text}"
+        );
+        assert!(audit_text.contains("\"sent\""), "{audit_text}");
+        assert!(!audit_text.contains("canary"), "{audit_text}");
+        assert!(!audit_text.contains("review sk"), "{audit_text}");
+
+        let workflow = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "workflow_run",
+                    "template": {
+                        "schema_version": 1,
+                        "name": "web-artifact-check",
+                        "phases": [
+                            {
+                                "id": "build",
+                                "title": "Build artifact",
+                                "program": "/bin/sh",
+                                "args": ["-c", "printf 'web workflow output\\n' > artifact.txt"],
+                                "artifact": "artifact.txt"
+                            },
+                            {
+                                "id": "review",
+                                "title": "Review artifact",
+                                "program": "/bin/sh",
+                                "args": ["-c", "test -s artifact.txt"],
+                                "review": true
+                            },
+                            {
+                                "id": "verify",
+                                "title": "Verify output",
+                                "program": "/bin/sh",
+                                "args": ["-c", "grep -q 'web workflow output' artifact.txt"],
+                                "verify": true,
+                                "artifact": "artifact.txt"
+                            }
+                        ]
+                    }
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(workflow["workflow_run"]["verified"], true);
+        assert_eq!(workflow["workflow_run"]["status"], "completed");
+        assert_eq!(
+            workflow["workflow_run"]["artifacts"][0]["path"],
+            "artifact.txt"
+        );
+        let listed = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "workflow_list"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            listed["delegation"]["workflows"].as_array().map(Vec::len),
+            Some(1)
+        );
+        Ok(())
+    }
+    #[test]
+    fn plugin_registry_web_actions_cover_lifecycle_and_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use automata_plugins::manager::artifact_tree_digest;
+        use automata_plugins::registry::{
+            REGISTRY_SCHEMA, RegistryCompatibility, RegistryIndex, RegistryPackage,
+            RegistryRevocations, RegistryVersion, version_signing_payload,
+        };
+        use automata_plugins::security::hex_encode;
+        use automata_plugins::{MANIFEST_VERSION, PluginManifest, RuntimePart, all_targets};
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let workspace = automata_testkit::TempDir::new("web-registry")?;
+        let root = workspace.path();
+        let registry_dir = root.join(".automata/registry");
+        std::fs::create_dir_all(&registry_dir)?;
+        let config = "# operator config\n[extensions.plugins.demo]\nenabled = true\n";
+        std::fs::write(root.join(".automata/config.toml"), config)?;
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut artifacts = Vec::new();
+        for version in ["0.1.0", "0.2.0"] {
+            let dir = registry_dir.join(format!("artifacts/demo-{version}"));
+            std::fs::create_dir_all(&dir)?;
+            let manifest = PluginManifest {
+                name: String::from("demo"),
+                version: version.to_owned(),
+                description: String::from("Web registry fixture"),
+                entry: String::from("probe"),
+                capabilities: Vec::new(),
+                digest: None,
+                targets: all_targets(),
+                manifest_version: MANIFEST_VERSION,
+                runtime: Some(RuntimePart {
+                    capabilities: vec![String::from("tool:register")],
+                }),
+                ui: None,
+                publisher: None,
+                signature: None,
+                env: Vec::new(),
+                require_sandbox: false,
+            };
+            std::fs::write(dir.join("plugin.toml"), toml::to_string(&manifest)?)?;
+            let probe = dir.join("probe");
+            std::fs::write(&probe, format!("#!/bin/sh\necho demo {version}\n"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))?;
+            }
+            artifacts.push((
+                version,
+                dir,
+                artifact_tree_digest(&registry_dir.join(format!("artifacts/demo-{version}")))?,
+            ));
+        }
+        let mut package = RegistryPackage {
+            name: String::from("acme/demo"),
+            publisher: String::from("acme"),
+            description: String::from("Web registry fixture"),
+            docs: String::from("docs/demo.md"),
+            screenshots: Vec::new(),
+            capabilities: vec![String::from("tool:register")],
+            compatibility: RegistryCompatibility {
+                min_host_version: String::from("0.1.0"),
+                max_host_version: Some(String::from("1.0.0")),
+                manifest_versions: vec![2],
+                schema_versions: vec![1],
+            },
+            versions: Vec::new(),
+        };
+        for (version, _dir, digest) in &artifacts {
+            let mut entry = RegistryVersion {
+                version: (*version).to_owned(),
+                digest: digest.clone(),
+                signature: "00".repeat(64),
+                artifact: Some(format!("artifacts/demo-{version}")),
+                manifest_version: 2,
+                schema_version: 1,
+                yanked: false,
+                revoked: None,
+            };
+            let payload = version_signing_payload(&package, &entry)?;
+            entry.signature = hex_encode(pair.sign(&payload).as_ref());
+            package.versions.push(entry);
+        }
+        let index = registry_dir.join("index.json");
+        let write_index = |index_data: &RegistryIndex| -> Result<(), Box<dyn std::error::Error>> {
+            std::fs::write(&index, serde_json::to_string_pretty(index_data)?)?;
+            Ok(())
+        };
+        let mut index_data = RegistryIndex {
+            schema: REGISTRY_SCHEMA.to_owned(),
+            packages: vec![package],
+            revoked: RegistryRevocations::default(),
+        };
+        write_index(&index_data)?;
+        std::fs::write(
+            registry_dir.join("plugin-trust.toml"),
+            format!(
+                "version = 1\nrequire_signed = true\n[keys]\nacme = \"{}\"\n",
+                hex_encode(pair.public_key().as_ref())
+            ),
+        )?;
+        assert!(UI_ACTIONS.contains(&"plugin_registry_install"));
+        let web = WebState::new_with_workspace(root, 0);
+        lock(&web.inner).workspace_path = root.display().to_string();
+        let rt = tokio::runtime::Runtime::new()?;
+        let plugin_dir = root.join(".automata/plugins/demo");
+        let preview = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "plugin_registry_preview",
+                    "package": "acme/demo",
+                    "version": "0.1.0",
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(preview["plugin_registry_change"]["action"], "install");
+        assert_eq!(preview["plugin_registry_change"]["preview"], true);
+        assert!(!plugin_dir.exists());
+        let installed = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "plugin_registry_install",
+                    "package": "acme/demo",
+                    "version": "0.1.0",
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(installed["plugin_registry_change"]["to_version"], "0.1.0");
+        assert_eq!(
+            installed["plugin_registry"]["state"]["packages"]["acme/demo"]["version"],
+            "0.1.0"
+        );
+        assert_eq!(
+            installed["plugin_registry"]["packages"][0]["name"],
+            "acme/demo"
+        );
+        assert!(PluginManifest::load(&plugin_dir.join("plugin.toml")).is_ok());
+        let updated = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "plugin_registry_update", "package": "acme/demo"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(updated["plugin_registry_change"]["to_version"], "0.2.0");
+        assert_eq!(
+            PluginManifest::load(&plugin_dir.join("plugin.toml"))?.version,
+            "0.2.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".automata/config.toml"))?,
+            config
+        );
+        let disabled = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "plugin_registry_disable", "package": "acme/demo"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            disabled["plugin_registry"]["state"]["packages"]["acme/demo"]["disabled"],
+            true
+        );
+        assert!(!plugin_dir.exists());
+        rt.block_on(web.apply_for_surface(
+            &json!({"type": "plugin_registry_enable", "package": "acme/demo"}),
+            automata_core::Surface::Web,
+        ))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(plugin_dir.join("plugin.toml").is_file());
+        let rolled = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "plugin_registry_rollback", "package": "acme/demo"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(rolled["plugin_registry_change"]["to_version"], "0.1.0");
+        assert_eq!(
+            PluginManifest::load(&plugin_dir.join("plugin.toml"))?.version,
+            "0.1.0"
+        );
+        let incompatible = rt.block_on(web.apply_for_surface(
+            &json!({
+                "type": "plugin_registry_update",
+                "package": "acme/demo",
+                "host_version": "0.0.1",
+            }),
+            automata_core::Surface::Web,
+        ));
+        assert!(
+            incompatible
+                .err()
+                .is_some_and(|error| error.message().contains("incompatible host version"))
+        );
+        let probe = registry_dir.join("artifacts/demo-0.2.0/probe");
+        let original = std::fs::read(&probe)?;
+        std::fs::write(&probe, b"#!/bin/sh\necho tampered\n")?;
+        let tampered = rt.block_on(web.apply_for_surface(
+            &json!({"type": "plugin_registry_update", "package": "acme/demo"}),
+            automata_core::Surface::Web,
+        ));
+        assert!(
+            tampered
+                .err()
+                .is_some_and(|error| error.message().contains("digest"))
+        );
+        std::fs::write(&probe, original)?;
+        index_data
+            .revoked
+            .publishers
+            .insert(String::from("acme"), String::from("compromised"));
+        write_index(&index_data)?;
+        let revoked = rt.block_on(web.apply_for_surface(
+            &json!({"type": "plugin_registry_update", "package": "acme/demo"}),
+            automata_core::Surface::Web,
+        ));
+        assert!(
+            revoked
+                .err()
+                .is_some_and(|error| error.message().contains("revoked"))
+        );
+        Ok(())
+    }
+    #[test]
+    fn admin_web_actions_enforce_mock_idp_scim_rbac_and_break_glass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = automata_testkit::TempDir::new("web-admin")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        lock(&web.inner).workspace_path = workspace.path().display().to_string();
+        let rt = tokio::runtime::Runtime::new()?;
+        let apply = |action: serde_json::Value| {
+            rt.block_on(web.apply_for_surface(&action, automata_core::Surface::Web))
+        };
+        let bootstrapped = apply(json!({
+            "type": "admin_bootstrap",
+            "org_id": "org_1",
+            "name": "Acme",
+            "owner": "alice",
+            "provider": {
+                "issuer": "https://idp.example",
+                "client_id": "automata",
+                "allowed_email_domains": ["acme.example"]
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(bootstrapped["admin"]["bootstrapped"], true);
+        assert_eq!(
+            bootstrapped["admin"]["state"]["organization"]["members"]["alice"]["role"],
+            "owner"
+        );
+        let duplicate = apply(json!({
+            "type": "admin_bootstrap",
+            "org_id": "org_2",
+            "name": "Other",
+            "owner": "alice"
+        }));
+        assert!(
+            duplicate
+                .err()
+                .is_some_and(|error| error.message().contains("already bootstrapped"))
+        );
+        apply(json!({
+            "type": "admin_scim_group_set",
+            "actor": "alice",
+            "group": "eng",
+            "display_name": "Engineering",
+            "role": "member"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        apply(json!({
+            "type": "admin_scim_group_set",
+            "actor": "alice",
+            "group": "audit",
+            "display_name": "Audit",
+            "role": "auditor"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let logged_in = apply(json!({
+            "type": "admin_oidc_login",
+            "actor": "alice",
+            "now_ms": 100,
+            "claims": {
+                "issuer": "https://idp.example",
+                "client_id": "automata",
+                "subject": "bob",
+                "email": "bob@acme.example",
+                "email_verified": true,
+                "groups": ["eng"],
+                "display_name": "Bob"
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(logged_in["admin_login"]["id"], "bob");
+        assert_eq!(
+            logged_in["admin"]["state"]["organization"]["members"]["bob"]["role"],
+            "member"
+        );
+        let allowed = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "write",
+            "now_ms": 101
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(allowed["admin_authorization"]["allowed"], true);
+        assert_eq!(allowed["admin_authorization"]["role"], "member");
+        let bad_issuer = apply(json!({
+            "type": "admin_oidc_login",
+            "actor": "alice",
+            "now_ms": 102,
+            "claims": {
+                "issuer": "https://evil.example",
+                "client_id": "automata",
+                "subject": "mallory",
+                "email": "mallory@acme.example",
+                "email_verified": true,
+                "groups": ["audit"]
+            }
+        }));
+        assert!(
+            bad_issuer
+                .err()
+                .is_some_and(|error| error.message().contains("issuer"))
+        );
+        let synced = apply(json!({
+            "type": "admin_scim_user_sync",
+            "actor": "alice",
+            "now_ms": 103,
+            "user": {
+                "id": "bob",
+                "user_name": "bob@acme.example",
+                "display_name": "Bob",
+                "active": true,
+                "groups": ["audit"]
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            synced["admin"]["state"]["organization"]["members"]["bob"]["role"],
+            "auditor"
+        );
+        let read_only = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "write",
+            "now_ms": 104
+        }));
+        assert!(
+            read_only
+                .err()
+                .is_some_and(|error| error.message().contains("not allowed"))
+        );
+        let audit_read = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "export_audit",
+            "now_ms": 104
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(audit_read["admin_authorization"]["role"], "auditor");
+        apply(json!({
+            "type": "admin_member_add",
+            "actor": "alice",
+            "user_id": "carol",
+            "role": "admin",
+            "now_ms": 105
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let escalation = apply(json!({
+            "type": "admin_member_role",
+            "actor": "carol",
+            "user_id": "bob",
+            "role": "owner",
+            "now_ms": 106
+        }));
+        assert!(
+            escalation
+                .err()
+                .is_some_and(|error| error.message().contains("owner"))
+        );
+        let owner_protect = apply(json!({
+            "type": "admin_member_remove",
+            "actor": "carol",
+            "user_id": "alice",
+            "now_ms": 107
+        }));
+        assert!(owner_protect.is_err());
+        apply(json!({
+            "type": "admin_service_account_create",
+            "actor": "alice",
+            "account": "ci",
+            "role": "admin",
+            "expires_at_ms": 500,
+            "now_ms": 110
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let token_allowed = apply(json!({
+            "type": "admin_authorize",
+            "account": "ci",
+            "permission": "manage_tokens",
+            "now_ms": 200
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(token_allowed["admin_authorization"]["role"], "admin");
+        let token_expired = apply(json!({
+            "type": "admin_authorize",
+            "account": "ci",
+            "permission": "read",
+            "now_ms": 501
+        }));
+        assert!(
+            token_expired
+                .err()
+                .is_some_and(|error| error.message().contains("inactive or expired"))
+        );
+        apply(json!({
+            "type": "admin_break_glass_issue",
+            "actor": "alice",
+            "grant_id": "g1",
+            "user_id": "carol",
+            "expires_at_ms": 900,
+            "now_ms": 300
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let deprovision = apply(json!({
+            "type": "admin_scim_user_sync",
+            "actor": "alice",
+            "now_ms": 310,
+            "user": {
+                "id": "bob",
+                "user_name": "bob@acme.example",
+                "active": false,
+                "groups": []
+            }
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(
+            deprovision["admin"]["state"]["organization"]["members"]
+                .get("bob")
+                .is_none()
+        );
+        let gone = apply(json!({
+            "type": "admin_authorize",
+            "actor": "bob",
+            "permission": "read",
+            "now_ms": 311
+        }));
+        assert!(gone.is_err());
+        apply(json!({
+            "type": "admin_break_glass_redeem",
+            "grant_id": "g1",
+            "user_id": "carol",
+            "now_ms": 400
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        let owner_delete = apply(json!({
+            "type": "admin_authorize",
+            "actor": "carol",
+            "permission": "delete_organization",
+            "now_ms": 401
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(owner_delete["admin_authorization"]["role"], "owner");
+        let replayed = apply(json!({
+            "type": "admin_break_glass_redeem",
+            "grant_id": "g1",
+            "user_id": "carol",
+            "now_ms": 402
+        }));
+        assert!(
+            replayed
+                .err()
+                .is_some_and(|error| error.message().contains("break-glass"))
+        );
+        Ok(())
+    }
+    #[test]
+    fn web_session_search_and_memory_actions_enforce_opt_in_and_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use automata_session::search::{SearchDocument, SessionSearchIndex};
+
+        let workspace = automata_testkit::TempDir::new("web-search-memory")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        lock(&web.inner).workspace_path = workspace.path().display().to_string();
+        let rt = tokio::runtime::Runtime::new()?;
+        let apply = |action: serde_json::Value| {
+            rt.block_on(web.apply_for_surface(&action, automata_core::Surface::Web))
+        };
+        let rebuilt = apply(json!({"type": "session_search_rebuild"}))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(rebuilt["session_search"]["documents"], 0);
+        let mut index = SessionSearchIndex::new();
+        index.upsert(SearchDocument {
+            workspace: workspace.path().display().to_string(),
+            session_id: String::from("s1"),
+            seq: 2,
+            timestamp_ms: 2_000,
+            kind: String::from("prompt"),
+            text: String::from("parser streaming bug"),
+            tool: None,
+            status: Some(String::from("complete")),
+            archived: false,
+            deleted: false,
+            redacted: false,
+        })?;
+        SearchService::new(workspace.path()).save_index(&index)?;
+        let searched = apply(json!({
+            "type": "session_search",
+            "query": "parser",
+            "session_id": "s1",
+            "status": "complete"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            searched["session_search_hits"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(searched["session_search_hits"][0]["seq"], 2);
+        assert_eq!(searched["session_search"]["documents"], 1);
+        let pruned = apply(json!({
+            "type": "session_search",
+            "query": "parser",
+            "retention_days": 1,
+            "now_ms": 100_000_000_u64
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            pruned["session_search_hits"].as_array().map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(pruned["session_search"]["documents"], 0);
+
+        let default_state =
+            apply(json!({"type": "memory_state"})).map_err(|error| error.message().to_owned())?;
+        assert_eq!(default_state["memory"]["policy"]["enabled"], false);
+        let disabled = apply(json!({
+            "type": "memory_remember",
+            "id": "m0",
+            "text": "should refuse",
+            "scope": "workspace"
+        }));
+        assert!(
+            disabled
+                .err()
+                .is_some_and(|error| error.message().contains("disabled"))
+        );
+        let configured = apply(json!({
+            "type": "memory_configure",
+            "enabled": true,
+            "allowed_scopes": ["session", "workspace"]
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(configured["memory"]["policy"]["enabled"], true);
+        let remembered = apply(json!({
+            "type": "memory_remember",
+            "id": "m1",
+            "text": "release retry policy",
+            "scope": "workspace",
+            "tags": ["deploy"],
+            "now_ms": 1_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(remembered["memory_changed"], true);
+        let secret = apply(json!({
+            "type": "memory_remember",
+            "id": "m2",
+            "text": "release token sk-canary-123456",
+            "scope": "workspace",
+            "now_ms": 1_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(!secret.to_string().contains("sk-canary"));
+        assert!(secret.to_string().contains("[REDACTED]"));
+        let session_entry = apply(json!({
+            "type": "memory_remember",
+            "id": "m3",
+            "text": "release session only",
+            "scope": "session",
+            "session_id": "s1",
+            "now_ms": 1_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(session_entry["memory_changed"], true);
+        let hits = apply(json!({
+            "type": "memory_retrieve",
+            "query": "release retry",
+            "session_id": "s1",
+            "now_ms": 2_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(
+            hits["memory_matches"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["entry"]["id"] == "m1"))
+        );
+        let global_disabled = apply(json!({
+            "type": "memory_remember",
+            "id": "m4",
+            "text": "global memory",
+            "scope": "global",
+            "now_ms": 1_000
+        }));
+        assert!(
+            global_disabled
+                .err()
+                .is_some_and(|error| error.message().contains("scope"))
+        );
+        let cleared = apply(json!({
+            "type": "memory_clear",
+            "scope": "workspace"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(cleared["memory_removed"], 2);
+        let remaining = apply(json!({
+            "type": "memory_retrieve",
+            "query": "release",
+            "session_id": "s1",
+            "now_ms": 2_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(
+            remaining["memory_matches"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item["entry"]["id"] != "m1"))
+        );
+        let deleted = apply(json!({"type": "memory_delete", "id": "m3"}))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(deleted["memory_removed"], true);
+        apply(json!({"type": "memory_configure", "enabled": false}))
+            .map_err(|error| error.message().to_owned())?;
+        let disabled_hits = apply(json!({
+            "type": "memory_retrieve",
+            "query": "release",
+            "session_id": "s1",
+            "now_ms": 2_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            disabled_hits["memory_matches"].as_array().map(Vec::len),
+            Some(0)
+        );
+        Ok(())
     }
 }

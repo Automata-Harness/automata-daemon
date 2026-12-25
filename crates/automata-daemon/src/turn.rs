@@ -155,6 +155,7 @@ use crate::ask::{
 };
 
 use crate::event_log::{DurablePublisher, SessionEventLogs};
+use crate::generation::{GenerationManager, ProviderLease, ReloadReport};
 use crate::permission_ask::{PermissionHub, WaitOutcome};
 
 use crate::groups::{
@@ -166,9 +167,6 @@ pub const REPL: &str = "repl";
 
 /// Show user-facing content; one call is one rendered block.
 pub const SAY: &str = "say";
-
-/// Re-execute an earlier cell's source as a new execution.
-pub const RREPL: &str = "rrepl";
 
 /// What the model reads about `repl` on every request.
 ///
@@ -182,8 +180,6 @@ const REPL_DESCRIPTION: &str = "run Python in the session's kernel; one cell is 
                                  ai.capability.list() names the catalog";
 
 const SAY_DESCRIPTION: &str = "show content to the user; kind is markdown, math or diagram";
-
-const RREPL_DESCRIPTION: &str = "run the source of earlier cell i again as a new execution";
 
 /// The hand-written prompt for the daemon's `skills` namespace.
 const SKILLS_PROMPT: &str = r#"### ai.skills
@@ -517,6 +513,7 @@ pub struct PythonKernelLauncher {
     runtime: Option<PathBuf>,
     workspace: Option<Workspace>,
     layers: Option<Layers>,
+    generations: Option<Arc<GenerationManager>>,
     skill_layers: SkillLayers,
     /// A launcher named by the caller, for a test or an embedding host. The
     /// production daemon leaves it `None` and takes the one search every
@@ -842,6 +839,7 @@ impl PythonKernelLauncher {
             runtime,
             workspace: None,
             layers: None,
+            generations: None,
             skill_layers,
             launcher: None,
             overlay_root: None,
@@ -883,6 +881,13 @@ impl PythonKernelLauncher {
     #[must_use]
     pub fn with_layers(mut self, layers: Layers) -> Self {
         self.layers = Some(layers);
+        self
+    }
+
+    /// Use the generationed reload pipeline for permissions and providers.
+    #[must_use]
+    pub fn with_generations(mut self, generations: Arc<GenerationManager>) -> Self {
+        self.generations = Some(generations);
         self
     }
 
@@ -1276,6 +1281,15 @@ impl PythonKernelLauncher {
             return Workspace::open(&self.root)
                 .map_err(|refusal| LaunchError::new(ErrorCode::PathInvalid, refusal.to_string()));
         };
+        if let Some(generations) = &self.generations {
+            let mut workspace = Workspace::open(&self.root)
+                .map_err(|refusal| LaunchError::new(ErrorCode::PathInvalid, refusal.to_string()))?;
+            let manager = Arc::clone(generations);
+            workspace = workspace.with_dynamic_policies(Arc::new(move || manager.policies()));
+            workspace =
+                workspace.with_network_allow(generations.resolved().config().network.allow.clone());
+            return Ok(workspace);
+        }
         permission_workspace(&self.root, layers)
     }
 }
@@ -2354,6 +2368,8 @@ pub struct Registry {
     /// embeddings; `serve` installs the shared cache so an invalid reload keeps
     /// serving the last accepted configuration while diagnostics are published.
     config_cache: Option<Arc<std::sync::Mutex<Option<Resolved>>>>,
+    /// Generationed reload pipeline shared with the watcher and launcher.
+    generations: Option<Arc<GenerationManager>>,
     /// The workflow questions, shared with the host that waits on them.
     ///
     /// The record and the fold are `automata-questions`'; this is the one map a
@@ -2760,6 +2776,7 @@ impl Registry {
             trust_window: Mutex::new(TrustWindow::default()),
             layers,
             config_cache: None,
+            generations: None,
             questions: Arc::new(crate::workflow_host::Questions::new()),
             asks: Arc::new(AskHub::new()),
             ask_policy: AskPolicy::Wait,
@@ -2824,6 +2841,13 @@ impl Registry {
     #[must_use]
     pub fn with_config_cache(mut self, cache: Arc<std::sync::Mutex<Option<Resolved>>>) -> Self {
         self.config_cache = Some(cache);
+        self
+    }
+
+    /// Share the generationed reload pipeline.
+    #[must_use]
+    pub fn with_generations(mut self, generations: Arc<GenerationManager>) -> Self {
+        self.generations = Some(generations);
         self
     }
 
@@ -3033,6 +3057,9 @@ impl Registry {
     /// Whether a provider is admitted, which is what a prompt checks first.
     #[must_use]
     pub fn has_provider(&self) -> bool {
+        if let Some(generations) = &self.generations {
+            return generations.snapshot().provider.is_some();
+        }
         self.provider.is_some()
     }
 
@@ -3043,8 +3070,35 @@ impl Registry {
     /// default `"default"` refuses every call with `provider.unknown_model`
     /// naming a model nobody configured.
     #[must_use]
-    pub fn model(&self) -> &str {
-        &self.model
+    pub fn model(&self) -> String {
+        self.current_model()
+    }
+
+    fn current_model(&self) -> String {
+        if let Some(generations) = &self.generations
+            && let Some(provider) = &generations.snapshot().provider
+        {
+            return provider.metadata().model.clone();
+        }
+        self.model.clone()
+    }
+
+    fn current_provider(&self) -> Option<Arc<dyn Provider + Send + Sync>> {
+        if let Some(generations) = &self.generations {
+            return generations.acquire_provider().map(|lease| lease.provider());
+        }
+        self.provider.clone()
+    }
+
+    fn current_provider_lease(
+        &self,
+    ) -> Option<(Arc<dyn Provider + Send + Sync>, Option<ProviderLease>)> {
+        if let Some(generations) = &self.generations {
+            return generations
+                .acquire_provider()
+                .map(|lease| (lease.provider(), Some(lease)));
+        }
+        self.provider.clone().map(|provider| (provider, None))
     }
 
     /// Answer the workspace graph query the TUI draws.
@@ -3429,6 +3483,9 @@ impl Registry {
     }
 
     fn resolved(&self) -> Result<Resolved, Refusal> {
+        if let Some(generations) = &self.generations {
+            return Ok(generations.resolved());
+        }
         if let Some(cache) = &self.config_cache {
             let guard = cache
                 .lock()
@@ -3457,7 +3514,8 @@ impl Registry {
     /// here, so no reason is recorded and the spend view says "not recorded".
     fn bill_run(&self, who: Attribution) {
         self.install_prices();
-        self.ledger.route(who, self.model.clone(), None, None, None);
+        self.ledger
+            .route(who, self.current_model(), None, None, None);
     }
 
     /// The persistent kernel supervisor for one session.
@@ -3491,7 +3549,7 @@ impl Registry {
     fn overrides_workspace(&self, origin: &Origin) -> bool {
         match origin {
             Origin::Builtin => false,
-            Origin::SessionFlag { .. } => true,
+            Origin::Managed(_) | Origin::SessionFlag { .. } => true,
             Origin::File(path) => self
                 .layers
                 .project_dir()
@@ -3683,6 +3741,7 @@ fn provider_kind(kind: automata_config::ProviderKind) -> &'static str {
     match kind {
         automata_config::ProviderKind::Openai => "openai",
         automata_config::ProviderKind::Anthropic => "anthropic",
+        automata_config::ProviderKind::Gemini => "gemini",
         automata_config::ProviderKind::Local => "local",
         automata_config::ProviderKind::Mock => "mock",
     }
@@ -4138,7 +4197,8 @@ fn format_default_title(workspace: &Path, topic: &str, now_ms: u64) -> String {
 /// deterministic prompt-word topic so the placeholder never stays stuck.
 #[allow(clippy::too_many_arguments)]
 fn generate_first_prompt_title(
-    provider: Arc<dyn Provider + Send + Sync>,
+    provider: Option<Arc<dyn Provider + Send + Sync>>,
+    budget: Option<(Arc<Ledger>, Attribution)>,
     model: String,
     session: SessionId,
     prompt: String,
@@ -4151,7 +4211,21 @@ fn generate_first_prompt_title(
     let _ = thread::Builder::new()
         .name(format!("automatad-title-{session}"))
         .spawn(move || {
-            let (topic, source) = match generate_model_topic(&*provider, &model, &prompt) {
+            let generated = match (provider, budget) {
+                (Some(provider), Some((ledger, who))) => match ledger.reserve(who, ONE_TURN) {
+                    Ok(reservation) => {
+                        let result = generate_model_topic(&*provider, &model, &prompt);
+                        let _ = ledger.release(reservation);
+                        result
+                    }
+                    Err(error) => Err(format!("the budget refused: {error}")),
+                },
+                (Some(provider), None) => generate_model_topic(&*provider, &model, &prompt),
+                (None, _) => Err(String::from(
+                    "no gated provider could be built from the endpoint metadata",
+                )),
+            };
+            let (topic, source) = match generated {
                 Ok(topic) => (topic, "model"),
                 Err(error) => {
                     eprintln!("automatad: session topic generation fell back: {error}");
@@ -4466,6 +4540,17 @@ impl Backend for Registry {
             session_model,
             allow_ask,
         ) = prompt_identity(&self.sessions, params.session)?;
+        let resolved = self.resolved()?;
+        let selected_model = session_model
+            .clone()
+            .unwrap_or_else(|| self.current_model());
+        if !resolved.config().managed.allows_model(&selected_model) {
+            return Err(Refusal::permission_denied(
+                "model.call",
+                &selected_model,
+                "model is refused by managed policy; add it to managed.allowed_models",
+            ));
+        }
         if self.control_for(params.session).paused() {
             return Err(Refusal::invalid_request(
                 "the harness is paused; resume it before sending a prompt",
@@ -4477,9 +4562,8 @@ impl Backend for Registry {
         if let Some(layers) = self.launcher.skill_layers() {
             lock(&skills).reload(layers);
         }
-        let provider = self
-            .provider
-            .clone()
+        let (provider, provider_lease) = self
+            .current_provider_lease()
             .ok_or_else(Refusal::provider_not_admitted)?;
         let attachment_store = self.attachments_for(params.session).ok();
         if has_prompt_images_with(&params.text, |id| {
@@ -4488,7 +4572,9 @@ impl Backend for Registry {
                 .and_then(|store| store.metadata(id).ok())
                 .map(|record| record.mime)
         }) {
-            let model_name = session_model.clone().unwrap_or_else(|| self.model.clone());
+            let model_name = session_model
+                .clone()
+                .unwrap_or_else(|| self.current_model());
             let capability = provider.capabilities(&model_name).map_err(|error| {
                 Refusal::invalid_params(format!(
                     "cannot check image input support for model {model_name}: {error}"
@@ -4556,7 +4642,7 @@ impl Backend for Registry {
             run,
             Arc::clone(&self.clock),
         ));
-        let model_name = session_model.unwrap_or_else(|| self.model.clone());
+        let model_name = session_model.unwrap_or_else(|| self.current_model());
         let title_claimed = {
             let mut sessions = lock(&self.sessions);
             sessions.get_mut(&params.session).is_some_and(|row| {
@@ -4574,8 +4660,38 @@ impl Backend for Registry {
             })
         };
         if title_claimed {
+            let live_topic = provider.requires_spend_gate();
+            let topic_provider: Option<Arc<dyn Provider + Send + Sync>> = if live_topic {
+                let metadata = provider
+                    .spend_endpoint()
+                    .map(|(name, url)| (name.to_owned(), url.to_owned()));
+                match (metadata, permission_workspace(&self.root, &self.layers)) {
+                    (Some((name, base_url)), Ok(workspace)) => {
+                        let sink_publisher = Arc::clone(&publisher);
+                        let sink_session = params.session;
+                        let gate = automata_cli::spend::SpendGate::new(workspace, name, base_url)
+                            .with_sink(Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
+                                let data =
+                                    serde_json::from_str(&audit.to_json()).unwrap_or(Value::Null);
+                                let _ = sink_publisher.publish(
+                                    PendingEvent::session(sink_session, "spend.checked")
+                                        .with_data(data),
+                                );
+                            }));
+                        Some(Arc::new(automata_cli::spend::GatedProvider::new(
+                            Arc::clone(&provider),
+                            gate,
+                        )))
+                    }
+                    _ => None,
+                }
+            } else {
+                Some(Arc::clone(&provider))
+            };
+            let topic_budget = live_topic.then(|| (Arc::clone(&self.ledger), who.clone()));
             generate_first_prompt_title(
-                Arc::clone(&provider),
+                topic_provider,
+                topic_budget,
                 model_name.clone(),
                 params.session,
                 params.text.clone(),
@@ -4631,6 +4747,7 @@ impl Backend for Registry {
         control.reset_stop();
         let input = RunInput {
             provider,
+            provider_lease,
             ledger: Arc::clone(&self.ledger),
             clock: Arc::clone(&self.clock),
             launcher: Arc::clone(&self.launcher),
@@ -4701,10 +4818,11 @@ impl Backend for Registry {
         let resolved = self.resolved()?;
         let config = resolved.config();
         let routing = &config.routing;
+        let managed = &config.managed;
         let current = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone())
-            .unwrap_or_else(|| self.model.clone());
+            .unwrap_or_else(|| self.current_model());
         let lookup = |name: &str| -> Option<(String, automata_config::ModelRoute)> {
             routing
                 .models
@@ -4728,6 +4846,18 @@ impl Backend for Registry {
                     "model `{requested}` is not in routing.models"
                 )));
             };
+            let allowed = managed.allows_model(&key)
+                || target
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| managed.allows_model(model));
+            if !allowed {
+                return Err(Refusal::permission_denied(
+                    "model.call",
+                    &key,
+                    "model is refused by managed policy; add it to managed.allowed_models",
+                ));
+            }
             if let (Some(serving), Some(target_provider)) = (&current_provider, &target.provider)
                 && serving != target_provider
             {
@@ -4750,7 +4880,7 @@ impl Backend for Registry {
         let selected = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone())
-            .unwrap_or_else(|| self.model.clone());
+            .unwrap_or_else(|| self.current_model());
         let route = lookup(&selected);
         let provider = route.as_ref().and_then(|(_, route)| route.provider.clone());
         let offered = routing
@@ -5047,7 +5177,7 @@ impl Backend for Registry {
         let session_model = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone());
-        let model = session_model.unwrap_or_else(|| self.model.clone());
+        let model = session_model.unwrap_or_else(|| self.current_model());
         let resolved = self.resolved()?;
         let config = resolved.config();
         let routing = &config.routing;
@@ -5237,7 +5367,7 @@ impl Backend for Registry {
                     round_queue: None,
                     control: Arc::new(HarnessControl::new()),
                 };
-                let Some((tools, _skills)) =
+                let Some((tools, _skills, _workspace)) =
                     start_run_tools(&interpreter, &events, &wakes, &runs, &kernel, &tooling)
                 else {
                     return;
@@ -6159,7 +6289,7 @@ impl Backend for Registry {
                     .default_model
                     .clone()
                     .unwrap_or_else(|| "-".to_owned()),
-                key: crate::key_presence::presence(&self.secrets, name),
+                key: crate::key_presence::presence_with_entry(&self.secrets, name, Some(entry)),
             })
             .collect();
         let mut notes = Vec::new();
@@ -6534,13 +6664,48 @@ impl Backend for Registry {
                 params.hash.as_deref(),
             )
             .map_err(|error| write_refusal(&error))?;
-        let resolved =
-            resolve(&self.layers).map_err(|error| Refusal::invalid_params(error.to_string()))?;
-        if let Some(cache) = &self.config_cache {
-            *cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
-        }
+        let resolved = if let Some(generations) = &self.generations {
+            match generations.reload(false) {
+                ReloadReport::Updated { snapshot, .. } => {
+                    if let Some(cache) = &self.config_cache {
+                        *cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(snapshot.resolved.clone());
+                    }
+                    snapshot.resolved.clone()
+                }
+                ReloadReport::Unchanged { .. } => {
+                    let resolved = generations.resolved();
+                    if let Some(cache) = &self.config_cache {
+                        *cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(resolved.clone());
+                    }
+                    resolved
+                }
+                ReloadReport::Rejected { diagnostic } => {
+                    return Err(Refusal::invalid_params(format!(
+                        "config.set stage rejected by {} at file {:?} key {:?}: {}; generation {} remains in force",
+                        diagnostic.component,
+                        diagnostic.file,
+                        diagnostic.key,
+                        diagnostic.message,
+                        diagnostic.generation
+                    )));
+                }
+            }
+        } else {
+            let resolved = resolve(&self.layers)
+                .map_err(|error| Refusal::invalid_params(error.to_string()))?;
+            if let Some(cache) = &self.config_cache {
+                *cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+            }
+            resolved
+        };
         let explanation = resolved
             .explain(&params.key)
             .map_err(|error| Refusal::invalid_params(error.to_string()))?;
@@ -6788,6 +6953,17 @@ impl Backend for Registry {
             &refused_artifacts,
             now,
         )?;
+        if !params.answers.is_empty()
+            && let Some(generations) = &self.generations
+        {
+            let _ = generations.reload(false);
+            if let Some(cache) = &self.config_cache {
+                *cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(generations.resolved());
+            }
+        }
 
         let (verdicts, pending, expired, expires_in_ms) =
             Self::trust_state(&gate, &mut window, answerable, span, now);
@@ -6831,10 +7007,10 @@ impl Backend for Registry {
                 .with_run(params.session, run)
                 .with_envs(self.workflow_env.clone())
                 .with_model(
-                    self.provider.clone(),
+                    self.current_provider(),
                     Arc::clone(&self.ledger),
                     Arc::clone(&self.clock),
-                    self.model.clone(),
+                    self.current_model(),
                     self.reserve,
                     self.limits,
                 )
@@ -7139,9 +7315,13 @@ impl Backend for Registry {
         // `[permissions]` table the launcher hands a run. A decision computed
         // here instead would be a second resolver, and the first time the two
         // disagreed a person would be told a rule that did not refuse them.
-        let resolved = self.resolved()?;
-        let policies = crate::permissions::policies(&resolved, &self.layers)
-            .map_err(|error| Refusal::invalid_params(error.to_string()))?;
+        let policies = if let Some(generations) = &self.generations {
+            generations.policies()
+        } else {
+            let resolved = self.resolved()?;
+            crate::permissions::policies(&resolved, &self.layers)
+                .map_err(|error| Refusal::invalid_params(error.to_string()))?
+        };
         let mut broker =
             Broker::new(&self.root).map_err(|error| Refusal::internal(error.to_string()))?;
         for policy in policies {
@@ -8201,6 +8381,7 @@ fn wake_message(batch: &Batch) -> String {
 /// Everything one run thread owns.
 struct RunInput {
     provider: Arc<dyn Provider + Send + Sync>,
+    provider_lease: Option<ProviderLease>,
     ledger: Arc<Ledger>,
     clock: Arc<dyn Clock + Send + Sync>,
     launcher: Arc<dyn KernelLauncher>,
@@ -8316,7 +8497,7 @@ fn start_run_tools(
     runs: &Shared<BTreeMap<RunId, RunRow>>,
     kernel: &Arc<Mutex<Option<CancelHandle>>>,
     tooling: &RunTooling,
-) -> Option<(RunTools, Option<PreparedOverlays>)> {
+) -> Option<(RunTools, Option<PreparedOverlays>, Workspace)> {
     let workspace = match interpreter.ensure_ready(true) {
         Ok(workspace) => workspace,
         Err(error) => {
@@ -8334,7 +8515,7 @@ fn start_run_tools(
         wakes,
         tooling,
     ) {
-        Ok(tools) => Some((tools, None)),
+        Ok((tools, workspace)) => Some((tools, None, workspace)),
         Err(error) => {
             fail_run(
                 events,
@@ -8847,7 +9028,7 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     input
         .events
         .emit("run.started", serde_json::json!({"run": run.to_string()}));
-    let Some((tools, _skills)) = start_run_tools(
+    let Some((tools, _skills, workspace)) = start_run_tools(
         &input.interpreter,
         &input.events,
         &input.wakes,
@@ -8894,8 +9075,39 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     .with_module_prompts(module_prompts);
     let counts = Mutex::new(Counts::default());
     let sink = RunSink::new(input.events.clone(), &counts);
+    let provider: Arc<dyn Provider + Send + Sync> = if input.provider.requires_spend_gate() {
+        let Some((provider_name, base_url)) = input.provider.spend_endpoint() else {
+            fail_run(
+                &input.events,
+                &input.runs,
+                &input.wakes,
+                ErrorCode::ProviderNotAdmitted,
+                "live provider has no pre-spend endpoint metadata",
+            );
+            return abandon_launch(input);
+        };
+        let events = input.events.clone();
+        let sink = Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
+            events.emit(
+                "spend.checked",
+                serde_json::from_str(&audit.to_json()).unwrap_or(serde_json::Value::Null),
+            );
+        });
+        let gate = automata_cli::spend::SpendGate::new(
+            workspace,
+            provider_name.to_owned(),
+            base_url.to_owned(),
+        )
+        .with_sink(sink);
+        Arc::new(automata_cli::spend::GatedProvider::new(
+            Arc::clone(&input.provider),
+            gate,
+        ))
+    } else {
+        Arc::clone(&input.provider)
+    };
     let agent = Agent::new(
-        &*input.provider,
+        &*provider,
         &input.ledger,
         &*input.clock,
         input.who.clone(),
@@ -10021,6 +10233,19 @@ impl PermissionAsker for DaemonPermissionAsker {
 /// Every parameter carries a description: a schema error returns the tool's
 /// definition, so a model that guessed an argument name reads the accepted
 /// shape in the error itself.
+/// Typed refusal for a retired legacy tool name, pointing at its replacement.
+fn legacy_tool_removed(name: &str) -> Option<automata_agent::ToolError> {
+    if name == "rrepl" {
+        return Some(automata_agent::ToolError::Refused {
+            code: ErrorCode::ToolRemoved,
+            message: String::from(
+                "tool.removed: 'rrepl' was removed; use terminal_run or automata.terminal.run with a terminal id instead",
+            ),
+        });
+    }
+    None
+}
+
 fn run_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(REPL, REPL_DESCRIPTION).with_parameters(serde_json::json!({
@@ -10046,18 +10271,6 @@ fn run_tool_definitions() -> Vec<ToolDefinition> {
                 "title": {"type": "string", "description": "an optional heading for the block"}
             },
             "required": ["kind", "text"],
-            "additionalProperties": false,
-        })),
-        ToolDefinition::new(RREPL, RREPL_DESCRIPTION).with_parameters(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "i": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "the zero-based index of the earlier cell to run again",
-                }
-            },
-            "required": ["i"],
             "additionalProperties": false,
         })),
     ]
@@ -10099,7 +10312,7 @@ impl RunTools {
         events: RunEvents,
         wakes: &Arc<WakeSink>,
         tooling: &RunTooling,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Workspace), String> {
         let ask_handle =
             tooling
                 .asks
@@ -10152,22 +10365,25 @@ impl RunTools {
                 }),
             );
         }
-        Ok(Self {
-            kernel,
-            bridge: RefCell::new(bridge),
-            module_prompts,
-            events,
-            wakes: Arc::clone(wakes),
-            definitions,
-            cells: RefCell::new(Vec::new()),
-            cell_timeout: tooling.cell_timeout,
-            clock: tooling.clock,
-            ask: Some(ask_handle),
-            injected: Arc::clone(&tooling.injected),
-            round_queue: tooling.round_queue.clone(),
-            control: Arc::clone(&tooling.control),
-            cancel: tooling.cancel.clone(),
-        })
+        Ok((
+            Self {
+                kernel,
+                bridge: RefCell::new(bridge),
+                module_prompts,
+                events,
+                wakes: Arc::clone(wakes),
+                definitions,
+                cells: RefCell::new(Vec::new()),
+                cell_timeout: tooling.cell_timeout,
+                clock: tooling.clock,
+                ask: Some(ask_handle),
+                injected: Arc::clone(&tooling.injected),
+                round_queue: tooling.round_queue.clone(),
+                control: Arc::clone(&tooling.control),
+                cancel: tooling.cancel.clone(),
+            },
+            workspace,
+        ))
     }
 
     /// The prompts of the REPL modules bound to this run.
@@ -10395,6 +10611,10 @@ impl automata_agent::Tools for RunTools {
         }
         let name = request.name();
         let raw = request.call().arguments.as_str();
+        if let Some(error) = legacy_tool_removed(name) {
+            self.note(request.call_id(), name, raw, false, &summary_of(&error));
+            return Err(error);
+        }
         match name {
             SAY => self.call_say(request, raw),
             REPL => {
@@ -10408,28 +10628,6 @@ impl automata_agent::Tools for RunTools {
                 let index = self.cells.borrow().len();
                 self.cells.borrow_mut().push(code.clone());
                 self.call_cell(request, REPL, &code, None, index)
-            }
-            RREPL => {
-                let target = match rerun_index(raw) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        self.note(request.call_id(), name, raw, false, &summary_of(&error));
-                        return Err(error);
-                    }
-                };
-                let code = match self.cells.borrow().get(target).cloned() {
-                    Some(code) => code,
-                    None => {
-                        let error = automata_agent::ToolError::Schema {
-                            detail: format!("`$.i`: no executed cell {target}"),
-                        };
-                        self.note(request.call_id(), name, raw, false, &summary_of(&error));
-                        return Err(error);
-                    }
-                };
-                let index = self.cells.borrow().len();
-                self.cells.borrow_mut().push(code.clone());
-                self.call_cell(request, RREPL, &code, Some(target), index)
             }
             _ => Err(automata_agent::ToolError::Unknown {
                 name: name.to_owned(),
@@ -10741,6 +10939,18 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+/// The MCP servers visible after the managed server allowlist.
+fn managed_mcp_servers<'a>(
+    catalog: &'a automata_repl_mcp::Config,
+    managed: &automata_config::EffectiveManaged,
+) -> Vec<&'a automata_repl_mcp::Server> {
+    catalog
+        .list()
+        .into_iter()
+        .filter(|server| managed.allows_mcp_server(server.name()))
+        .collect()
+}
+
 fn mount_repl_mcp(mcp: &automata_tools::mcp::Mcp, workspace: &Workspace) -> Result<(), String> {
     check_repl_tool_trust(workspace)?;
     let catalog = automata_repl_mcp::Config::load(&automata_repl_mcp::Discovery::for_workspace(
@@ -10750,12 +10960,15 @@ fn mount_repl_mcp(mcp: &automata_tools::mcp::Mcp, workspace: &Workspace) -> Resu
         eprintln!("automatad: repl-mcp declaration refused: {error}");
         mcp_lifecycle(workspace, "config", "config", "refused", &error.to_string());
     }
-    if catalog.list().is_empty() {
+    let managed = automata_config::managed_policy_for_root(workspace.root())
+        .map_err(|error| format!("managed policy: {error}"))?;
+    let servers = managed_mcp_servers(&catalog, &managed);
+    if servers.is_empty() {
         return Ok(());
     }
     let launcher_path = automata_sandbox::launcher::path()?;
     let launcher = automata_mcp::Launcher::at(launcher_path)?;
-    for server in catalog.list() {
+    for server in servers {
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
                 let command = server
@@ -11728,24 +11941,6 @@ fn code_of(raw: &str) -> Result<String, automata_agent::ToolError> {
         })
 }
 
-/// The earlier cell index in an `rrepl` call's arguments.
-fn rerun_index(raw: &str) -> Result<usize, automata_agent::ToolError> {
-    let arguments: Value =
-        serde_json::from_str(raw).map_err(|error| automata_agent::ToolError::Schema {
-            detail: format!("the arguments are not JSON: {error}"),
-        })?;
-    let index = arguments
-        .get("i")
-        .and_then(Value::as_i64)
-        .filter(|index| *index >= 0)
-        .ok_or_else(|| automata_agent::ToolError::Schema {
-            detail: String::from("`$.i`: expected a non-negative integer cell index"),
-        })?;
-    usize::try_from(index).map_err(|_| automata_agent::ToolError::Schema {
-        detail: String::from("`$.i`: cell index does not fit this platform"),
-    })
-}
-
 /// A one-line digest of the code, for the event log.
 fn digest_arguments(code: &str) -> String {
     clip_one_line(code, 120)
@@ -12400,6 +12595,21 @@ name = "on_success"
     /// The schema travels in the request's tool list; a description that
     /// restated it would pay the schema tax twice and grow with the capability
     /// surface (`SPEC.md` section 6 mechanisms 1 and 2).
+    #[test]
+    fn removed_legacy_tools_return_typed_migration_errors() {
+        assert!(
+            run_tool_definitions()
+                .iter()
+                .all(|definition| definition.name != "rrepl"),
+            "rrepl must not be advertised to the model"
+        );
+        let error = legacy_tool_removed("rrepl").expect("rrepl removal error");
+        assert_eq!(error.code(), ErrorCode::ToolRemoved);
+        assert!(error.message().contains("automata.terminal.run"));
+        assert!(error.message().contains("terminal_run"));
+        assert!(legacy_tool_removed("repl").is_none());
+    }
+
     #[test]
     fn the_repl_description_is_one_line_and_does_not_restate_the_schema() {
         const CHARS: usize = 220;
@@ -15927,6 +16137,7 @@ refused";
         ));
         Ok(RunInput {
             provider: scripted(Vec::new()).provider,
+            provider_lease: None,
             ledger: default_ledger(),
             clock: Arc::new(automata_agent::SystemClock),
             launcher: Arc::clone(&launcher),
@@ -19901,6 +20112,74 @@ job.wait()"#;
             refusal_code(refused)?,
             automata_proto::error::Code::ProviderNotAdmitted,
             "a daemon with no provider says so before minting a run id"
+        );
+        acceptor.join().map_err(|_| "the accept thread panicked")?;
+        cleanup(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_prompt_without_a_spend_grant_sends_nothing_and_falls_back()
+    -> Result<(), Box<dyn Error>> {
+        let directory = scratch("live-spend-default-deny")?;
+        let workspace = directory.join("workspace");
+        fs::create_dir(&workspace)?;
+        let socket = socket_in(&directory);
+        let script = scripted(vec![answer("this body must never be sent")]);
+        let transport = Arc::clone(&script.transport);
+        let live: Arc<dyn Provider + Send + Sync> =
+            Arc::new(automata_cli::spend::LiveProvider::new(
+                script.provider,
+                "live-test",
+                "https://api.example/v1",
+            ));
+        let backend = running_over(&workspace, live, default_ledger())?;
+        let acceptor = listen(&socket, backend, 2)?;
+        let mut alice = connect(&socket)?;
+        hello(&mut alice)?;
+        let mut bob = connect(&socket)?;
+        hello(&mut bob)?;
+        subscribe(&mut bob, None)?;
+        let created: SessionCreated = alice.call(
+            Method::SessionCreate,
+            &SessionCreate {
+                title: Some("New session".to_owned()),
+                agent: None,
+            },
+        )?;
+        let _accepted: PromptAccepted = alice.call(
+            Method::SessionPrompt,
+            &SessionPrompt {
+                session: created.session,
+                text: "say hi".to_owned(),
+            },
+        )?;
+        let events = read_until(&mut bob, 60, |events| {
+            events.iter().any(|event| event.kind == "run.finished")
+                && events.iter().any(|event| event.kind == "session.renamed")
+        })?;
+        assert_eq!(
+            transport.sends(),
+            0,
+            "a denied live call or title probe opened the transport"
+        );
+        let error = event(&events, "error.recorded")?;
+        assert_eq!(data(error, "code", "error.recorded")?, "permission.denied");
+        let checked = events
+            .iter()
+            .find_map(|event| (event.kind == "spend.checked").then(|| event.data.clone()))
+            .ok_or("no spend.checked audit event")?;
+        assert_eq!(checked["action"], "model.call");
+        assert_eq!(checked["decision"], "deny");
+        assert_eq!(checked["code"], "permission.denied");
+        let renamed = event(&events, "session.renamed")?;
+        assert_eq!(data(renamed, "source", "session.renamed")?, "fallback");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == "model_call.started"),
+            "a denied run started no model call: {:?}",
+            kinds(&events)
         );
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
@@ -28013,6 +28292,76 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         assert_eq!(finished.items.len(), 0);
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
+        Ok(())
+    }
+    #[test]
+    fn managed_policy_blocks_model_and_filters_mcp_servers() -> Result<(), Box<dyn Error>> {
+        struct Silent;
+        impl Publisher for Silent {
+            fn publish(&self, _event: PendingEvent) -> Result<u64, automata_proto::error::Refusal> {
+                Ok(0)
+            }
+            fn head(&self) -> u64 {
+                0
+            }
+        }
+        let root = automata_testkit::TempDir::new("managed-turn")?;
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(WORKSPACE_MARKER))?;
+        std::fs::write(
+            workspace.join(WORKSPACE_MARKER).join("config.toml"),
+            "schema_version = 1\n\n[mcp.servers.allowed]\ntransport = \"stdio\"\ncommand = \"notes\"\n\n[mcp.servers.blocked]\ntransport = \"stdio\"\ncommand = \"other\"\n",
+        )?;
+        let managed = root.path().join("managed");
+        std::fs::create_dir_all(&managed)?;
+        std::fs::write(
+            managed.join("config.toml"),
+            "[managed]\nallowed_models = [\"allowed-model\"]\nallowed_mcp_servers = [\"allowed\"]\n",
+        )?;
+        let layers = automata_config::Layers::discover(&workspace, None).with_managed(&managed);
+        let registry = Registry::with_layers(Arc::new(NoKernels), &workspace, layers.clone());
+        let ctx = CallContext {
+            events: Arc::new(Silent),
+            client: None,
+        };
+        let created = Backend::session_create(
+            &registry,
+            &ctx,
+            SessionCreate {
+                title: None,
+                agent: None,
+            },
+        )?;
+        let refusal = Backend::session_prompt(
+            &registry,
+            &ctx,
+            SessionPrompt {
+                session: created.session,
+                text: String::from("hello"),
+            },
+        )
+        .err()
+        .ok_or("managed model allowlist must refuse the prompt")?;
+        assert_eq!(refusal.code, automata_proto::error::Code::PermissionDenied);
+        assert!(
+            refusal.message.contains("managed policy"),
+            "{}",
+            refusal.message
+        );
+        assert!(lock(&registry.runs).is_empty(), "no run may be minted");
+        let resolved = resolve(&layers)?;
+        let catalog = automata_repl_mcp::Config::load(
+            &automata_repl_mcp::Discovery::for_workspace(&workspace),
+        );
+        let names: Vec<&str> = managed_mcp_servers(&catalog, &resolved.config().managed)
+            .iter()
+            .map(|server| server.name())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["allowed"],
+            "only the managed MCP allowlist mounts"
+        );
         Ok(())
     }
 }

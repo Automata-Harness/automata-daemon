@@ -67,10 +67,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use automata_config::{ConfigError, Layers, Resolved, resolve};
+use automata_config::{ConfigError, Layers, ProviderKind, Resolved, resolve};
 use automata_core::WORKSPACE_MARKER;
-use automata_sandbox::Profile;
-use automata_secrets::{CredentialsFile, REQUIRED_MODE, current_uid};
+use automata_plugins::{Discovery as PluginDiscovery, validate_manifest};
+use automata_provider::AdapterKind;
+use automata_sandbox::{Profile, capabilities, current_platform, wsl_host_check};
+use automata_secrets::{Broker, CredentialsFile, REQUIRED_MODE, current_uid};
 use automata_tools::{Capability, Registry};
 
 use crate::launcher::LAUNCHER;
@@ -390,7 +392,231 @@ pub fn report(root: &Path) -> Vec<Finding> {
     findings.push(check_sandbox(root).finding);
     findings.push(check_lsp(root));
     findings.push(check_kernel(root));
+    findings.push(check_uv());
+    findings.push(check_daemon(root, &resolved));
+    findings.push(check_providers(&resolved));
+    findings.push(check_plugins(root));
     findings
+}
+
+/// Whether uv is installed for Python extension and plugin workflows.
+fn check_uv() -> Finding {
+    match resolve_program("uv") {
+        Ok(path) => Finding::ok("uv", format!("{} is executable on PATH", path.display())),
+        Err(error) => Finding::warn(
+            "uv",
+            format!(
+                "uv is not available ({error}); install uv or add it to PATH for Python plugin and tool builds, then rerun automata doctor"
+            ),
+        ),
+    }
+}
+
+/// The daemon socket state, without starting a daemon.
+fn check_daemon(root: &Path, resolved: &Result<Resolved, ConfigError>) -> Finding {
+    let Ok(resolved) = resolved else {
+        return Finding::skipped_note(
+            "daemon",
+            "configuration did not resolve; fix the config findings, then rerun automata doctor",
+        );
+    };
+    let socket = match automata_config::socket_path(resolved, None) {
+        Ok(socket) => socket,
+        Err(error) => {
+            return Finding::fail(
+                "daemon",
+                format!(
+                    "cannot compute the daemon socket path ({error}); fix workspace.state_dir or pass --socket when starting automatad, then rerun automata doctor"
+                ),
+            );
+        }
+    };
+    match std::fs::symlink_metadata(&socket) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+                if !metadata.file_type().is_socket() {
+                    return Finding::fail(
+                        "daemon",
+                        format!(
+                            "{} exists and is not a Unix socket; remove the stale path or start automatad with --socket, then rerun automata doctor",
+                            socket.display()
+                        ),
+                    );
+                }
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode != 0o600 {
+                    return Finding::fail(
+                        "daemon",
+                        format!(
+                            "{} has mode {mode:04o}, expected 0600; chmod 600 {} or restart automatad, then rerun automata doctor",
+                            socket.display(),
+                            socket.display()
+                        ),
+                    );
+                }
+            }
+            Finding::ok(
+                "daemon",
+                format!("socket {} is present and mode-checked", socket.display()),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Finding::warn(
+            "daemon",
+            format!(
+                "no daemon socket at {}; start it with automatad serve --root {}, then rerun automata doctor",
+                socket.display(),
+                root.display()
+            ),
+        ),
+        Err(error) => Finding::warn(
+            "daemon",
+            format!(
+                "cannot inspect daemon socket {}: {error}; check permissions or restart automatad, then rerun automata doctor",
+                socket.display()
+            ),
+        ),
+    }
+}
+
+/// Configured providers, their admission facts and credential presence.
+fn check_providers(resolved: &Result<Resolved, ConfigError>) -> Finding {
+    let Ok(resolved) = resolved else {
+        return Finding::skipped_note(
+            "providers",
+            "configuration did not resolve; fix the config findings, then rerun automata doctor",
+        );
+    };
+    let config = resolved.config();
+    let approved = &config.routing.approved;
+    if approved.is_empty() {
+        return Finding::warn(
+            "providers",
+            "no providers approved; add [providers.catalog.<name>] and [routing] approved, then rerun automata doctor",
+        );
+    }
+    let broker = Broker::new();
+    let mut configured = Vec::new();
+    for name in approved {
+        let Some(entry) = config.providers.catalog.get(name) else {
+            return Finding::fail(
+                "providers",
+                format!(
+                    "routing.approved lists {name} but providers.catalog has no entry; add [providers.catalog.{name}] kind and default_model, then rerun automata doctor"
+                ),
+            );
+        };
+        let Some(kind) = entry.kind else {
+            return Finding::fail(
+                "providers",
+                format!(
+                    "provider {name} has no kind; add kind to [providers.catalog.{name}], then rerun automata doctor"
+                ),
+            );
+        };
+        let adapter = match crate::run::adapter_kind(kind) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                return Finding::fail(
+                    "providers",
+                    format!(
+                        "provider {name} kind is not wired in this build: {error}; choose a supported kind, then rerun automata doctor"
+                    ),
+                );
+            }
+        };
+        if matches!(
+            kind,
+            ProviderKind::Openai | ProviderKind::Anthropic | ProviderKind::Gemini
+        ) && entry.base_url.as_deref().is_none_or(str::is_empty)
+        {
+            return Finding::fail(
+                "providers",
+                format!(
+                    "provider {name} has no base_url; add providers.catalog.{name}.base_url, then rerun automata doctor"
+                ),
+            );
+        }
+        if adapter != AdapterKind::Mock
+            && let Err(error) = crate::run::resolve_credential(adapter, name, Some(entry), &broker)
+        {
+            return Finding::fail(
+                "providers",
+                format!(
+                    "provider {name} credential check failed: {error}; run automata auth set {name} or declare its env variable, then rerun automata doctor"
+                ),
+            );
+        }
+        let model = entry.default_model.as_deref().unwrap_or("default");
+        configured.push(format!(
+            "{name} ({} / {model})",
+            crate::run::config_kind_label(kind)
+        ));
+    }
+    Finding::ok(
+        "providers",
+        format!(
+            "approved providers: {}; live reachability is checked by automata models probe <provider>",
+            configured.join(", ")
+        ),
+    )
+}
+
+/// Plugin manifests under the workspace and global discovery layers.
+fn check_plugins(root: &Path) -> Finding {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    let discovery = PluginDiscovery::for_workspace_in(root, home.as_deref(), xdg.as_deref());
+    let mut names = Vec::new();
+    for (scope, root_dir) in discovery.roots() {
+        let Ok(entries) = std::fs::read_dir(root_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let directory = entry.path();
+            if !directory.is_dir() {
+                continue;
+            }
+            let manifest = directory.join("plugin.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            match validate_manifest(&manifest) {
+                Ok(parsed) => names.push(format!(
+                    "{} ({}:{})",
+                    parsed.name,
+                    scope.label(),
+                    parsed.version
+                )),
+                Err(error) => {
+                    return Finding::fail(
+                        "plugins",
+                        format!(
+                            "{} is not a valid plugin manifest: {error}; fix or remove it, then rerun automata doctor",
+                            manifest.display()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        Finding::ok(
+            "plugins",
+            "no plugin manifests discovered (plugins are optional)",
+        )
+    } else {
+        Finding::ok(
+            "plugins",
+            format!(
+                "{} valid plugin manifest(s): {}; build state is reported by automata plugins list",
+                names.len(),
+                names.join(", ")
+            ),
+        )
+    }
 }
 
 /// Which language server the daemon would start, for every language the
@@ -671,6 +897,25 @@ fn check_sandbox(root: &Path) -> Sandbox {
             workspace.display()
         ));
     }
+    let platform = current_platform();
+    let backend = capabilities(platform);
+    if !backend.available {
+        return Sandbox::skipped(format!(
+            "no sandbox backend for platform {}: {}; a process that cannot be confined does not \
+             run (configured profile would not be enforced)",
+            platform.as_str(),
+            backend.detail
+        ));
+    }
+    if backend.requires_host_check && !wsl_host_check() {
+        return Sandbox::skipped(format!(
+            "platform {} backend {} host check failed: {}; run inside WSL2 with WSL_DISTRO_NAME \
+             or a Microsoft kernel release, then rerun automata doctor --sandbox",
+            platform.as_str(),
+            backend.backend.as_str(),
+            backend.detail
+        ));
+    }
     let runtime = crate::launcher::runtime(&root);
     let read_roots: Vec<&Path> = runtime.iter().map(PathBuf::as_path).collect();
     let profile = match Profile::kernel_with_roots(&root, &state, &read_roots) {
@@ -741,7 +986,13 @@ fn check_sandbox(root: &Path) -> Sandbox {
         .lines()
         .find_map(|line| line.strip_prefix("landlock abi: "))
         .map_or("unknown", str::trim);
-    let detail = sandbox_detail(&root, &profile, abi);
+    let detail = sandbox_detail(
+        &root,
+        &profile,
+        abi,
+        platform.as_str(),
+        backend.backend.as_str(),
+    );
     Sandbox {
         finding: if profile.absorbed().is_empty() {
             Finding::ok("sandbox", detail)
@@ -807,10 +1058,16 @@ fn report_refusals(profile: &Profile, stdout: &str) -> Option<Sandbox> {
 }
 
 /// The detail line for a profile that applied in the probe.
-fn sandbox_detail(root: &Path, profile: &Profile, abi: &str) -> String {
+fn sandbox_detail(
+    root: &Path,
+    profile: &Profile,
+    abi: &str,
+    platform: &str,
+    backend: &str,
+) -> String {
     let mut detail = format!(
         "{} grant(s) in force, `{LAUNCHER} --explain` listed every one, and the ruleset applied in \
-         a probe (landlock abi {abi}, network {})",
+         a probe (backend {backend} on {platform}, landlock abi {abi}, network {})",
         profile.grants().len(),
         profile.network_mode().wire()
     );
@@ -944,8 +1201,9 @@ fn action_args(profile: &Profile, action: &[OsString]) -> Vec<OsString> {
 /// failure, because it names a report the launcher could not build rather than
 /// a host that cannot confine.
 fn host_cannot_confine(stderr: &str) -> bool {
-    stderr.contains(automata_sandbox::LANDLOCK_FAILED)
-        && (stderr.contains("no landlock") || stderr.contains("ABI 1 is the floor"))
+    (stderr.contains(automata_sandbox::LANDLOCK_FAILED)
+        && (stderr.contains("no landlock") || stderr.contains("ABI 1 is the floor")))
+        || stderr.contains(automata_sandbox::BACKEND_UNAVAILABLE)
 }
 
 /// The workspace directory exists.
@@ -1826,6 +2084,10 @@ mod tests {
             "automata-sandbox-exec: sandbox.landlock_failed: this kernel reports landlock ABI 0, and \
              ABI 1 is the floor; a process that cannot be confined does not run"
         ));
+        assert!(host_cannot_confine(
+            "automata-sandbox-exec: sandbox.backend_unavailable: platform windows backend \
+             windows-appcontainer refused the sandbox profile: native Windows sandbox is unavailable"
+        ));
         assert!(
             !host_cannot_confine(
                 "automata-sandbox-exec: sandbox.profile_missing: cannot grant /gone: it does not exist"
@@ -2134,6 +2396,50 @@ mod tests {
             findings.is_empty(),
             "a spawn would have reported this file on every run, so a finding here is a spawn: \
              {findings:?}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn provider_check_reports_missing_credential_with_an_actionable_hint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use automata_core::WORKSPACE_MARKER;
+        let root = automata_testkit::TempDir::new("doctor-provider-missing")?;
+        let marker = root.path().join(WORKSPACE_MARKER);
+        std::fs::create_dir_all(&marker)?;
+        std::fs::write(
+            marker.join("config.toml"),
+            "schema_version = 1\n\n[providers.catalog.missing]\nkind = \"openai\"\nbase_url = \"https://api.example/v1\"\ndefault_model = \"m\"\ncredential = \"_AUTOMATA_PF10_MISSING\"\n\n[routing]\napproved = [\"missing\"]\n",
+        )?;
+        let resolved =
+            automata_config::resolve(&automata_config::Layers::new().with_workspace(&marker));
+        let finding = check_providers(&resolved);
+        assert_eq!(finding.check, "providers");
+        assert_eq!(finding.status, Status::Fail, "{}", finding.detail);
+        assert!(finding.detail.contains("credential"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("automata auth set missing"),
+            "{}",
+            finding.detail
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_check_reports_a_malformed_manifest_with_its_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use automata_core::WORKSPACE_MARKER;
+        let root = automata_testkit::TempDir::new("doctor-plugin-bad")?;
+        let plugin = root.path().join(WORKSPACE_MARKER).join("plugins/bad");
+        std::fs::create_dir_all(&plugin)?;
+        std::fs::write(plugin.join("plugin.toml"), "not = [valid")?;
+        let finding = check_plugins(root.path());
+        assert_eq!(finding.check, "plugins");
+        assert_eq!(finding.status, Status::Fail, "{}", finding.detail);
+        assert!(finding.detail.contains("plugin.toml"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("automata doctor"),
+            "{}",
+            finding.detail
         );
         Ok(())
     }

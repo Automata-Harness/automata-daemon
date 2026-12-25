@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+blake3.workspace = true
+getrandom = "0.3.3"
 axum = { version = "0.8.9", features = ["json", "http1", "tokio"] }
 futures-util = "0.3.31"
 tokio = { version = "1.54.0", features = [
@@ -24,16 +26,22 @@ tokio = { version = "1.54.0", features = [
   "time",
   "signal",
 ] }
-automata-ui = { path = "../../../automata-base/crates/automata-ui" }
-automata-plugins = { path = "../../../automata-base/crates/automata-plugins" }
-automata-config = { path = "../../../automata-base/crates/automata-config" }
-automata-core = { path = "../../../automata-base/crates/automata-core" }
-automata-proto = { path = "../../../automata-base/crates/automata-proto" }
-automata-provider = { path = "../../../automata-base/crates/automata-provider" }
-automata-secrets = { path = "../../../automata-base/crates/automata-secrets" }
+automata-ui = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-plugins = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-config = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-core = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-net = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+automata-session = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
+
+automata-cli = { path = "../automata-cli" }
 
 [dev-dependencies]
-automata-testkit = { path = "../../../automata-base/crates/automata-testkit" }
+toml.workspace = true
+ring = "0.17.14"
+automata-testkit = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "fd778b75083a39d05421083c8df074ee409cc0f8" }
 
 [lints]
 workspace = true

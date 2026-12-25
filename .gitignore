@@ -19,3 +19,4 @@ mutants.out.old/
 /plugins/*/automata-plugin-*
 dist/
 tests/web/artifacts/
+/.cargo/

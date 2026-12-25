@@ -37,11 +37,16 @@
 )]
 
 pub mod addons;
+pub mod admin;
 mod auth;
+pub mod automations;
+pub mod background;
+pub mod backup;
 pub mod board;
 mod capability;
 pub mod config;
 mod cost;
+pub mod delegation;
 pub mod doctor;
 pub mod extensions;
 pub mod finish;
@@ -50,22 +55,35 @@ pub mod improve;
 mod init;
 mod launcher;
 pub mod models;
+pub mod notify;
+mod oauth_cli;
 mod options;
 mod output;
 mod permissions;
 mod plan;
 pub mod records;
+mod registry_cli;
+pub mod remote;
 pub mod replay;
 mod run;
+mod run_schema;
 // The daemon admits its provider through the same function `automata run` uses, so
 // the two cannot disagree about whether a catalogue entry is usable. Only that
 // one function is exported: the seam is the admission question, not the verb.
-pub use run::{admit_entry, credential_entry};
+pub use run::{admit_entry, credential_entry, provider_auth};
 pub mod selection;
 mod serve;
 mod session;
+pub mod session_archive;
+pub mod session_memory;
+mod session_memory_cli;
 pub mod skills;
+pub mod spend;
+pub mod supervise;
+mod support;
+pub mod telemetry;
 mod trust;
+pub mod update;
 pub mod vault;
 mod workflow;
 
@@ -173,6 +191,36 @@ const VERBS: &[Verb] = &[
         run: Some(init_verb),
     },
     Verb {
+        name: "update",
+        summary: "report the version and run an opt-in update check",
+        later: None,
+        run: Some(update_verb),
+    },
+    Verb {
+        name: "support",
+        summary: "write a redacted diagnostics support bundle",
+        later: None,
+        run: Some(support_verb),
+    },
+    Verb {
+        name: "backup",
+        summary: "write a verified backup of persistent workspace state",
+        later: None,
+        run: Some(backup_verb),
+    },
+    Verb {
+        name: "restore",
+        summary: "verify a backup and atomically restore workspace state",
+        later: None,
+        run: Some(restore_verb),
+    },
+    Verb {
+        name: "supervise",
+        summary: "supervise the workspace daemon with restart backoff and health",
+        later: None,
+        run: Some(supervise::main),
+    },
+    Verb {
         name: "serve",
         summary: "start the workspace daemon and print its socket",
         later: None,
@@ -195,6 +243,54 @@ const VERBS: &[Verb] = &[
         summary: "add, list and remove provider credentials, never their values",
         later: None,
         run: Some(auth_verb),
+    },
+    Verb {
+        name: "remote",
+        summary: "configure authenticated TLS remote access and manage tokens",
+        later: None,
+        run: Some(remote_verb),
+    },
+    Verb {
+        name: "session",
+        summary: "export, import and inspect redacted session archives",
+        later: None,
+        run: Some(session_archive_verb),
+    },
+    Verb {
+        name: "search",
+        summary: "search indexed session history in this workspace",
+        later: None,
+        run: Some(search_verb),
+    },
+    Verb {
+        name: "memory",
+        summary: "manage opt-in persistent memory entries",
+        later: None,
+        run: Some(memory_verb),
+    },
+    Verb {
+        name: "notify",
+        summary: "configure opt-in notification channels, quiet hours and audit",
+        later: None,
+        run: Some(notify_verb),
+    },
+    Verb {
+        name: "bg",
+        summary: "run background tasks in isolated worktrees with limits and cleanup",
+        later: None,
+        run: Some(bg_verb),
+    },
+    Verb {
+        name: "delegate",
+        summary: "run subagents, route messages and execute review workflows",
+        later: None,
+        run: Some(delegate_verb),
+    },
+    Verb {
+        name: "telemetry",
+        summary: "inspect opt-in telemetry and export redacted audit logs",
+        later: None,
+        run: Some(telemetry_verb),
     },
     Verb {
         name: "trust",
@@ -221,8 +317,14 @@ const VERBS: &[Verb] = &[
         run: Some(extensions::main),
     },
     Verb {
+        name: "automations",
+        summary: "list, create, enable, run and inspect durable automations",
+        later: None,
+        run: Some(automations::main),
+    },
+    Verb {
         name: "plugins",
-        summary: "build source Go plugins into the ignored cache (plugins build [name])",
+        summary: "list, show, validate, build or print Go plugin schema",
         later: None,
         run: Some(plugins_verb),
     },
@@ -328,12 +430,20 @@ adapters! {
     models_verb => models::main,
     records_verb => records::main,
     init_verb => init::main,
+    update_verb => update::main,
+    support_verb => support::main,
     auth_verb => auth::main,
+    remote_verb => remote::main,
     skills_verb => skills::main,
     trust_verb => trust::main,
     addons_verb => addons::main,
     run_verb => run::main,
     replay_verb => replay::main,
+    session_archive_verb => session_archive::main,
+    notify_verb => notify::main,
+    bg_verb => background::main,
+    delegate_verb => delegation::main,
+    telemetry_verb => telemetry::main,
     cost_verb => cost::main,
 }
 
@@ -355,10 +465,27 @@ fn permissions_verb(args: &[String]) -> ExitCode {
     }
 }
 
+fn backup_verb(args: &[String]) -> ExitCode {
+    backup::backup_main(args)
+}
+
+fn restore_verb(args: &[String]) -> ExitCode {
+    backup::restore_main(args)
+}
+
 fn plugins_verb(args: &[String]) -> ExitCode {
-    if !matches!(args.first().map(String::as_str), Some("build")) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("preview" | "install" | "update" | "rollback" | "disable" | "enable")
+    ) {
+        return registry_cli::main(args);
+    }
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("build" | "list" | "show" | "validate" | "schema")
+    ) {
         output::err(&format!(
-            "automata plugins: use `automata plugins build [name]`\n\n{}",
+            "automata plugins: use list|show|validate|build|schema or registry verbs install|update|rollback|disable|enable|preview\n\n{}",
             extensions::USAGE
         ));
         return ExitCode::from(2);
@@ -367,6 +494,14 @@ fn plugins_verb(args: &[String]) -> ExitCode {
     forwarded.push(String::from("plugins"));
     forwarded.extend(args.iter().cloned());
     extensions::main(&forwarded)
+}
+
+fn search_verb(args: &[String]) -> ExitCode {
+    session_memory_cli::search(args)
+}
+
+fn memory_verb(args: &[String]) -> ExitCode {
+    session_memory_cli::memory(args)
 }
 
 fn config_verb(args: &[String]) -> ExitCode {

@@ -59,6 +59,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "automata-addons"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -69,6 +70,7 @@ dependencies = [
 [[package]]
 name = "automata-agent"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-budget",
  "automata-context",
@@ -82,6 +84,7 @@ dependencies = [
 [[package]]
 name = "automata-agent-skills"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "serde_yaml",
@@ -90,6 +93,7 @@ dependencies = [
 [[package]]
 name = "automata-app"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-proto",
@@ -101,6 +105,7 @@ dependencies = [
 [[package]]
 name = "automata-bridge"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-embed",
@@ -114,6 +119,7 @@ dependencies = [
 [[package]]
 name = "automata-budget"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -123,6 +129,7 @@ dependencies = [
 [[package]]
 name = "automata-canvas"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-graph",
@@ -158,6 +165,7 @@ dependencies = [
  "automata-permissions",
  "automata-plan",
  "automata-plugins",
+ "automata-proto",
  "automata-provider",
  "automata-repl-mcp",
  "automata-repl-tools",
@@ -175,6 +183,11 @@ dependencies = [
  "automata-vault-tools",
  "automata-workflow-host",
  "automata-workspace",
+ "base64 0.22.1",
+ "blake3",
+ "nix",
+ "ring",
+ "serde",
  "serde_json",
  "toml",
 ]
@@ -182,6 +195,7 @@ dependencies = [
 [[package]]
 name = "automata-client"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-config",
  "automata-core",
@@ -194,6 +208,7 @@ dependencies = [
 [[package]]
 name = "automata-config"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -210,6 +225,7 @@ dependencies = [
 [[package]]
 name = "automata-context"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -219,6 +235,7 @@ dependencies = [
 [[package]]
 name = "automata-core"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "serde",
 ]
@@ -226,6 +243,7 @@ dependencies = [
 [[package]]
 name = "automata-coverage"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -260,6 +278,7 @@ dependencies = [
  "automata-orchestrator",
  "automata-permissions",
  "automata-plan",
+ "automata-plugins",
  "automata-proto",
  "automata-provider",
  "automata-questions",
@@ -276,13 +295,18 @@ dependencies = [
  "automata-vault-tools",
  "automata-web",
  "automata-workflow-host",
+ "base64 0.22.1",
  "blake3",
  "nix",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
 name = "automata-decide"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -294,6 +318,7 @@ dependencies = [
 [[package]]
 name = "automata-embed"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -302,6 +327,7 @@ dependencies = [
 [[package]]
 name = "automata-errors"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "serde",
@@ -312,6 +338,7 @@ dependencies = [
 [[package]]
 name = "automata-evals"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-agent",
  "automata-budget",
@@ -324,6 +351,7 @@ dependencies = [
 [[package]]
 name = "automata-events"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "serde",
@@ -332,6 +360,7 @@ dependencies = [
 [[package]]
 name = "automata-extract"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -350,6 +379,7 @@ dependencies = [
 [[package]]
 name = "automata-graph"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -361,6 +391,7 @@ dependencies = [
 [[package]]
 name = "automata-index"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -376,6 +407,7 @@ dependencies = [
 [[package]]
 name = "automata-kernel"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -387,6 +419,7 @@ dependencies = [
 [[package]]
 name = "automata-knowledge"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-bridge",
  "automata-core",
@@ -403,6 +436,7 @@ dependencies = [
 [[package]]
 name = "automata-labels"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-embed",
@@ -414,6 +448,7 @@ dependencies = [
 [[package]]
 name = "automata-lsp"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-bridge",
  "automata-config",
@@ -428,6 +463,7 @@ dependencies = [
 [[package]]
 name = "automata-mcp"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -444,6 +480,7 @@ dependencies = [
 [[package]]
 name = "automata-net"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -451,12 +488,16 @@ dependencies = [
  "automata-secrets",
  "nix",
  "reqwest",
+ "serde",
+ "serde_json",
+ "toml",
  "url",
 ]
 
 [[package]]
 name = "automata-orchestrator"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-decide",
@@ -467,6 +508,7 @@ dependencies = [
 [[package]]
 name = "automata-permissions"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -476,6 +518,7 @@ dependencies = [
 [[package]]
 name = "automata-plan"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -486,9 +529,14 @@ dependencies = [
 [[package]]
 name = "automata-plugins"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
+ "automata-config",
  "automata-core",
+ "automata-sandbox",
  "blake3",
+ "nix",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",
@@ -498,6 +546,7 @@ dependencies = [
 [[package]]
 name = "automata-policy"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "serde",
@@ -506,9 +555,13 @@ dependencies = [
 [[package]]
 name = "automata-proto"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
+ "base64 0.22.1",
+ "blake3",
+ "ring",
  "serde",
  "serde_json",
 ]
@@ -516,6 +569,7 @@ dependencies = [
 [[package]]
 name = "automata-provider"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -527,6 +581,7 @@ dependencies = [
 [[package]]
 name = "automata-questions"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -538,6 +593,7 @@ dependencies = [
 [[package]]
 name = "automata-repl-mcp"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "serde",
@@ -547,6 +603,7 @@ dependencies = [
 [[package]]
 name = "automata-repl-tools"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "serde",
@@ -557,6 +614,7 @@ dependencies = [
 [[package]]
 name = "automata-roles"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -567,6 +625,7 @@ dependencies = [
 [[package]]
 name = "automata-routing"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-budget",
  "automata-config",
@@ -579,33 +638,44 @@ dependencies = [
 [[package]]
 name = "automata-sandbox"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
+ "serde",
 ]
 
 [[package]]
 name = "automata-secrets"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
  "secrecy",
+ "serde_json",
+ "sha2",
  "zeroize",
 ]
 
 [[package]]
 name = "automata-session"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-events",
  "automata-store",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "automata-shell"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -616,6 +686,7 @@ dependencies = [
 [[package]]
 name = "automata-skills"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -630,6 +701,7 @@ dependencies = [
 [[package]]
 name = "automata-store"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -641,6 +713,7 @@ dependencies = [
 [[package]]
 name = "automata-telemetry"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-events",
@@ -649,6 +722,7 @@ dependencies = [
 [[package]]
 name = "automata-testkit"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-config",
  "automata-core",
@@ -659,6 +733,7 @@ dependencies = [
 [[package]]
 name = "automata-tools"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "ast-grep-core",
  "automata-bridge",
@@ -693,6 +768,7 @@ dependencies = [
 [[package]]
 name = "automata-ui"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -717,6 +793,7 @@ dependencies = [
 [[package]]
 name = "automata-vault"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -729,6 +806,7 @@ dependencies = [
 [[package]]
 name = "automata-vault-tools"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-bridge",
  "automata-kernel",
@@ -741,24 +819,32 @@ dependencies = [
 name = "automata-web"
 version = "0.1.0"
 dependencies = [
+ "automata-cli",
  "automata-config",
  "automata-core",
+ "automata-net",
  "automata-plugins",
  "automata-proto",
  "automata-provider",
  "automata-secrets",
+ "automata-session",
  "automata-testkit",
  "automata-ui",
  "axum",
+ "blake3",
  "futures-util",
+ "getrandom 0.3.4",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]
 name = "automata-workflow-host"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-agent",
  "automata-budget",
@@ -777,6 +863,7 @@ dependencies = [
 [[package]]
 name = "automata-workspace"
 version = "0.1.0"
+source = "git+https://github.com/Automata-Harness/automata-base.git?rev=fd778b75083a39d05421083c8df074ee409cc0f8#fd778b75083a39d05421083c8df074ee409cc0f8"
 dependencies = [
  "automata-core",
  "automata-errors",
@@ -885,7 +972,16 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "block-buffer"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+dependencies = [
+ "generic-array",
 ]
 
 [[package]]
@@ -946,7 +1042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.1",
  "rand_core",
 ]
 
@@ -970,6 +1066,15 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -1024,6 +1129,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crypto-common"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+dependencies = [
+ "generic-array",
+ "typenum",
+]
+
+[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1075,6 +1190,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "digest"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+dependencies = [
+ "block-buffer",
+ "crypto-common",
 ]
 
 [[package]]
@@ -1277,6 +1402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "generic-array"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+dependencies = [
+ "typenum",
+ "version_check",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1291,6 +1426,18 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
@@ -1298,7 +1445,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi",
+ "r-efi 6.0.0",
  "rand_core",
  "wasm-bindgen",
 ]
@@ -2663,6 +2810,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2696,6 +2852,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -2928,6 +3085,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
@@ -3252,6 +3415,17 @@ name = "sha1dc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5b0ebf6537e3e8db8bb7d21ecb6d7399738c953c757945c6b95e46c4e95df7b"
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
 
 [[package]]
 name = "shlex"
@@ -3677,6 +3851,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "typenum"
+version = "1.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3755,6 +3935,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "version_check"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3778,6 +3964,15 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "wasm-bindgen"
@@ -4048,6 +4243,12 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "wit-bindgen"
+version = "0.57.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "writeable"

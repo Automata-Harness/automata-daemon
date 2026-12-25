@@ -130,6 +130,11 @@ fn run(root: &Path) -> ExitCode {
             vault.root().join(visibility.folder()).display()
         ));
     }
+    output::out(&format!(
+        "\nnext (optional):\n  automata auth set <provider> --from-env <VAR>\n  automata doctor --root {}\n  automata run \"say hi\" --provider mock --root {}\n",
+        root.display(),
+        root.display()
+    ));
 
     ExitCode::SUCCESS
 }
