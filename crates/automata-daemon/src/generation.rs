@@ -952,6 +952,7 @@ impl GenerationManager {
         }
         self.publish_reload_events(&snapshot, provider_changed, changes);
         self.reload_plugins(&snapshot);
+        self.reload_repl_tools(&snapshot);
         ReloadReport::Updated {
             generation: attempted,
             snapshot,
@@ -986,6 +987,54 @@ impl GenerationManager {
                 file: None,
                 key: Some(failure.plugin.clone()),
                 message: failure.cause.clone(),
+                generation: snapshot.generation,
+                attempted_generation: snapshot.generation,
+            };
+            self.publish_event("config.diagnostic", diagnostic.to_json());
+        }
+    }
+
+    fn reload_repl_tools(&self, snapshot: &GenerationSnapshot) {
+        let discovery = automata_repl_tools::Discovery::for_workspace(&self.root);
+        let catalog = automata_repl_tools::Catalog::load(&discovery);
+        let descriptor = catalog.runtime_descriptor();
+        let hash = blake3::hash(descriptor.as_bytes()).to_hex().to_string();
+        let rejected: Vec<Value> = catalog
+            .rejected()
+            .iter()
+            .map(|error| {
+                json!({
+                    "component": "repl_tools",
+                    "file": error.path().display().to_string(),
+                    "message": error.to_string(),
+                })
+            })
+            .collect();
+        let packages = catalog.list().len();
+        let tools: usize = catalog
+            .list()
+            .iter()
+            .map(|package| package.tools().len())
+            .sum();
+        self.publish_event(
+            "repl_tools.reloaded",
+            json!({
+                "schema": GENERATION_SCHEMA,
+                "generation": snapshot.generation,
+                "id": format!("replgen-{}", &hash[..12]),
+                "hash": hash,
+                "packages": packages,
+                "tools": tools,
+                "rejected": !rejected.is_empty(),
+                "diagnostics": rejected,
+            }),
+        );
+        for error in catalog.rejected() {
+            let diagnostic = Diagnostic {
+                component: String::from("repl_tools"),
+                file: Some(error.path().display().to_string()),
+                key: None,
+                message: error.to_string(),
                 generation: snapshot.generation,
                 attempted_generation: snapshot.generation,
             };
@@ -1950,6 +1999,18 @@ mod tests {
                 .audit_records()
                 .iter()
                 .any(|record| { record.kind == "reload" && record.action == "generation=2" })
+        );
+        let repl = events
+            .iter()
+            .find(|event| event.kind() == "repl_tools.reloaded")
+            .ok_or("no repl_tools.reloaded event")?;
+        assert_eq!(repl.data()["generation"], 2);
+        assert_eq!(repl.data()["rejected"], false);
+        assert_eq!(repl.data()["hash"].as_str().map(str::len), Some(64));
+        assert!(
+            repl.data()["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("replgen-"))
         );
         Ok(())
     }
