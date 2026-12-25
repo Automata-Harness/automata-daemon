@@ -662,7 +662,7 @@ impl PythonKernelLauncher {
             )
         })?;
         let mut module_prompts: BTreeMap<&str, &str> = bridge.module_prompts().collect();
-        for (namespace, prompt) in automata_bridge::runtime_prompts::prompts() {
+        for (namespace, prompt) in runtime_prompts_for(&bridge) {
             module_prompts.insert(namespace, prompt);
         }
         let module_prompts = serde_json::to_string(&module_prompts).map_err(|error| {
@@ -700,7 +700,16 @@ impl PythonKernelLauncher {
             }
             None => None,
         };
+        let tool_catalog = automata_repl_tools::Catalog::load(
+            &automata_repl_tools::Discovery::for_workspace(&self.root),
+        );
+        let tool_roots: Vec<PathBuf> = tool_catalog
+            .list()
+            .into_iter()
+            .map(|package| package.directory().to_path_buf())
+            .collect();
         let mut read_roots: Vec<&Path> = self.runtime.iter().map(PathBuf::as_path).collect();
+        read_roots.extend(tool_roots.iter().map(PathBuf::as_path));
         if let Some(skills) = &skills {
             read_roots.push(skills.root());
         }
@@ -1546,6 +1555,12 @@ struct SessionKernelState {
     generation: u64,
     fingerprint: u64,
     last_attempt: Option<std::time::Instant>,
+    /// The namespace snapshot path in the session directory, once resolved.
+    snapshot_path: Option<PathBuf>,
+    /// The identity of the last snapshot written, for a restore after restart.
+    snapshot_identity: Option<String>,
+    /// The highest cell number a live kernel reached, kept across restart.
+    cell_count: u64,
 }
 
 impl SessionKernel {
@@ -1566,6 +1581,9 @@ impl SessionKernel {
                 generation: 0,
                 fingerprint: 0,
                 last_attempt: None,
+                snapshot_path: None,
+                snapshot_identity: None,
+                cell_count: 0,
             }),
         }
     }
@@ -1596,6 +1614,33 @@ impl SessionKernel {
         state.kernel.as_mut().and_then(Kernel::inventory_fact)
     }
 
+    /// The namespace snapshot path in this session's directory, resolved once.
+    fn snapshot_path(&self) -> Option<PathBuf> {
+        let existing = { lock(&self.inner).snapshot_path.clone() };
+        if let Some(path) = existing {
+            return Some(path);
+        }
+        let dir = self.launcher.session_dir(self.session).ok().flatten()?;
+        let path = dir.path().join("namespace.snap");
+        lock(&self.inner).snapshot_path = Some(path.clone());
+        Some(path)
+    }
+
+    /// Save the namespace after a cell so a timeout or crash can restore it.
+    pub fn save_snapshot(&self, kernel: &mut Kernel) {
+        let Some(path) = self.snapshot_path() else {
+            return;
+        };
+        let saved = kernel
+            .snapshot(&path, Deadline::after(Duration::from_secs(5)))
+            .ok()
+            .filter(|report| report.status == automata_kernel::protocol::NamespaceStatus::Ok)
+            .and_then(|report| report.identity);
+        let mut state = lock(&self.inner);
+        state.snapshot_identity = saved;
+        state.snapshot_path = Some(path);
+    }
+
     /// Take the live kernel for one cell, leaving the slot empty while it runs
     /// so a status poll never blocks on the cell.
     fn take_kernel(&self) -> Result<Kernel, automata_agent::ToolError> {
@@ -1618,9 +1663,11 @@ impl SessionKernel {
     /// Put a kernel back after a cell, or record the crash and relaunch it.
     fn finish_kernel(&self, mut kernel: Kernel, outcome: &Result<CellOutcome, KernelError>) {
         let mut state = lock(&self.inner);
+        state.cell_count = kernel.cell_count();
         if outcome.is_ok() {
             match kernel.check_alive() {
                 Ok(()) => {
+                    state.cell_count = kernel.cell_count();
                     state.pid = kernel.pid();
                     state.cancel = Some(kernel.cancel_handle());
                     state.kernel = Some(kernel);
@@ -1675,9 +1722,23 @@ impl SessionKernel {
         let fingerprint = self.launcher.fingerprint();
         match self.launcher.launch(self.session, RunId::generate()) {
             Ok(launched) => {
-                state.pid = launched.kernel.pid();
-                state.cancel = Some(launched.kernel.cancel_handle());
-                state.kernel = Some(launched.kernel);
+                let mut kernel = launched.kernel;
+                kernel.set_cell_count(state.cell_count);
+                if let (Some(path), Some(identity)) =
+                    (state.snapshot_path.clone(), state.snapshot_identity.clone())
+                {
+                    let restored = kernel
+                        .restore_known(&path, &identity, Deadline::after(Duration::from_secs(5)))
+                        .is_ok_and(|report| {
+                            report.status == automata_kernel::protocol::NamespaceStatus::Ok
+                        });
+                    if !restored {
+                        state.snapshot_identity = None;
+                    }
+                }
+                state.pid = kernel.pid();
+                state.cancel = Some(kernel.cancel_handle());
+                state.kernel = Some(kernel);
                 state.workspace = Some(launched.workspace);
                 state.overlays = launched.skills;
                 state.fingerprint = fingerprint;
@@ -7026,6 +7087,45 @@ impl Backend for Registry {
         let Some(hub) = &self.permission_hub else {
             return Ok(AnswerResult { accepted: false });
         };
+        if matches!(
+            params.answer,
+            PermissionAnswer::AllowWorkspace | PermissionAnswer::AllowGlobal
+        ) {
+            let Some(pending) = hub.pending(&params.ask) else {
+                return Ok(AnswerResult { accepted: false });
+            };
+            let entry = format!("{}:{}", pending.action.as_str(), pending.pattern());
+            let writer = match params.answer {
+                PermissionAnswer::AllowWorkspace => self.writer(),
+                PermissionAnswer::AllowGlobal => self
+                    .layers
+                    .global_dir()
+                    .map(|directory| {
+                        Writer::in_directory(directory, automata_config::Layer::Global)
+                    })
+                    .or_else(Writer::global)
+                    .ok_or_else(|| {
+                        Refusal::invalid_request(
+                            "no global configuration directory is known: set HOME or \
+                             AUTOMATA_HOME before accepting a global permission",
+                        )
+                    })?,
+                PermissionAnswer::AllowOnce
+                | PermissionAnswer::AllowSession
+                | PermissionAnswer::Deny => self.writer(),
+            };
+            let _guard = lock(&self.writes);
+            let _ = writer
+                .append_permission_allow(&entry)
+                .map_err(|error| write_refusal(&error))?;
+            if let Some(cache) = &self.config_cache
+                && let Ok(resolved) = resolve(&self.layers)
+            {
+                *cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved);
+            }
+        }
         let accepted = hub.answer(&params.ask, params.answer, self.clock.now().as_millis());
         Ok(AnswerResult { accepted })
     }
@@ -8394,6 +8494,17 @@ fn show_context_blocks(facts: &[automata_kernel::DisplayFact]) -> Vec<ContextPar
 /// the REPL-Tool packages come from the catalog that `AUTOMATA_REPL_TOOLS`
 /// carries to the kernel (`tools.<namespace>`). Both are stable for the
 /// session, so the compiled `repl` section is part of the cached prefix.
+fn runtime_prompts_for(bridge: &Bridge) -> Vec<(&'static str, &'static str)> {
+    let declared: BTreeSet<String> = bridge
+        .schemas()
+        .map(|schema| schema.namespace().to_owned())
+        .collect();
+    automata_bridge::runtime_prompts::prompts()
+        .into_iter()
+        .filter(|(namespace, _)| *namespace == "aio" || declared.contains(*namespace))
+        .collect()
+}
+
 fn active_module_prompts(bridge: &Bridge, workspace_root: &Path) -> Vec<ModulePrompt> {
     let mut prompts: Vec<ModulePrompt> = bridge
         .module_prompts()
@@ -8408,7 +8519,7 @@ fn active_module_prompts(bridge: &Bridge, workspace_root: &Path) -> Vec<ModulePr
             package.prompt().to_owned(),
         ));
     }
-    for (namespace, prompt) in automata_bridge::runtime_prompts::prompts() {
+    for (namespace, prompt) in runtime_prompts_for(bridge) {
         prompts.push(ModulePrompt::new(
             format!("ai.{namespace}"),
             prompt.to_owned(),
@@ -9773,6 +9884,7 @@ fn permission_prompt_details(
     layers: &Layers,
     action_name: &str,
     resource: &str,
+    pattern: &str,
 ) -> serde_json::Map<String, Value> {
     let mut details = serde_json::Map::new();
     details.insert(
@@ -9783,7 +9895,7 @@ fn permission_prompt_details(
         String::from("need"),
         Value::String(format!("{action_name} {resource}")),
     );
-    details.insert(String::from("pattern"), Value::String(resource.to_owned()));
+    details.insert(String::from("pattern"), Value::String(pattern.to_owned()));
     details.insert(
         String::from("consequence"),
         Value::String(permission_consequence(action_name).to_owned()),
@@ -9843,6 +9955,7 @@ impl PermissionAsker for DaemonPermissionAsker {
         if self.hub.grant_for(self.session, request, now).is_some() {
             return PermissionOutcome::Session;
         }
+        let pattern = request.resource().permission_pattern();
         let ask = self.hub.open(
             self.session,
             request.action(),
@@ -9854,11 +9967,11 @@ impl PermissionAsker for DaemonPermissionAsker {
             "run": self.run.to_string(),
             "action": action,
             "resource": resource,
-            "timeout_ms": 120_000,
             "options": ["once", "session", "workspace", "global", "deny"],
         });
         if let Some(object) = asked.as_object_mut() {
-            for (key, value) in permission_prompt_details(&self.layers, action, resource) {
+            for (key, value) in permission_prompt_details(&self.layers, action, resource, &pattern)
+            {
                 object.insert(key, value);
             }
         }
@@ -9883,6 +9996,7 @@ impl PermissionAsker for DaemonPermissionAsker {
                 "run": self.run.to_string(),
                 "action": action,
                 "resource": resource,
+                "pattern": pattern,
                 "allowed": allowed,
                 "answer": answer,
             }),
@@ -10081,6 +10195,9 @@ impl RunTools {
             kernel.execute_with(code, deadline, &mut host)
         };
         drop(bridge);
+        if outcome.is_ok() {
+            self.kernel.save_snapshot(&mut kernel);
+        }
         self.kernel.finish_kernel(kernel, &outcome);
         let outcome = outcome.map_err(|error| automata_agent::ToolError::Failed {
             code: automata_errors::ErrorCode::KernelFailed,
@@ -11419,9 +11536,11 @@ fn digest_of(outcome: &CellOutcome) -> CellDigest {
         || match &outcome.result {
             CellResult::Empty => String::from("<no value>"),
             CellResult::Inline(text) => text.clone(),
-            CellResult::Spilled(reference) => {
-                format!("spilled to {}", reference.path.display())
-            }
+            CellResult::Spilled(reference) => format!(
+                "spilled to {} ({} bytes; read the file for the full value)",
+                reference.path.display(),
+                reference.bytes
+            ),
         },
         |error| format!("{}: {}", error.kind.as_str(), error.message),
     );
@@ -12142,7 +12261,6 @@ mod tests {
             "ai.fs",
             "ai.operator",
             "ai.skills",
-            "ai.stat",
             "tools.git",
             "tools.todo",
             "tools.workspace",
@@ -12152,6 +12270,10 @@ mod tests {
                 "the active prompts omit {expected}: {namespaces:?}"
             );
         }
+        assert!(
+            !namespaces.contains(&"ai.stat"),
+            "an undeclared runtime namespace must not be advertised: {namespaces:?}"
+        );
         let mut total = 0u64;
         for prompt in &prompts {
             let expected = format!("### {}\n", prompt.namespace());
@@ -14430,6 +14552,48 @@ refused";
             text.contains("network=off"),
             "the launcher was handed a profile, but not this one: {text}"
         );
+        cleanup(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn a_timed_out_cell_restarts_the_kernel_and_keeps_the_namespace() -> Result<(), Box<dyn Error>>
+    {
+        let directory = scratch("daemon-timeout-restore")?;
+        let workspace = directory.join("workspace");
+        fs::create_dir(&workspace)?;
+        let session = SessionId::generate();
+        let launcher = contained_launcher(&workspace, writer_workspace(&workspace)?)?;
+        let kernel = SessionKernel::new(session, launcher);
+        kernel.ensure_ready(false)?;
+
+        let mut live = kernel.take_kernel()?;
+        let first = live.execute("kept = 7", Deadline::after(Duration::from_secs(10)))?;
+        assert_eq!(first.status, CellStatus::Ok, "{first:?}");
+        kernel.save_snapshot(&mut live);
+        kernel.finish_kernel(live, &Ok(first));
+
+        let mut live = kernel.take_kernel()?;
+        let timed_out = live.execute(
+            "while True: pass",
+            Deadline::after(Duration::from_millis(100)),
+        );
+        assert!(
+            matches!(&timed_out, Err(KernelError::Deadline { .. })),
+            "expected a deadline error, got {timed_out:?}"
+        );
+        kernel.finish_kernel(live, &timed_out);
+
+        let mut live = kernel.take_kernel()?;
+        let third = live.execute("kept", Deadline::after(Duration::from_secs(10)))?;
+        assert_eq!(third.status, CellStatus::Ok, "{third:?}");
+        assert_eq!(third.id.to_string(), "cell-3", "cell numbering reset");
+        let CellResult::Inline(value) = &third.result else {
+            return Err(format!("expected an inline value, got {:?}", third.result).into());
+        };
+        assert_eq!(value, "7", "the namespace did not survive the timeout");
+        kernel.finish_kernel(live, &Ok(third));
+        drop(kernel);
         cleanup(&directory);
         Ok(())
     }
@@ -21134,6 +21298,79 @@ handle.tail()"#,
         permission_workspace(&workspace, &layers)?.write("free.txt", "allowed", true)?;
 
         acceptor.join().map_err(|_| "the accept thread panicked")?;
+        cleanup(&directory);
+        Ok(())
+    }
+
+    #[test]
+    fn accepting_a_permission_writes_the_glob_to_the_selected_layer() -> Result<(), Box<dyn Error>>
+    {
+        let directory = scratch("permission-answer-layers")?;
+        let root = directory.join("workspace");
+        fs::create_dir_all(root.join(WORKSPACE_MARKER))?;
+        fs::create_dir_all(root.join("docs/design"))?;
+        let global = directory.join("global");
+        fs::create_dir_all(&global)?;
+        let layers = Layers::new()
+            .with_workspace(root.join(WORKSPACE_MARKER))
+            .with_global(&global);
+        let hub = Arc::new(PermissionHub::new());
+        let registry = Registry::with_layers(Arc::new(NoKernels), &root, layers.clone())
+            .with_permission_hub(Arc::clone(&hub));
+        let ctx = CallContext {
+            events: Arc::new(RefusesDisplay::default()),
+            client: None,
+        };
+        let session = SessionId::generate();
+        let request = Request::parse("fs.write", "docs/design/inventory.txt", &root)?;
+        let sibling = Request::parse("fs.write", "docs/design/other.txt", &root)?;
+
+        let ask = hub.open(session, request.action(), request.resource().clone(), 0);
+        let result = registry.permissions_answer(
+            &ctx,
+            PermissionsAnswer {
+                ask,
+                answer: PermissionAnswer::AllowWorkspace,
+            },
+        )?;
+        assert!(result.accepted);
+        let workspace_file = root.join(WORKSPACE_MARKER).join("permissions.toml");
+        let written = fs::read_to_string(&workspace_file)?;
+        assert!(
+            written.contains("fs.write:docs/design/**"),
+            "the workspace layer stores the glob: {written}"
+        );
+        assert!(
+            hub.grant_for(session, &sibling, 0).is_some(),
+            "the current run is covered before its broker reloads"
+        );
+        permission_workspace(&root, &layers)?.write("docs/design/other.txt", "allowed", true)?;
+        assert_eq!(
+            fs::read_to_string(root.join("docs/design/other.txt"))?,
+            "allowed"
+        );
+
+        let global_request = Request::parse("proc.exec", "/usr/bin/cat /tmp/file.txt", &root)?;
+        let ask = hub.open(
+            SessionId::generate(),
+            global_request.action(),
+            global_request.resource().clone(),
+            0,
+        );
+        let result = registry.permissions_answer(
+            &ctx,
+            PermissionsAnswer {
+                ask,
+                answer: PermissionAnswer::AllowGlobal,
+            },
+        )?;
+        assert!(result.accepted);
+        let global_text = fs::read_to_string(global.join("permissions.toml"))?;
+        assert!(
+            global_text.contains("proc.exec:/usr/bin/cat **"),
+            "the global layer stores the glob: {global_text}"
+        );
+
         cleanup(&directory);
         Ok(())
     }

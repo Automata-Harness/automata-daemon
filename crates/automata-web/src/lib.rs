@@ -1397,7 +1397,7 @@ impl WebState {
                 let perm_id = format!("perm-{revision}");
                 session.transcript.push(json!({
                     "type": "permission", "id": perm_id, "action": "fs.write", "resource": "allowed.txt",
-                    "ask": "Allow fs.write on allowed.txt?", "state": "pending"
+                    "pattern": "*", "ask": "Allow fs.write on *?", "state": "pending"
                 }));
                 session.status = "permission".to_owned();
             }
@@ -1610,7 +1610,7 @@ impl WebState {
                     "there is no active session",
                 ));
             };
-            let Some(block) = session.transcript.iter_mut().find(|block| {
+            let Some(block) = session.transcript.iter().find(|block| {
                 block.get("type") == Some(&json!("permission"))
                     && block.get("id") == Some(&json!(id))
             }) else {
@@ -1626,11 +1626,9 @@ impl WebState {
                 ));
             }
             approved = decision != "deny";
-            block["state"] = json!(if approved { "approved" } else { "denied" });
-            block["answer"] = json!(if decision == "approve" {
-                "once"
-            } else {
-                decision
+            session.transcript.retain(|block| {
+                !(block.get("type") == Some(&json!("permission"))
+                    && block.get("id") == Some(&json!(id)))
             });
             if session.status == "permission" {
                 session.status = "streaming".to_owned();
@@ -1801,7 +1799,7 @@ impl State {
                     effort: None,
                     transcript: vec![
                         json!({"type": "user", "id": "u-review", "text": "Review the parser patch and apply it if it is safe."}),
-                        json!({"type": "permission", "id": "perm_review", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "pending"}),
+                        json!({"type": "permission", "id": "perm_review", "action": "fs.write", "resource": "src/stream/parser.py", "pattern": "src/stream/**", "ask": "Allow fs.write on src/stream/**?", "state": "pending"}),
                     ],
                 },
                 Session {
@@ -1937,7 +1935,7 @@ impl State {
         state.sessions[0].title = "Review parser patch".to_owned();
         state.sessions[0].transcript = vec![
             json!({"type": "user", "id": "u-perm-empty", "text": "Apply the parser patch with permission."}),
-            json!({"type": "permission", "id": "perm_demo", "action": "fs.write", "resource": "src/stream/parser.py", "ask": "Apply the parser patch to src/stream/parser.py?", "state": "pending"}),
+            json!({"type": "permission", "id": "perm_demo", "action": "fs.write", "resource": "src/stream/parser.py", "pattern": "src/stream/**", "ask": "Allow fs.write on src/stream/**?", "state": "pending"}),
         ];
         state
     }
@@ -3157,7 +3155,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(answered["status"], "complete");
-            assert_eq!(answered["transcript"].as_array().unwrap().iter().any(|b| b["type"] == "permission" && b["state"] == "approved"), true);
+            assert!(!answered["transcript"].as_array().unwrap().iter().any(|b| b["type"] == "permission"), "an answered permission shows no result block");
             assert!(state
                 .apply(&json!({"type": "permission_answer", "permission": "perm_demo", "decision": "deny"}))
                 .await

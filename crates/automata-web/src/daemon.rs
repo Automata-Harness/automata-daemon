@@ -1289,9 +1289,15 @@ impl DaemonRuntime {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    let pattern = data
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| resource.clone());
                     let mut block = json!({
                         "type": "permission", "id": ask, "action": action, "resource": resource,
-                        "ask": format!("Allow {action} on {resource}?"), "state": "pending"
+                        "pattern": pattern,
+                        "ask": format!("Allow {action} on {pattern}?"), "state": "pending"
                     });
                     for key in [
                         "requesting",
@@ -1314,16 +1320,13 @@ impl DaemonRuntime {
                 }
                 "permission.answered" => {
                     let ask = data.get("ask").and_then(Value::as_str).unwrap_or("");
-                    let allowed = data
-                        .get("allowed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if let Some(block) = session.transcript.iter_mut().find(|block| {
-                        block.get("type") == Some(&json!("permission"))
-                            && block.get("id") == Some(&json!(ask))
-                    }) {
-                        block["state"] = json!(if allowed { "approved" } else { "denied" });
-                    }
+                    // An answer is not a transcript result: drop the pending
+                    // prompt instead of leaving an approved or denied block
+                    // behind for every call.
+                    session.transcript.retain(|block| {
+                        !(block.get("type") == Some(&json!("permission"))
+                            && block.get("id") == Some(&json!(ask)))
+                    });
                     if session.status == "permission" {
                         session.status = String::from("streaming");
                     }

@@ -257,7 +257,7 @@
 //! over.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -323,6 +323,8 @@ options:
                        line is written by the workflow host, not by this verb
   --turns <n>          how many model calls the run may make (default: 4)
   --cell-timeout <ms>  how long one kernel cell may take (default: 30000)
+  --allow-failed-calls exit 0 when the model answered even if a cell failed;
+                       by default any failed call exits 1
   --network <on|off>   whether a live provider may open a socket (default:
                        `providers.network`, which defaults to on)
   --offline            shorthand for `--network off`
@@ -392,6 +394,8 @@ pub struct Invocation {
     pub turns: u32,
     /// How long one cell may take.
     pub cell_timeout_ms: u64,
+    /// Whether an answered run exits 0 despite failed calls.
+    pub allow_failed_calls: bool,
     /// The direct network flag, when `--network` or `--offline` named one. It
     /// wins over `providers.network` in every layer.
     pub network: Option<Network>,
@@ -450,6 +454,7 @@ where
     let mut session = String::from(DEFAULT_SESSION);
     let mut turns = DEFAULT_TURNS;
     let mut cell_timeout_ms = DEFAULT_CELL_TIMEOUT_MS;
+    let mut allow_failed_calls = false;
     let mut network: Option<Network> = None;
     let mut flags: Vec<(String, String)> = Vec::new();
     let mut allow: Vec<String> = Vec::new();
@@ -485,6 +490,7 @@ where
                     format!("`--cell-timeout {text}` is not a number of milliseconds")
                 })?;
             }
+            "--allow-failed-calls" => allow_failed_calls = true,
             "--network" => network = Some(parse_network(&value(&mut args, "--network")?)?),
             "--offline" => network = Some(Network::Off),
             "--set" => flags.push(parse_setting(&value(&mut args, "--set")?)?),
@@ -550,6 +556,7 @@ where
         session,
         turns,
         cell_timeout_ms,
+        allow_failed_calls,
         network,
         flags,
         allow,
@@ -1510,7 +1517,7 @@ fn run_with_trust(invocation: &Invocation, trust_path: Option<&std::path::Path>)
     ) {
         Ok(report) => {
             output::out(&report.render());
-            if run_failed(&report) {
+            if run_failed(&report, invocation.allow_failed_calls) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -1834,7 +1841,7 @@ impl Report {
     fn render(&self) -> String {
         let mut out = format!(
             "stop     {}\nturns    {}\ntokens   input {} output {} reasoning {} cache_read {}\n\
-             spent    {} weighted tokens\ncells    {}\n",
+             spent    {} weighted tokens\ncells    {}\nattempts {}\n",
             self.stop,
             self.turns,
             self.usage.input,
@@ -1843,6 +1850,7 @@ impl Report {
             self.usage.cache_read,
             self.weighted,
             self.cells.len(),
+            self.calls.len(),
         );
         for cell in &self.cells {
             let _ = writeln!(out, "  {} {} {}", cell.cell, cell.status, cell.value);
@@ -1877,9 +1885,9 @@ impl Report {
 /// the model was told an error, and the digest says so. A workflow that stopped
 /// before its own end is the same kind of failure: the graph is the run's
 /// procedure, and a stopped graph did not complete it.
-fn run_failed(report: &Report) -> bool {
+fn run_failed(report: &Report, allow_failed_calls: bool) -> bool {
     !report.answered
-        || report.failed != 0
+        || (!allow_failed_calls && report.failed != 0)
         || report
             .workflow
             .as_ref()
@@ -1967,6 +1975,19 @@ struct CallDigest {
     summary: String,
 }
 
+/// How a headless run replaces a timed-out or crashed kernel.
+///
+/// The namespace is saved to the session directory after each cell and restored
+/// into the replacement kernel, so a cell that misses its deadline aborts that
+/// cell without losing the names bound by earlier cells.
+type ReplRelaunch = Box<dyn for<'a> Fn(Option<&'a SessionSkills>) -> Result<Kernel, RunError>>;
+
+struct ReplRecovery {
+    relaunch: ReplRelaunch,
+    snapshot_path: PathBuf,
+    identity: RefCell<Option<String>>,
+}
+
 /// The one tool: Python in the kernel.
 ///
 /// It owns the kernel, because the kernel is the thing the model's code runs in
@@ -1987,10 +2008,12 @@ struct ReplTools {
     cell_timeout: Duration,
     cells: RefCell<Vec<CellDigest>>,
     calls: RefCell<Vec<CallDigest>>,
+    /// Replacement kernel and namespace snapshot, when the host can restart.
+    recovery: Option<ReplRecovery>,
     /// Kept alive for the length of the run: the pinned skill root and the
     /// session's scratch root are removed when this drops, and the kernel must
     /// be gone first.
-    _skills: Option<SessionSkills>,
+    skills: Option<SessionSkills>,
 }
 
 impl ReplTools {
@@ -2026,8 +2049,16 @@ impl ReplTools {
             cell_timeout,
             cells: RefCell::new(Vec::new()),
             calls: RefCell::new(Vec::new()),
-            _skills: skills,
+            recovery: None,
+            skills,
         }
+    }
+
+    /// Give the dispatcher a way to replace a timed-out kernel and restore the
+    /// last successful namespace snapshot.
+    fn with_recovery(mut self, recovery: ReplRecovery) -> Self {
+        self.recovery = Some(recovery);
+        self
     }
 
     /// The cells that ran, in order.
@@ -2098,18 +2129,18 @@ impl ReplTools {
         &self,
         request: &ToolRequest<'_>,
         code: &str,
-        result: Result<CellDigest, ToolError>,
+        result: Result<(CellDigest, String), ToolError>,
     ) -> Result<ToolOutput, ToolError> {
         match result {
-            Ok(digest) => {
+            Ok((digest, reply)) => {
                 self.note(
                     request.name(),
                     code,
                     digest.status == "ok",
                     cell_summary(&digest),
                 );
-                self.cells.borrow_mut().push(digest.clone());
-                Ok(ToolOutput::text(render_cell(&digest)))
+                self.cells.borrow_mut().push(digest);
+                Ok(ToolOutput::text(reply))
             }
             Err(error) => {
                 self.note(request.name(), code, false, summary_of(&error));
@@ -2128,27 +2159,144 @@ impl ReplTools {
         });
     }
 
-    /// Run one cell and answer with its digest.
-    fn execute(&self, code: &str) -> Result<CellDigest, ToolError> {
-        let mut borrowed = self.kernel.borrow_mut();
-        let Some(kernel) = borrowed.as_mut() else {
-            return Err(ToolError::Failed {
-                code: ErrorCode::ToolCancelled,
-                message: String::from(
-                    "the kernel was torn down; a cancelled run has no interpreter left",
-                ),
-            });
+    /// Run one cell and answer with its digest and the reply the model reads.
+    fn execute(&self, code: &str) -> Result<(CellDigest, String), ToolError> {
+        let (error, cells) = {
+            let mut borrowed = self.kernel.borrow_mut();
+            let Some(kernel) = borrowed.as_mut() else {
+                return Err(ToolError::Failed {
+                    code: ErrorCode::ToolCancelled,
+                    message: String::from(
+                        "the kernel was torn down; a cancelled run has no interpreter left",
+                    ),
+                });
+            };
+            let deadline = Deadline::after(self.cell_timeout);
+            let mut bridge = self.bridge.borrow_mut();
+            match kernel.execute_with(code, deadline, &mut *bridge) {
+                Ok(outcome) => {
+                    if let Some(recovery) = &self.recovery {
+                        Self::save_snapshot(kernel, recovery);
+                    }
+                    let digest = digest_of(&outcome);
+                    let mut reply = render_cell(&digest);
+                    reply.push_str(&shown_context_reply(&outcome.displays));
+                    return Ok((digest, reply));
+                }
+                Err(error) => (error, kernel.cell_count()),
+            }
         };
-        let deadline = Deadline::after(self.cell_timeout);
-        let mut bridge = self.bridge.borrow_mut();
-        let outcome = kernel
-            .execute_with(code, deadline, &mut *bridge)
-            .map_err(|error| ToolError::Failed {
-                code: ErrorCode::KernelFailed,
-                message: error.to_string(),
-            })?;
-        Ok(digest_of(&outcome))
+        let warning = self.recover(cells);
+        let mut message = error.to_string();
+        if let Some(warning) = warning {
+            message.push_str("; ");
+            message.push_str(&warning);
+        }
+        Err(ToolError::Failed {
+            code: ErrorCode::KernelFailed,
+            message,
+        })
     }
+
+    /// Save the namespace after a cell so a later timeout can restore it.
+    fn save_snapshot(kernel: &mut Kernel, recovery: &ReplRecovery) {
+        let saved = kernel
+            .snapshot(
+                &recovery.snapshot_path,
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .ok()
+            .filter(|report| report.status == automata_kernel::protocol::NamespaceStatus::Ok)
+            .and_then(|report| report.identity);
+        *recovery.identity.borrow_mut() = saved;
+    }
+
+    /// Replace a dead kernel and restore the last saved namespace.
+    fn recover(&self, cells: u64) -> Option<String> {
+        let recovery = self.recovery.as_ref()?;
+        let identity = recovery.identity.borrow().clone();
+        self.kernel.borrow_mut().take();
+        let relaunched = (recovery.relaunch)(self.skills.as_ref());
+        match relaunched {
+            Ok(mut kernel) => {
+                kernel.set_cell_count(cells);
+                let mut warning = None;
+                if let Some(identity) = identity {
+                    match kernel.restore_known(
+                        &recovery.snapshot_path,
+                        &identity,
+                        Deadline::after(Duration::from_secs(5)),
+                    ) {
+                        Ok(report)
+                            if report.status == automata_kernel::protocol::NamespaceStatus::Ok => {}
+                        Ok(report) => {
+                            let reason = report.error.map_or_else(
+                                || String::from("no reason given"),
+                                |error| error.message,
+                            );
+                            warning = Some(format!("the namespace snapshot was refused: {reason}"));
+                            *recovery.identity.borrow_mut() = None;
+                        }
+                        Err(error) => {
+                            warning = Some(format!(
+                                "the namespace snapshot could not be restored: {error}"
+                            ));
+                            *recovery.identity.borrow_mut() = None;
+                        }
+                    }
+                }
+                *self.kernel.borrow_mut() = Some(kernel);
+                warning
+            }
+            Err(error) => {
+                *recovery.identity.borrow_mut() = None;
+                Some(format!("the kernel could not be restarted: {error}"))
+            }
+        }
+    }
+}
+
+/// The fallbacks `show(...)` asked to display or add to model context.
+///
+/// A headless run has no UI to render a display fact into, and the model is the
+/// only reader of the tool reply. The fallback therefore travels in the cell's
+/// reply for every target, so `show(...)` is not a black hole in `automata run`
+/// and a cell does not need a raise to surface a value back to the model.
+fn shown_context_reply(facts: &[automata_kernel::DisplayFact]) -> String {
+    let mut reply = String::new();
+    for fact in facts {
+        if fact.kind() != "show" {
+            continue;
+        }
+        let data = fact.data();
+        let fallback = data
+            .get("fallback")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if fallback.is_empty() {
+            continue;
+        }
+        let targets = data
+            .get("targets")
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(
+                || String::from("user"),
+                |items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            );
+        let label = data
+            .get("context")
+            .and_then(|context| context.get("label"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("show");
+        let _ = write!(reply, "\nshown [{targets}] ({label}):\n{fallback}\n");
+    }
+    reply
 }
 
 /// The Python source in one call's arguments.
@@ -2191,9 +2339,11 @@ fn digest_of(outcome: &CellOutcome) -> CellDigest {
         || match &outcome.result {
             CellResult::Empty => String::from("<no value>"),
             CellResult::Inline(text) => text.clone(),
-            CellResult::Spilled(reference) => {
-                format!("spilled to {}", reference.path.display())
-            }
+            CellResult::Spilled(reference) => format!(
+                "spilled to {} ({} bytes; read the file for the full value)",
+                reference.path.display(),
+                reference.bytes
+            ),
         },
         |error| format!("{}: {}", error.kind.as_str(), error.message),
     );
@@ -2453,12 +2603,31 @@ fn execute(
         skills.with_events(Arc::clone(&skill_events)),
     )?;
     let module_prompts = active_module_prompts(&bridge, &invocation.root);
+    let launcher = crate::launcher::path().map_err(RunError::Launcher)?;
+    let recovery = ReplRecovery {
+        relaunch: Box::new({
+            let invocation = invocation.clone();
+            let session_dir = session_dir.clone();
+            move |skills| {
+                relaunch_kernel(
+                    &invocation,
+                    &session_dir,
+                    &launcher,
+                    skills,
+                    &module_prompts_env,
+                )
+            }
+        }),
+        snapshot_path: session_dir.path().join(NAMESPACE_SNAPSHOT),
+        identity: RefCell::new(None),
+    };
     let tools = ReplTools::new(
         spawned.kernel,
         bridge,
         Duration::from_millis(invocation.cell_timeout_ms),
         spawned.skills,
-    );
+    )
+    .with_recovery(recovery);
     let context = Context::new()
         .with_system(INSTRUCTIONS)
         .with_module_prompts(module_prompts)
@@ -2577,6 +2746,9 @@ const LOG_FILE: &str = "events.sqlite";
 
 /// The kernel's own stderr, beside the event log and inside the same directory.
 const STDERR_LOG: &str = "kernel.stderr.log";
+
+/// The namespace snapshot a headless run keeps for timeout recovery.
+const NAMESPACE_SNAPSHOT: &str = "namespace.snap";
 
 /// The name of the session's run lock, beside the event log.
 ///
@@ -2841,9 +3013,20 @@ fn session_host(
 }
 
 /// The JSON namespace-to-prompt map the kernel reads for `ai.<namespace>.__prompt__`.
+fn runtime_prompts_for(bridge: &Bridge) -> Vec<(&'static str, &'static str)> {
+    let declared: BTreeSet<String> = bridge
+        .schemas()
+        .map(|schema| schema.namespace().to_owned())
+        .collect();
+    automata_bridge::runtime_prompts::prompts()
+        .into_iter()
+        .filter(|(namespace, _)| *namespace == "aio" || declared.contains(*namespace))
+        .collect()
+}
+
 fn module_prompts_env(bridge: &Bridge) -> Result<String, RunError> {
     let mut prompts: BTreeMap<&str, &str> = bridge.module_prompts().collect();
-    for (namespace, prompt) in automata_bridge::runtime_prompts::prompts() {
+    for (namespace, prompt) in runtime_prompts_for(bridge) {
         prompts.insert(namespace, prompt);
     }
     serde_json::to_string(&prompts)
@@ -2865,7 +3048,7 @@ fn active_module_prompts(bridge: &Bridge, workspace_root: &Path) -> Vec<ModulePr
             package.prompt().to_owned(),
         ));
     }
-    for (namespace, prompt) in automata_bridge::runtime_prompts::prompts() {
+    for (namespace, prompt) in runtime_prompts_for(bridge) {
         prompts.push(ModulePrompt::new(
             format!("ai.{namespace}"),
             prompt.to_owned(),
@@ -2927,6 +3110,49 @@ fn spawn_kernel(
             _ => RunError::Kernel(error.to_string()),
         })?;
     Ok(SpawnedKernel { kernel, skills })
+}
+
+/// Start a replacement kernel for a headless run after a timeout or crash.
+///
+/// The pinned skill overlays are reused rather than installed twice, and the
+/// artifact tree is reopened through the same pinned walk the initial spawn
+/// used so a cell cannot redirect the tree between launches.
+fn relaunch_kernel(
+    invocation: &Invocation,
+    session_dir: &SessionDir,
+    launcher: &Path,
+    skills: Option<&SessionSkills>,
+    module_prompts: &str,
+) -> Result<Kernel, RunError> {
+    let mut spec = kernel_spec(
+        invocation,
+        session_dir.path(),
+        launcher,
+        skills.map(|skills| &skills.overlays),
+        module_prompts,
+    )?;
+    let stderr = session_dir.create_file(STDERR_LOG).map_err(|error| {
+        RunError::Kernel(format!(
+            "the kernel's stderr log at {}: {error}",
+            session_dir.path().join(STDERR_LOG).display()
+        ))
+    })?;
+    spec.stderr_log = stderr.path().to_path_buf();
+    spec.stderr_file = Some(Arc::new(stderr.into_file()));
+    let tree = artifact_tree(invocation).map_err(|error| {
+        RunError::Kernel(format!(
+            "the artifact tree at {} could not be opened: {error}",
+            session_dir.path().display()
+        ))
+    })?;
+    Kernel::spawn(&spec, tree, None, Deadline::after(Duration::from_secs(30))).map_err(|error| {
+        match &error {
+            automata_kernel::KernelError::LauncherRefused { .. } => {
+                RunError::Launcher(error.to_string())
+            }
+            _ => RunError::Kernel(error.to_string()),
+        }
+    })
 }
 
 /// The environment `prepare_skills` reads, named so a test can replace it.
@@ -3101,7 +3327,16 @@ fn kernel_spec(
     module_prompts: &str,
 ) -> Result<SpawnSpec, RunError> {
     let runtime = runtime_path();
+    let tool_catalog = automata_repl_tools::Catalog::load(
+        &automata_repl_tools::Discovery::for_workspace(&invocation.root),
+    );
+    let tool_roots: Vec<PathBuf> = tool_catalog
+        .list()
+        .into_iter()
+        .map(|package| package.directory().to_path_buf())
+        .collect();
     let mut read_roots: Vec<&Path> = runtime.iter().map(PathBuf::as_path).collect();
+    read_roots.extend(tool_roots.iter().map(PathBuf::as_path));
     if let Some(skills) = skills {
         read_roots.push(skills.root());
     }
@@ -3132,9 +3367,6 @@ fn kernel_spec(
         spec.env_set
             .push(("AUTOMATA_SKILLS".into(), skills.skills_json().into()));
     }
-    let tool_catalog = automata_repl_tools::Catalog::load(
-        &automata_repl_tools::Discovery::for_workspace(&invocation.root),
-    );
     spec.env_set.push((
         "AUTOMATA_REPL_TOOLS".into(),
         tool_catalog.runtime_descriptor().into(),
@@ -3957,6 +4189,7 @@ mod tests {
             session: String::from(DEFAULT_SESSION),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -4135,6 +4368,7 @@ mod tests {
             session: String::from(DEFAULT_SESSION),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -4395,6 +4629,7 @@ mod tests {
             session: String::from(DEFAULT_SESSION),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -5196,6 +5431,7 @@ mod tests {
             session: String::from(DEFAULT_SESSION),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -5268,6 +5504,7 @@ mod tests {
             session: String::from(DEFAULT_SESSION),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -5731,6 +5968,7 @@ mod tests {
             session: text.clone(),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -5786,6 +6024,7 @@ mod tests {
             session: name.to_owned(),
             turns: DEFAULT_TURNS,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -6111,6 +6350,7 @@ sys.stdin.read()\n";
             session: String::from(DEFAULT_SESSION),
             turns: 4,
             cell_timeout_ms: DEFAULT_CELL_TIMEOUT_MS,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -6219,6 +6459,7 @@ sys.stdin.read()\n";
             session: String::from(DEFAULT_SESSION),
             turns: 1,
             cell_timeout_ms: 1_000,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -6552,6 +6793,7 @@ sys.stdin.read()\n";
             session: String::from("headless"),
             turns: 1,
             cell_timeout_ms: 1_000,
+            allow_failed_calls: false,
             network: None,
             flags: Vec::new(),
             allow: Vec::new(),
@@ -7489,6 +7731,36 @@ sys.stdin.read()\n";
         let plain = credential_entry("synthetic", None);
         assert_eq!(plain.provider(), "synthetic");
         assert_eq!(plain.environment(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_headless_show_fallback_reaches_the_model_reply() -> Fallible {
+        let context = automata_kernel::DisplayFact::new(
+            "show",
+            serde_json::json!({
+                "kind": "json",
+                "value": {"a": 1},
+                "fallback": "{\"a\": 1}",
+                "targets": ["context"],
+                "context": {"label": "state", "keep": false}
+            }),
+        )?;
+        let user = automata_kernel::DisplayFact::new(
+            "show",
+            serde_json::json!({
+                "kind": "markdown",
+                "value": "hello",
+                "fallback": "hello",
+                "targets": ["user"]
+            }),
+        )?;
+        let reply = shown_context_reply(&[context, user]);
+        assert!(
+            reply.contains("shown [context] (state):\n{\"a\": 1}"),
+            "{reply}"
+        );
+        assert!(reply.contains("shown [user] (show):\nhello"), "{reply}");
         Ok(())
     }
 }

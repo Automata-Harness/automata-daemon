@@ -8,10 +8,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use automata_core::SessionId;
-use automata_permissions::{Action, Answer, Grant, Lifetimes, Request, Resource};
+use automata_permissions::{Action, Answer, Decision, Grant, Lifetimes, Request, Resource, Rule};
 use automata_proto::method::PermissionAnswer;
 
 /// How long one `allow once` grant stays usable.
@@ -31,7 +31,8 @@ pub enum WaitOutcome {
     },
     /// The operator refused the request.
     Deny,
-    /// The ask's deadline passed without an answer.
+    /// Not produced by interactive asks, which wait until answered or
+    /// cancelled; kept so existing callers' matches stay complete.
     Timeout,
     /// The run was cancelled while the ask was pending.
     Cancelled,
@@ -48,10 +49,66 @@ pub struct PermissionHub {
 struct State {
     next: u64,
     open: BTreeMap<u64, OpenAsk>,
-    grants: BTreeMap<SessionId, Vec<Grant>>,
-    /// Workspace/global grants answered in this daemon. They are held in
-    /// memory only and never written into repository configuration.
-    shared_grants: Vec<Grant>,
+    grants: BTreeMap<SessionId, Vec<StoredGrant>>,
+    /// Workspace/global grants answered in this daemon. The registry mirrors
+    /// these answers into the layer's permissions file; the in-memory copy
+    /// keeps the current run covered before its broker reloads the policy.
+    shared_grants: Vec<StoredGrant>,
+}
+
+/// One accepted answer remembered as the glob rule it asked for.
+#[derive(Debug, Clone)]
+struct StoredGrant {
+    rule: Rule,
+    answer: Answer,
+    expires_at_ms: u64,
+}
+
+impl StoredGrant {
+    fn matches(&self, request: &Request, now_ms: u64) -> bool {
+        now_ms < self.expires_at_ms && self.rule.matches(request)
+    }
+
+    fn grant_for(&self, request: &Request) -> Option<Grant> {
+        match self.answer {
+            Answer::Session => Some(Grant::session(
+                request.action(),
+                request.resource(),
+                self.expires_at_ms,
+            )),
+            Answer::Workspace => Some(Grant::workspace(
+                request.action(),
+                request.resource(),
+                self.expires_at_ms,
+            )),
+            Answer::Global => Some(Grant::global(
+                request.action(),
+                request.resource(),
+                self.expires_at_ms,
+            )),
+            Answer::Once | Answer::Deny => None,
+        }
+    }
+}
+
+/// The pending ask a client is answering, for the config write a workspace or
+/// global answer needs.
+#[derive(Debug, Clone)]
+pub struct PendingPermission {
+    /// The session that opened the ask.
+    pub session: SessionId,
+    /// The action being asked about.
+    pub action: Action,
+    /// The resource being asked about.
+    pub resource: Resource,
+}
+
+impl PendingPermission {
+    /// The glob rule an acceptance stores for this ask.
+    #[must_use]
+    pub fn pattern(&self) -> String {
+        self.resource.permission_pattern()
+    }
 }
 
 #[derive(Debug)]
@@ -59,7 +116,6 @@ struct OpenAsk {
     session: SessionId,
     action: Action,
     resource: Resource,
-    deadline: Instant,
     reply: Option<PermissionAnswer>,
 }
 
@@ -91,25 +147,45 @@ impl PermissionHub {
         if let Some(grant) = state
             .shared_grants
             .iter()
-            .find(|grant| grant.matches(request) && !grant.is_expired(now_ms))
+            .find(|grant| grant.matches(request, now_ms))
+            .and_then(|grant| grant.grant_for(request))
         {
-            return Some(grant.clone());
+            return Some(grant);
         }
         state
             .grants
             .get(&session)?
             .iter()
-            .find(|grant| grant.matches(request) && !grant.is_expired(now_ms))
-            .cloned()
+            .find(|grant| grant.matches(request, now_ms))
+            .and_then(|grant| grant.grant_for(request))
+    }
+
+    /// The pending ask named by `ask`, while it is still unanswered.
+    #[must_use]
+    pub fn pending(&self, ask: &str) -> Option<PendingPermission> {
+        let id = ask
+            .strip_prefix("perm_")
+            .and_then(|value| value.parse::<u64>().ok())?;
+        let state = self.lock();
+        let open = state.open.get(&id)?;
+        Some(PendingPermission {
+            session: open.session,
+            action: open.action,
+            resource: open.resource.clone(),
+        })
     }
 
     /// Open one pending permission ask and return its `perm_N` handle.
+    ///
+    /// The timeout argument is kept for API compatibility and ignored: an
+    /// interactive ask waits until the operator answers or the run cancels.
+    /// It never becomes a denial merely because time passed.
     pub fn open(
         &self,
         session: SessionId,
         action: Action,
         resource: Resource,
-        timeout_ms: u64,
+        _timeout_ms: u64,
     ) -> String {
         let mut state = self.lock();
         let id = state.next;
@@ -120,7 +196,6 @@ impl PermissionHub {
                 session,
                 action,
                 resource,
-                deadline: Instant::now() + Duration::from_millis(timeout_ms),
                 reply: None,
             },
         );
@@ -159,23 +234,37 @@ impl PermissionHub {
         };
         let grant = Grant::from_answer(action, &resource, permissions_answer, now_ms, lifetimes);
         open.reply = Some(answer);
-        if matches!(
-            answer,
-            PermissionAnswer::AllowWorkspace | PermissionAnswer::AllowGlobal
-        ) && let Some(grant) = grant
-        {
-            state.shared_grants.push(grant);
-        } else if answer == PermissionAnswer::AllowSession
+        if !matches!(permissions_answer, Answer::Once | Answer::Deny)
             && let Some(grant) = grant
         {
-            state.grants.entry(session).or_default().push(grant);
+            let scope = grant.scope();
+            let pattern = resource.permission_pattern();
+            let rule = Rule::glob(action, &pattern, Decision::Allow, scope).unwrap_or_else(|_| {
+                Rule::exact(action, &resource.match_text(), Decision::Allow, scope)
+            });
+            let stored = StoredGrant {
+                rule,
+                answer: permissions_answer,
+                expires_at_ms: grant.expires_at_ms(),
+            };
+            if matches!(
+                answer,
+                PermissionAnswer::AllowWorkspace | PermissionAnswer::AllowGlobal
+            ) {
+                state.shared_grants.push(stored);
+            } else if answer == PermissionAnswer::AllowSession {
+                state.grants.entry(session).or_default().push(stored);
+            }
         }
         drop(state);
         self.changed.notify_all();
         true
     }
 
-    /// Wait for one pending ask's answer, cancellation, or deadline.
+    /// Wait for one pending ask's answer or cancellation.
+    ///
+    /// There is no deadline: an unanswered ask stays pending until the
+    /// operator answers or the run is cancelled.
     pub fn wait(&self, ask: &str, cancel: &dyn Fn() -> bool) -> WaitOutcome {
         let Some(id) = ask
             .strip_prefix("perm_")
@@ -199,15 +288,9 @@ impl PermissionHub {
                 state.open.remove(&id);
                 return WaitOutcome::Cancelled;
             }
-            let now = Instant::now();
-            if now >= open.deadline {
-                state.open.remove(&id);
-                return WaitOutcome::Timeout;
-            }
-            let remaining = open.deadline.saturating_duration_since(now);
             let (guard, _) = self
                 .changed
-                .wait_timeout(state, remaining.min(Duration::from_millis(100)))
+                .wait_timeout(state, Duration::from_millis(100))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = guard;
         }
@@ -261,6 +344,65 @@ mod tests {
         );
         assert!(hub.answer(&ask, PermissionAnswer::AllowOnce, 1_000));
         assert!(hub.grant_for(session, &request, 2_000).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_is_remembered_as_the_glob_pattern_it_asked_for()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = automata_testkit::TempDir::new("permission-hub-glob")?;
+        let request = Request::parse("fs.write", "docs/design/inventory.txt", root.path())?;
+        let sibling = Request::parse("fs.write", "docs/design/other.txt", root.path())?;
+        let elsewhere = Request::parse("fs.write", "docs/plans/other.md", root.path())?;
+        let hub = PermissionHub::new();
+        let session = SessionId::generate();
+        let ask = hub.open(
+            session,
+            request.action(),
+            request.resource().clone(),
+            60_000,
+        );
+        let pending = hub.pending(&ask).ok_or("the ask is pending")?;
+        assert_eq!(pending.pattern(), "docs/design/**");
+        assert!(hub.answer(&ask, PermissionAnswer::AllowWorkspace, 1_000));
+        assert!(hub.grant_for(session, &sibling, 2_000).is_some());
+        assert!(
+            hub.grant_for(SessionId::generate(), &sibling, 2_000)
+                .is_some()
+        );
+        assert!(hub.grant_for(session, &elsewhere, 2_000).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_ask_has_no_timeout_denial() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let root = automata_testkit::TempDir::new("permission-hub-timeout")?;
+        let request = Request::parse("fs.write", "docs/design/inventory.txt", root.path())?;
+        let hub = Arc::new(PermissionHub::new());
+        let session = SessionId::generate();
+        // A zero timeout used to deny before the answer arrived.
+        let ask = hub.open(session, request.action(), request.resource().clone(), 0);
+        let answerer = Arc::clone(&hub);
+        let answer_ask = ask.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            assert!(answerer.answer(&answer_ask, PermissionAnswer::AllowSession, 1_000));
+        });
+        let outcome = hub.wait(&ask, &|| false);
+        handle.join().map_err(|_| "the answer thread panicked")?;
+        assert!(
+            matches!(
+                outcome,
+                WaitOutcome::Allowed {
+                    answer: PermissionAnswer::AllowSession
+                }
+            ),
+            "a late answer is still the answer: {outcome:?}"
+        );
         Ok(())
     }
 }

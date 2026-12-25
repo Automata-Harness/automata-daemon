@@ -309,8 +309,10 @@ try {
       fs.existsSync(path.join(ws, 'allowed.txt')),
       'approved daemon write created allowed.txt',
     );
-    const block = await page.locator('[data-testid="permission-perm_1"]').innerText();
-    assert(block.includes('Permission approved'), 'permission approved block');
+    assert(
+      (await page.locator('[data-testid="permission-perm_1"]').count()) === 0,
+      'answered permission shows no result block',
+    );
   });
 
   await test('daemon replay API reports identical folds for the session log', async () => {

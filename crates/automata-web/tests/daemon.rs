@@ -712,6 +712,8 @@ fn daemon_mode_permission_ask_is_projected_and_answered() {
         .expect("permission block");
     assert_eq!(permission["state"], "pending");
     assert_eq!(permission["action"], "fs.write");
+    assert_eq!(permission["pattern"], "*");
+    assert_eq!(permission["ask"], "Allow fs.write on *?");
     let id = permission["id"].as_str().expect("permission id").to_owned();
     rt.block_on(
         state.apply(&json!({"type": "permission_answer", "permission": id, "decision": "approve"})),
@@ -719,11 +721,10 @@ fn daemon_mode_permission_ask_is_projected_and_answered() {
     .expect("answer accepted");
     let done = wait_state(&state, |snapshot| snapshot["status"] == "complete");
     let blocks = done["transcript"].as_array().expect("transcript");
-    let answered = blocks
-        .iter()
-        .find(|block| block["type"] == "permission")
-        .expect("permission");
-    assert_eq!(answered["state"], "approved");
+    assert!(
+        !blocks.iter().any(|block| block["type"] == "permission"),
+        "an answered permission is not left in the transcript"
+    );
     let cell = blocks
         .iter()
         .find(|block| block["type"] == "cell")

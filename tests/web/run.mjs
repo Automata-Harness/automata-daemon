@@ -321,10 +321,8 @@ await test('session select/new session and permission approve', async () => {
   );
   await page.getByTestId('permission-perm_review').waitFor();
   await page.getByTestId('permission-approve-perm_review').click();
-  await page.waitForFunction(() =>
-    document
-      .querySelector('[data-testid="permission-perm_review"]')
-      ?.textContent?.includes('Permission approved'),
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="permission-perm_review"]') === null,
   );
   assert(
     (await page.getByTestId('status-pill').innerText()).toLowerCase().includes('complete'),
@@ -347,10 +345,8 @@ await test('permission deny scenario records refusal and keeps server honest', a
       'Review parser patch',
   );
   await page.getByTestId('permission-deny-perm_demo').click();
-  await page.waitForFunction(() =>
-    document
-      .querySelector('[data-testid="permission-perm_demo"]')
-      ?.textContent?.includes('Permission denied'),
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="permission-perm_demo"]') === null,
   );
   await page.getByTestId('traceback-toggle-0').click();
   assert(

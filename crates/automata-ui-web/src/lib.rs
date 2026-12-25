@@ -1475,21 +1475,12 @@ fn render_permission(block: &Block) -> String {
     if block.action == "operator.ask" {
         return render_question(block);
     }
-    let pending = block.state == "pending";
-    let state_label = match block.state.as_str() {
-        "approved" => "Permission approved",
-        "denied" => "Permission denied",
-        _ => "Permission pending",
-    };
-    let status = match block.state.as_str() {
-        "approved" => format!(
-            "<div class=\"permission-status approved\" role=\"status\">Approved — the action was allowed to proceed.</div>"
-        ),
-        "denied" => format!(
-            "<div class=\"permission-status denied\" role=\"status\">Denied — the action did not run.</div>"
-        ),
-        _ => String::new(),
-    };
+    if block.state != "pending" {
+        return String::new();
+    }
+    let pending = true;
+    let state_label = "Permission pending";
+    let status = String::new();
     let actions = if pending {
         format!(
             r#"<div class="permission-actions"><button class="button deny-button" data-act="permission:deny:{id}" data-testid="permission-deny-{id}">Deny</button><button class="button approve-button" data-act="permission:once:{id}" data-testid="permission-approve-{id}">Approve once</button><button class="button approve-button" data-act="permission:session:{id}" data-testid="permission-session-{id}">Allow session</button><button class="button approve-button" data-act="permission:workspace:{id}" data-testid="permission-workspace-{id}">Allow workspace</button><button class="button approve-button" data-act="permission:global:{id}" data-testid="permission-global-{id}">Allow global</button></div>"#,
