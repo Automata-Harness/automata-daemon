@@ -160,3 +160,123 @@ fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
     attach_terminal_projection(&mut marked, &transcript(), "chat", true, 9);
     assert_eq!(marked["terminal_snapshot"]["read_only"], true);
 }
+
+#[test]
+fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() {
+    use automata_core::Surface;
+
+    let web = WebState::new(0);
+    web.reset("terminal").expect("terminal scenario");
+    let web_owner = web.snapshot_for_surface_with_observer(Surface::Web, false);
+    let base = web_owner["terminal_snapshot"].clone();
+    let deltas = web_owner["terminal_deltas"]
+        .as_array()
+        .expect("terminal deltas");
+    assert!(!deltas.is_empty(), "terminal scenario must carry deltas");
+    let rebuilt = rebuild_from_snapshot(&base, deltas);
+    assert_eq!(
+        Value::Array(rebuilt),
+        web_owner["terminals"],
+        "reconnect from snapshot + deltas matches full terminal projection"
+    );
+    let owner_terminals = web_owner["terminals"].as_array().expect("owner terminals");
+    let owner_unread: std::collections::BTreeMap<&str, u64> = owner_terminals
+        .iter()
+        .filter_map(|item| Some((item["id"].as_str()?, item["unread"].as_u64().unwrap_or(0))))
+        .collect();
+    assert!(
+        owner_unread.values().all(|value| *value <= 1000),
+        "unread counters are bounded"
+    );
+    for surface in [Surface::Web, Surface::Tui, Surface::Gui] {
+        let owner = web.snapshot_for_surface_with_observer(surface, false);
+        assert_eq!(
+            owner["terminals"], web_owner["terminals"],
+            "owner terminal projection parity for {surface:?}"
+        );
+        let observer = web.snapshot_for_surface_with_observer(surface, true);
+        assert_eq!(observer["read_only"], true);
+        assert_eq!(observer["observer"], true);
+        let observer_terminals = observer["terminals"]
+            .as_array()
+            .expect("observer terminals");
+        assert_eq!(observer_terminals.len(), owner_terminals.len());
+        for terminal in observer_terminals {
+            assert_eq!(terminal["read_only"], true);
+            let id = terminal["id"].as_str().expect("terminal id");
+            assert_eq!(
+                terminal["unread"].as_u64().unwrap_or(0),
+                owner_unread.get(id).copied().unwrap_or(0),
+                "observer sees same unread marker for {id}"
+            );
+            for event in terminal["events"].as_array().expect("events") {
+                assert_eq!(event["read_only"], true);
+            }
+        }
+        assert_eq!(observer["terminal_snapshot"]["read_only"], true);
+        let observer_rebuilt = rebuild_from_snapshot(
+            &observer["terminal_snapshot"],
+            observer["terminal_deltas"]
+                .as_array()
+                .expect("observer deltas"),
+        );
+        assert_eq!(
+            Value::Array(observer_rebuilt),
+            observer["terminals"],
+            "observer reconnect equivalence for {surface:?}"
+        );
+    }
+}
+
+#[test]
+fn hostile_terminal_events_and_large_reconnect_stay_bounded() {
+    let hostile = json!({
+        "kind": "mystery",
+        "payload": {
+            "text": "\u{1b}[31m\u{1b}]8;;javascript:alert(1)\u{7}<script>alert(1)</script> [x](javascript:alert(1)) \u{0}",
+            "blob": "x".repeat(10_000)
+        }
+    });
+    let fallback = event_fallback_text(&hostile);
+    assert!(!fallback.contains('\u{1b}'));
+    assert!(!fallback.contains('\u{0}'));
+    assert!(fallback.chars().count() < 600);
+    let dirty = "[click](javascript:alert(1)) <img src=x onerror=alert(1)>";
+    let clean = sanitize_markdown(dirty, 200);
+    assert!(!clean.contains("javascript:"));
+    assert!(clean.contains("click"));
+
+    let started = std::time::Instant::now();
+    let mut snapshot = terminal_snapshot(
+        "chat",
+        "chat",
+        false,
+        0,
+        &[json!({"id": "main", "events": []})],
+        &[],
+    );
+    let mut deltas = Vec::with_capacity(10_000);
+    for seq in 1..=10_000u64 {
+        let event = json!({
+            "seq": seq,
+            "cursor": format!("c0:{seq}"),
+            "kind": "output_delta",
+            "payload": {"text": "x"}
+        });
+        snapshot["terminals"][0]["events"]
+            .as_array_mut()
+            .expect("events")
+            .push(event.clone());
+        deltas.push(json!({"seq": seq, "terminal_id": "main", "event": event}));
+    }
+    let rebuilt = rebuild_from_snapshot(&snapshot, &deltas);
+    let elapsed = started.elapsed().as_millis();
+    assert_eq!(
+        rebuilt[0]["events"].as_array().expect("events").len(),
+        10_000
+    );
+    assert!(
+        elapsed < 2000,
+        "10k reconnect rebuild took {elapsed}ms, over 2000ms budget"
+    );
+}

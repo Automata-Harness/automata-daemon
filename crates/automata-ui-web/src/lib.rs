@@ -3831,6 +3831,7 @@ fn render_terminal_event(event: &Value, traceback_expanded: bool) -> String {
 
 const MAX_RENDERED_TERMINAL_EVENTS: usize = 512;
 const MAX_RENDERED_REPLAY_EVENTS: usize = 64;
+const MAX_RENDERED_REPLAY_RUNS: usize = 64;
 
 fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
     let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
@@ -3892,7 +3893,14 @@ fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
                 grouped.entry(run_id.to_owned()).or_default().push(event);
             }
         }
-        for run_id in order {
+        let omitted_runs = order.len().saturating_sub(MAX_RENDERED_REPLAY_RUNS);
+        if omitted_runs > 0 {
+            let safe_terminal = escape_html(terminal_id);
+            entries.push_str(&format!(
+                r#"<div class="replay-omitted" data-testid="replay-omitted-{safe_terminal}">{omitted_runs} earlier run(s) omitted; bounded replay journal rendering.</div>"#
+            ));
+        }
+        for run_id in order.into_iter().skip(omitted_runs) {
             let Some(run_events) = grouped.get(&run_id) else {
                 continue;
             };
@@ -6452,5 +6460,32 @@ mod tests {
         ] {
             assert!(css.contains(needle), "missing CSS {needle}");
         }
+    }
+    #[test]
+    fn large_terminal_output_render_is_bounded_and_fast() {
+        let mut events = Vec::with_capacity(5000);
+        for index in 0..5000u64 {
+            events.push(json!({
+                "seq": index + 1,
+                "cursor": format!("c0:{}", index + 1),
+                "run_id": format!("run-{}", index / 5),
+                "kind": if index % 5 == 0 { "run_started" } else { "output_delta" },
+                "payload": {"run_id": format!("run-{}", index / 5), "text": "x".repeat(64), "state": "ok"}
+            }));
+        }
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 1,
+            "session": {"id": "chat", "title": "Large output"},
+            "terminals": [{"id": "main", "purpose": "large", "state": "idle", "unread": 0, "events": events}]
+        }))
+        .expect("large snapshot");
+        let started = std::time::Instant::now();
+        let html = super::render_terminals(&snapshot);
+        let elapsed = started.elapsed().as_millis();
+        assert!(html.contains(r#"data-testid="terminal-omitted-main""#));
+        assert!(html.contains(r#"data-testid="replay-omitted-main""#));
+        assert!(html.len() < 200_000, "bounded DOM was {} bytes", html.len());
+        assert!(elapsed < 250, "render took {elapsed}ms, over 250ms budget");
     }
 }

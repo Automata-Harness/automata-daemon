@@ -8672,13 +8672,16 @@ capabilities = ["ui:block"]
                 .as_array()
                 .is_some_and(|entries| entries.len() >= 2)
         );
+        // start_hour == end_hour is the contract's always-quiet window, so this
+        // assertion does not depend on the wall-clock hour when the suite runs.
         let quiet = rt
             .block_on(second_backend.apply_for_surface(
-                &json!({"type": "notification_quiet", "start_hour": 22, "end_hour": 6}),
+                &json!({"type": "notification_quiet", "start_hour": 0, "end_hour": 0}),
                 automata_core::Surface::Web,
             ))
             .map_err(|error| error.message().to_owned())?;
-        assert_eq!(quiet["notifications"]["quiet_hours"]["start_hour"], 22);
+        assert_eq!(quiet["notifications"]["quiet_hours"]["start_hour"], 0);
+        assert_eq!(quiet["notifications"]["quiet_hours"]["end_hour"], 0);
         let test_result = rt
             .block_on(second_backend.apply_for_surface(
                 &json!({
