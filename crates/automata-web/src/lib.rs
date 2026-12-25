@@ -3258,6 +3258,7 @@ impl State {
     fn scenario(name: &str) -> Result<Self, ActionError> {
         match name {
             "showcase" => Ok(Self::showcase()),
+            "studio" => Ok(Self::studio()),
             "terminal" => Ok(Self::terminal_scenario()),
             "empty" => Ok(Self::empty()),
             "permission" => Ok(Self::permission_scenario()),
@@ -3336,6 +3337,106 @@ impl State {
             ],
             ui_document: None,
         }
+    }
+
+    fn studio() -> Self {
+        let mut state = Self::showcase();
+        state.sessions[0].cells = 17;
+        state.sessions[0].transcript = vec![
+            json!({"type": "user", "id": "u-studio", "text": "Inspect the parser terminals, verify the show blocks, and check context retention."}),
+            json!({"type": "say", "id": "say-root", "say_kind": "markdown", "title": "Root cause", "text": "## Root cause\n\nThe decoder committed a cell as soon as **one balanced object** appeared, before the surrounding array closed."}),
+            json!({
+                "type": "cell", "id": "cell-main-0", "n": 0, "run_id": "main-run-1",
+                "terminal_id": "main", "purpose": "primary python", "state": "ok",
+                "code": "block = Block.from_chunk('{\"a\": 1}')\nprint(block.commit_ready)",
+                "stdout": "False\n", "result": "False", "annotations": ["commit_ready"],
+                "tools_executed": ["automata.terminal.run", "automata.fs.edit"],
+                "semantic_cells": [
+                    {"cell": "diff", "path": "src/stream/parser.py", "summary": "Edited src/stream/parser.py", "diff": "--- a/src/stream/parser.py\n+++ b/src/stream/parser.py\n@@ -186,2 +186,2 @@\n-guess_kind(entry)\n-commit(entry)\n+block.closed and block.valid\n+dispatch(entry)"},
+                    {"cell": "table", "columns": ["check", "result"], "rows": [["unit", "pass"], ["integration", "pass"]]}
+                ]
+            }),
+            json!({
+                "type": "cell", "id": "cell-worker-0", "n": 1, "run_id": "worker-run-1",
+                "terminal_id": "worker", "purpose": "worker build", "state": "ok",
+                "code": "for width in (2, 3, 4):\n    split_utf8(width)",
+                "stdout": "split 2/3/4-byte sequences OK\n", "result": "", "annotations": ["utf8_tail"],
+                "tools_executed": ["automata.terminal.run", "automata.knowledge.search"]
+            }),
+            json!({
+                "type": "cell", "id": "cell-build-0", "n": 2, "run_id": "build-run-1",
+                "terminal_id": "build", "purpose": "build program", "terminal_kind": "program",
+                "state": "ok", "terminal_state": "exited", "code": "printf 'built\\n'",
+                "stdout": "built\n", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.start", "automata.terminal.status"]
+            }),
+            json!({"type": "say", "id": "say-studio", "say_kind": "markdown", "title": "Fixed", "text": "The decoder now waits for a closed, valid block. Terminals keep the full run trails, and the verification show entry is pinned into context."}),
+            json!({
+                "type": "show", "id": "show-diff", "show_kind": "diff",
+                "value": {"path": "src/stream/parser.py", "hunks": [{"line": 186, "removed": ["guess_kind(entry)", "commit(entry)"], "added": ["block.closed and block.valid", "dispatch(entry)"]}]},
+                "fallback": "src/stream/parser.py\n@@ 186 @@\n- guess_kind(entry)\n- commit(entry)\n+ block.closed and block.valid\n+ dispatch(entry)",
+                "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-table", "show_kind": "table",
+                "value": {"headers": ["gate", "result", "ms"], "rows": [["unit", "pass", 12], ["integration", "pass", 84], ["utf8 boundary", "pass", 7]]},
+                "fallback": "gate\tresult\tms\nunit\tpass\t12\nintegration\tpass\t84",
+                "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-tree", "show_kind": "tree",
+                "value": {"root": "src/stream", "nodes": [
+                    {"path": "decode.rs", "status": "M", "added": 18, "removed": 4},
+                    {"path": "parser.py", "status": "M", "added": 7, "removed": 1},
+                    {"path": "tests", "dir": true, "status": "A"}
+                ]},
+                "fallback": "src/stream\ndecode.rs M +18 -4\nparser.py M +7 -1\ntests A",
+                "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-json", "show_kind": "json",
+                "value": {"passed": 14, "skipped": 2, "ok": true, "failures": []},
+                "fallback": "{\"ok\": true, \"passed\": 14, \"skipped\": 2}",
+                "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-markdown", "show_kind": "markdown",
+                "value": "## Verification\n\n**14 passed**, 2 skipped. parser.py now commits only closed and valid blocks.\n\n- chunk boundaries preserved\n- trailing UTF-8 tail retained",
+                "fallback": "## Verification\n\n14 passed, 2 skipped.",
+                "targets": ["user", "context"], "context": {"label": "verification", "keep": true}
+            }),
+            json!({
+                "type": "show", "id": "show-log", "show_kind": "log",
+                "value": {"lines": ["test split_object ... ok", "test trailing_tail ... ok", "14 passed, 2 skipped in 1.42s"]},
+                "fallback": "14 passed, 2 skipped in 1.42s", "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-code", "show_kind": "code",
+                "value": "def commit_ready(block):\n    return block.closed and block.valid",
+                "fallback": "def commit_ready(block): return block.closed and block.valid", "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-latex", "show_kind": "latex",
+                "value": "commit(b) <=> b.closed && b.inputValid",
+                "fallback": "commit(b) <=> b.closed && b.inputValid", "targets": ["user"]
+            }),
+        ];
+        state.context["rounds"] = json!([
+            {
+                "turn": 1, "round": 1, "prompt_tokens": 1200, "completion_tokens": 180,
+                "messages": [
+                    {"role": "user", "n": 1, "tokens_est": 32, "text": "Inspect the parser terminals, verify the show blocks, and check context retention."},
+                    {"role": "assistant", "n": 2, "tokens_est": 96, "meta": "tool_calls 2 | finish_reason stop", "text": "Found the boundary bug in StreamDecoder::push; the show verification is pinned in context."}
+                ]
+            },
+            {
+                "turn": 1, "round": 2, "prompt_tokens": 1400, "completion_tokens": 220,
+                "messages": [
+                    {"role": "tool", "n": 3, "tokens_est": 64, "text": "Permission approved. Patched parser.py; regression tests green."}
+                ]
+            }
+        ]);
+        state
     }
 
     fn terminal_scenario() -> Self {

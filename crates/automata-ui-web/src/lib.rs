@@ -350,6 +350,16 @@ struct Block {
     #[serde(default)]
     annotations: Vec<String>,
     #[serde(default)]
+    show_kind: String,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    fallback: String,
+    #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    context: Value,
+    #[serde(default)]
     labels: Vec<String>,
     #[serde(default)]
     artifacts: Vec<Artifact>,
@@ -379,6 +389,8 @@ struct ContextInfo {
     measured: bool,
     #[serde(default)]
     sections: Vec<ContextSection>,
+    #[serde(default)]
+    rounds: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -481,6 +493,8 @@ struct AppState {
     queue_next_round: bool,
     background_diff: Option<Value>,
     replay_review: Option<(String, String)>,
+    workspace_view: String,
+    terminal_selected: Option<String>,
 }
 
 impl Default for AppState {
@@ -521,6 +535,8 @@ impl Default for AppState {
             queue_next_round: false,
             background_diff: None,
             replay_review: None,
+            workspace_view: String::from("conversation"),
+            terminal_selected: None,
         }
     }
 }
@@ -1693,6 +1709,24 @@ fn handle_click(window: &Window, action: &str) {
         }
         return;
     }
+    if let Some(view) = action.strip_prefix("view:") {
+        if matches!(
+            view,
+            "conversation" | "terminals" | "context" | "instructions" | "symbols" | "subagents" | "debug"
+        ) {
+            with_app(|app| app.workspace_view = view.to_owned());
+            redraw(window);
+        }
+        return;
+    }
+    if let Some(id) = action.strip_prefix("terminal-select:") {
+        with_app(|app| {
+            app.workspace_view = String::from("terminals");
+            app.terminal_selected = Some(id.to_owned());
+        });
+        redraw(window);
+        return;
+    }
     if let Some(tab) = action.strip_prefix("tab:") {
         with_app(|app| app.inspector_tab = tab.to_owned());
         redraw(window);
@@ -1704,6 +1738,11 @@ fn handle_click(window: &Window, action: &str) {
             app.palette_query.clear();
         });
         match command {
+            cmd if cmd.starts_with("view:") => {
+                let view = cmd.trim_start_matches("view:").to_owned();
+                with_app(|app| app.workspace_view = view);
+                redraw(window);
+            }
             "new-session" => post_action(json!({"type": "new_session"})),
             "toggle-inspector" => {
                 with_app(|app| app.inspector_open = !app.inspector_open);
@@ -2412,6 +2451,13 @@ fn filtered_commands() -> Vec<PaletteCommand> {
         ("style:folio", "Style: Folio", "Editorial calm"),
         ("style:signal", "Style: Signal", "High-contrast instrument"),
         ("style:atrium", "Style: Atrium", "Daylight studio with pill tabs and open margins"),
+        ("view:conversation", "View: Conversation", "Transcript and live conversation"),
+        ("view:terminals", "View: Terminals", "Inspect each terminal the agent created"),
+        ("view:context", "View: Context", "Token budget, sections and captured rounds"),
+        ("view:instructions", "View: Instructions", "Injected prompt fragments"),
+        ("view:symbols", "View: Symbols", "Annotated symbols kept across compaction"),
+        ("view:subagents", "View: Subagents", "Delegated runs and traces"),
+        ("view:debug", "View: Debug raw", "Raw session snapshot"),
         (
             "density",
             "Toggle density",
@@ -2542,6 +2588,8 @@ fn draw(window: &Window, document: &Document) {
         search_index,
         queue_next_round,
         failed_action,
+        workspace_view,
+        terminal_selected,
     ) = with_app(|app| {
         (
             app.snapshot.clone(),
@@ -2569,6 +2617,8 @@ fn draw(window: &Window, document: &Document) {
             app.search_index,
             app.queue_next_round,
             app.failed_action.is_some(),
+            app.workspace_view.clone(),
+            app.terminal_selected.clone(),
         )
     });
     let Some(snapshot) = snapshot else {
@@ -2630,65 +2680,89 @@ fn draw(window: &Window, document: &Document) {
     body_html.push_str(&render_sidebar(&snapshot));
     body_html.push_str("<div class=\"side-backdrop\" data-act=\"close-sidebar\"></div>");
     body_html.push_str("<main class=\"main\" role=\"main\">");
-    body_html.push_str(&render_ui_document(&snapshot));
-    if search_open {
-        body_html.push_str(&render_search_bar(&snapshot, &search_query, search_index));
-    }
-    body_html.push_str("<div class=\"transcript-wrap\">");
-    if !snapshot.hidden_transcript.is_empty() {
-        body_html.push_str(&format!(
-            r#"<div class="transcript-toolbar"><span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button></div>"#,
-            snapshot.hidden_transcript.len()
-        ));
-    }
-    body_html.push_str("<div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\" aria-busy=\"");
-    body_html.push_str(if snapshot.status == "streaming" {
-        "true"
-    } else {
-        "false"
-    });
-    body_html.push_str("\">");
-    let query = search_query.trim().to_lowercase();
-    let has_terminals = !snapshot.terminals.is_empty();
-    let matches: Vec<usize> = snapshot
-        .transcript
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| {
-            (query.is_empty() || block_matches_search(block, &query))
-                && !(has_terminals && block.kind == "cell")
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let selected_match = if matches.is_empty() {
-        usize::MAX
-    } else {
-        matches[search_index.min(matches.len().saturating_sub(1))]
+    body_html.push_str(&render_workspace_tabs(&snapshot));
+    let active_view = match workspace_view.as_str() {
+        "terminals" | "context" | "instructions" | "symbols" | "subagents" | "debug" => {
+            workspace_view.as_str()
+        }
+        _ => "conversation",
     };
-    if has_terminals {
-        body_html.push_str(&render_terminals(&snapshot));
-    }
-    if matches.is_empty() && !query.is_empty() {
-        body_html.push_str("<div class=\"empty-state\" role=\"status\" data-testid=\"search-empty\">No transcript matches.</div>");
-    }
-    for index in &matches {
-        let block = &snapshot.transcript[*index];
-        let selected = *index == selected_match && !query.is_empty();
-        body_html.push_str(&format!(
-            "<div class=\"transcript-item{}\" data-transcript-index=\"{index}\">",
-            if selected { " search-selected" } else { "" }
-        ));
-        body_html.push_str(&render_block(block, *index));
+    if active_view == "conversation" {
+        body_html.push_str(&render_ui_document(&snapshot));
+        if search_open {
+            body_html.push_str(&render_search_bar(&snapshot, &search_query, search_index));
+        }
+        body_html.push_str("<div class=\"transcript-wrap\">");
+        if !snapshot.hidden_transcript.is_empty() {
+            body_html.push_str(&format!(
+                r#"<div class="transcript-toolbar"><span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button></div>"#,
+                snapshot.hidden_transcript.len()
+            ));
+        }
+        body_html.push_str("<div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\" aria-busy=\"");
+        body_html.push_str(if snapshot.status == "streaming" {
+            "true"
+        } else {
+            "false"
+        });
+        body_html.push_str("\">");
+        let query = search_query.trim().to_lowercase();
+        let has_terminals = !snapshot.terminals.is_empty();
+        let matches: Vec<usize> = snapshot
+            .transcript
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                (query.is_empty() || block_matches_search(block, &query))
+                    && !(has_terminals && block.kind == "cell")
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let selected_match = if matches.is_empty() {
+            usize::MAX
+        } else {
+            matches[search_index.min(matches.len().saturating_sub(1))]
+        };
+        if has_terminals {
+            body_html.push_str(&render_terminal_summary(&snapshot));
+        }
+        if matches.is_empty() && !query.is_empty() {
+            body_html.push_str("<div class=\"empty-state\" role=\"status\" data-testid=\"search-empty\">No transcript matches.</div>");
+        }
+        for index in &matches {
+            let block = &snapshot.transcript[*index];
+            let selected = *index == selected_match && !query.is_empty();
+            body_html.push_str(&format!(
+                "<div class=\"transcript-item{}\" data-transcript-index=\"{index}\">",
+                if selected { " search-selected" } else { "" }
+            ));
+            body_html.push_str(&render_block(block, *index));
+            body_html.push_str("</div>");
+        }
+        body_html.push_str("</div></div></div>");
+        if !snapshot.queue.is_empty()
+            || snapshot.queue_paused.is_some()
+            || snapshot.paused
+            || snapshot.status == "streaming"
+            || snapshot.status == "permission"
+        {
+            body_html.push_str(&render_queue(&snapshot, queue_next_round));
+        }
+    } else {
+        body_html.push_str("<div class=\"view-wrap\" data-testid=\"workspace-view\">");
+        match active_view {
+            "terminals" => body_html.push_str(&render_terminals_view(
+                &snapshot,
+                terminal_selected.as_deref(),
+            )),
+            "context" => body_html.push_str(&render_context_view(&snapshot)),
+            "instructions" => body_html.push_str(&render_instructions_view(&snapshot)),
+            "symbols" => body_html.push_str(&render_symbols_view(&snapshot)),
+            "subagents" => body_html.push_str(&render_subagents_view(&snapshot)),
+            "debug" => body_html.push_str(&render_debug_view(&snapshot)),
+            _ => {}
+        }
         body_html.push_str("</div>");
-    }
-    body_html.push_str("</div></div></div>");
-    if !snapshot.queue.is_empty()
-        || snapshot.queue_paused.is_some()
-        || snapshot.paused
-        || snapshot.status == "streaming"
-        || snapshot.status == "permission"
-    {
-        body_html.push_str(&render_queue(&snapshot, queue_next_round));
     }
     body_html.push_str(&render_composer(&snapshot, &draft));
     body_html.push_str("</main>");
@@ -2897,6 +2971,113 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
     )
 }
 
+fn render_workspace_tabs(snapshot: &Snapshot) -> String {
+    let active = with_app(|app| app.workspace_view.clone());
+    let active = match active.as_str() {
+        "term" | "repl" => "terminals",
+        "conversation" | "terminals" | "context" | "instructions" | "symbols" | "subagents"
+        | "debug" => active.as_str(),
+        _ => "conversation",
+    };
+    let terminal_count = if snapshot.terminals.is_empty() {
+        snapshot.repl.count
+    } else {
+        snapshot.terminals.len()
+    };
+    let items: [(&str, &str, Option<String>); 7] = [
+        ("conversation", "Conversation", None),
+        (
+            "terminals",
+            "Terminals",
+            (terminal_count > 0).then(|| terminal_count.to_string()),
+        ),
+        (
+            "context",
+            "Context",
+            snapshot
+                .context
+                .percent
+                .map(|percent| format!("{percent}%")),
+        ),
+        (
+            "instructions",
+            "Instructions",
+            (!snapshot.instructions.is_empty()).then(|| snapshot.instructions.len().to_string()),
+        ),
+        (
+            "symbols",
+            "Symbols",
+            (!snapshot.symbols.is_empty()).then(|| snapshot.symbols.len().to_string()),
+        ),
+        (
+            "subagents",
+            "Subagents",
+            (!snapshot.subagents.is_empty()).then(|| snapshot.subagents.len().to_string()),
+        ),
+        ("debug", "Debug raw", None),
+    ];
+    let mut html = String::from(
+        r#"<nav class="workspace-tabs" role="tablist" aria-label="Workspace views" data-testid="workspace-tabs">"#,
+    );
+    for (id, label, count) in items {
+        let selected = id == active;
+        let count_html = count.map_or_else(String::new, |value| {
+            format!("<span class=\"workspace-tab-count\">{}</span>", escape_html(&value))
+        });
+        html.push_str(&format!(
+            r#"<button class="workspace-tab{active}" role="tab" aria-selected="{selected}" data-act="view:{id}" data-testid="view-tab-{id}"><span class="workspace-tab-label">{label}</span>{count_html}</button>"#,
+            active = if selected { " active" } else { "" },
+            selected = selected,
+            id = id,
+            label = label,
+        ));
+    }
+    html.push_str("</nav>");
+    html
+}
+
+fn ordered_terminals(snapshot: &Snapshot) -> Vec<&Value> {
+    let mut terminals: Vec<&Value> = snapshot.terminals.iter().collect();
+    terminals.sort_by_key(|terminal| {
+        let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+        (id != "main", id.to_owned())
+    });
+    terminals
+}
+
+fn render_terminal_summary(snapshot: &Snapshot) -> String {
+    let terminals = ordered_terminals(snapshot);
+    let count = terminals.len();
+    let running = terminals
+        .iter()
+        .filter(|terminal| terminal.get("state").and_then(Value::as_str) == Some("running"))
+        .count();
+    let unread: u64 = terminals
+        .iter()
+        .filter_map(|terminal| terminal.get("unread").and_then(Value::as_u64))
+        .sum();
+    let ids = terminals
+        .iter()
+        .map(|terminal| {
+            let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+            let state = terminal
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("idle");
+            format!(
+                "<span class=\"terminal-summary-pill terminal-{state}\"><span class=\"terminal-dot\"></span>{id} <span class=\"terminal-summary-state\">{state}</span></span>",
+                state = escape_html(state),
+                id = escape_html(id),
+            )
+        })
+        .collect::<String>();
+    let observer = snapshot.read_only || snapshot.observer;
+    format!(
+        r#"<button class="terminal-summary-card" type="button" data-act="view:terminals" data-testid="terminal-summary-card"><span class="terminal-summary-mark" aria-hidden="true">&#9656;</span><span class="terminal-summary-body"><span class="terminal-summary-title">{count} terminal(s) &middot; {running} running &middot; {unread} unread</span><span class="terminal-summary-ids">{ids}</span></span><span class="terminal-summary-action">Open Terminals{observer}</span></button>"#,
+        observer = if observer { " &middot; read-only" } else { "" },
+    )
+}
+
 fn render_sidebar(snapshot: &Snapshot) -> String {
     let mut html = String::from(
         r#"<aside class="sidebar" role="complementary" aria-label="Sessions" data-testid="session-sidebar">"#,
@@ -2920,6 +3101,42 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
         "<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">{}</button>",
         escape_html(&tr("new_session"))
     ));
+    let selected_terminal = with_app(|app| app.terminal_selected.clone());
+    let terminals_view = with_app(|app| app.workspace_view == "terminals");
+    if !snapshot.terminals.is_empty() {
+        html.push_str(
+            "<nav class=\"sidebar-terminals\" role=\"navigation\" aria-label=\"Terminals\"><p class=\"section-label\">Terminals</p>",
+        );
+        for (index, terminal) in ordered_terminals(&snapshot).into_iter().enumerate() {
+            let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+            let state = terminal
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("idle");
+            let purpose = terminal
+                .get("purpose")
+                .and_then(Value::as_str)
+                .unwrap_or("python terminal");
+            let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
+            let active = terminals_view
+                && (selected_terminal.as_deref() == Some(id)
+                    || (selected_terminal.is_none() && index == 0));
+            html.push_str(&format!(
+                r#"<button class="sidebar-terminal terminal-{state}{active}" data-act="terminal-select:{id}" data-testid="sidebar-terminal-{id}" aria-current="{current}" title="{purpose}"><span class="terminal-dot"></span><span class="sidebar-terminal-text"><span class="sidebar-terminal-id">{id}</span><span class="sidebar-terminal-purpose">{purpose}</span></span><span class="sidebar-terminal-meta">{state}{unread}</span></button>"#,
+                active = if active { " active" } else { "" },
+                current = if active { "true" } else { "false" },
+                id = escape_html(id),
+                purpose = escape_html(purpose),
+                state = escape_html(state),
+                unread = if unread > 0 {
+                    format!(" &middot; {unread}")
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        html.push_str("</nav>");
+    }
     html.push_str("<nav class=\"session-list\" role=\"navigation\" aria-label=\"Session list\"><p class=\"section-label\">Sessions</p>");
     for session in &snapshot.sessions {
         let active = if session.active { " active" } else { "" };
@@ -3552,6 +3769,7 @@ fn render_block(block: &Block, index: usize) -> String {
             )
         }
         "say" => render_say(block),
+        "show" => render_show(block),
         "closing" => render_closing(block),
         "cell" => render_cell(block),
         "permission" => render_permission(block),
@@ -3570,6 +3788,512 @@ fn render_block(block: &Block, index: usize) -> String {
         ));
     }
     html
+}
+
+fn show_cell_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::from("-"),
+        other => other.to_string(),
+    }
+}
+
+fn render_show_diff(value: &Value) -> (String, String) {
+    let path = value.get("path").and_then(Value::as_str).unwrap_or("");
+    let mut added_total = 0usize;
+    let mut removed_total = 0usize;
+    let mut body = String::from("<div class=\"show-diff\">");
+    if let Some(hunks) = value.get("hunks").and_then(Value::as_array) {
+        for hunk in hunks {
+            let line_no = hunk.get("line").and_then(Value::as_u64).unwrap_or(0);
+            let removed: Vec<&str> = hunk
+                .get("removed")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let added: Vec<&str> = hunk
+                .get("added")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            removed_total += removed.len();
+            added_total += added.len();
+            body.push_str(&format!(
+                "<div class=\"show-diff-hunk\"><div class=\"show-diff-hunk-head\">@@ {} @@</div>",
+                line_no
+            ));
+            for line in removed {
+                body.push_str(&format!(
+                    "<div class=\"show-diff-line remove\"><span class=\"show-diff-sign\">-</span><code>{}</code></div>",
+                    escape_html(line)
+                ));
+            }
+            for line in added {
+                body.push_str(&format!(
+                    "<div class=\"show-diff-line add\"><span class=\"show-diff-sign\">+</span><code>{}</code></div>",
+                    escape_html(line)
+                ));
+            }
+            body.push_str("</div>");
+        }
+    }
+    body.push_str("</div>");
+    let created = value
+        .get("created")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let deleted = value
+        .get("deleted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let detail = if path.is_empty() {
+        format!("+{added_total} -{removed_total}")
+    } else if created {
+        format!("{path} &middot; created &middot; +{added_total}")
+    } else if deleted {
+        format!("{path} &middot; deleted &middot; -{removed_total}")
+    } else {
+        format!("{path} &middot; +{added_total} -{removed_total}")
+    };
+    (detail, body)
+}
+
+fn render_show_table(value: &Value) -> (String, String) {
+    let headers: Vec<String> = value
+        .get("headers")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(show_cell_text).collect())
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = value
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_array)
+                .map(|cells| cells.iter().map(show_cell_text).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    let columns = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let right: Vec<bool> = (0..columns)
+        .map(|col| {
+            let mut any = false;
+            for row in &rows {
+                let Some(cell) = row.get(col) else {
+                    continue;
+                };
+                let trimmed = cell.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                any = true;
+                if trimmed.parse::<f64>().is_err() {
+                    return false;
+                }
+            }
+            any
+        })
+        .collect();
+    let mut body = String::from("<div class=\"show-table-wrap\"><table class=\"show-table\">");
+    if !headers.is_empty() {
+        body.push_str("<thead><tr>");
+        for header in &headers {
+            body.push_str(&format!("<th>{}</th>", escape_html(header)));
+        }
+        body.push_str("</tr></thead>");
+    }
+    body.push_str("<tbody>");
+    for row in &rows {
+        body.push_str("<tr>");
+        for col in 0..columns {
+            let cell = row.get(col).map_or("", String::as_str);
+            let class = if right.get(col).copied().unwrap_or(false) {
+                " class=\"num\""
+            } else {
+                ""
+            };
+            body.push_str(&format!(
+                "<td{class}>{}</td>",
+                escape_html(cell)
+            ));
+        }
+        body.push_str("</tr>");
+    }
+    body.push_str("</tbody></table></div>");
+    let detail = format!(
+        "{} cols &middot; {} rows",
+        columns,
+        rows.len()
+    );
+    (detail, body)
+}
+
+fn show_tree_is_cyclic(nodes: &[Value], index: usize) -> bool {
+    let mut current = index;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        if !seen.insert(current) {
+            return true;
+        }
+        let Some(node) = nodes.get(current) else {
+            return false;
+        };
+        let Some(parent) = node
+            .get("parent")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            return false;
+        };
+        if parent >= nodes.len() || parent == index {
+            return true;
+        }
+        if parent == current {
+            return true;
+        }
+        current = parent;
+    }
+}
+
+fn render_show_tree_items(
+    nodes: &[Value],
+    children: &[Vec<usize>],
+    index: usize,
+    visited: &mut [bool],
+) -> String {
+    if visited[index] {
+        return String::new();
+    }
+    visited[index] = true;
+    let node = &nodes[index];
+    let path = node.get("path").and_then(Value::as_str).unwrap_or("");
+    let dir = node.get("dir").and_then(Value::as_bool).unwrap_or(false);
+    let mut label = path.to_owned();
+    if dir && !label.ends_with('/') {
+        label.push('/');
+    }
+    let status = node.get("status").and_then(Value::as_str).unwrap_or("");
+    let added = node.get("added").and_then(Value::as_u64);
+    let removed = node.get("removed").and_then(Value::as_u64);
+    let mut meta = String::new();
+    if !status.is_empty() {
+        meta.push_str(&format!(
+            "<span class=\"show-tree-status status-{}\">{}</span>",
+            escape_html(status),
+            escape_html(status)
+        ));
+    }
+    if let Some(added) = added {
+        meta.push_str(&format!("<span class=\"show-tree-add\">+{added}</span>"));
+    }
+    if let Some(removed) = removed {
+        meta.push_str(&format!("<span class=\"show-tree-del\">-{removed}</span>"));
+    }
+    let kind_class = if dir { " dir" } else { "" };
+    let mut html = format!(
+        "<li class=\"show-tree-item{kind_class}\"><span class=\"show-tree-row\"><span class=\"show-tree-path\">{}</span>{meta}</span>",
+        escape_html(&label)
+    );
+    if !children[index].is_empty() {
+        html.push_str("<ul class=\"show-tree-list\">");
+        for child in &children[index] {
+            html.push_str(&render_show_tree_items(nodes, children, *child, visited));
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str("</li>");
+    html
+}
+
+fn render_show_tree(value: &Value) -> (String, String) {
+    let root = value.get("root").and_then(Value::as_str).unwrap_or("");
+    let nodes: Vec<Value> = value
+        .get("nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let count = nodes.len();
+    let cyclic: Vec<bool> = (0..count)
+        .map(|index| show_tree_is_cyclic(&nodes, index))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut roots = Vec::new();
+    for index in 0..count {
+        if cyclic[index] {
+            roots.push(index);
+            continue;
+        }
+        let parent = nodes[index]
+            .get("parent")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|parent| *parent < count && *parent != index);
+        if let Some(parent) = parent {
+            children[parent].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+    let sort_key = |index: &usize| {
+        nodes
+            .get(*index)
+            .and_then(|node| node.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    roots.sort_by_key(sort_key);
+    for list in &mut children {
+        list.sort_by_key(sort_key);
+    }
+    let mut html = String::from("<div class=\"show-tree\">");
+    if !root.is_empty() {
+        html.push_str(&format!(
+            "<div class=\"show-tree-root\">{}</div>",
+            escape_html(root)
+        ));
+    }
+    if !roots.is_empty() {
+        html.push_str("<ul class=\"show-tree-list\">");
+        let mut visited = vec![false; count];
+        for index in roots {
+            html.push_str(&render_show_tree_items(
+                &nodes,
+                &children,
+                index,
+                &mut visited,
+            ));
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str("</div>");
+    let detail = if root.is_empty() {
+        format!("{count} nodes")
+    } else {
+        format!("{} &middot; {count} nodes", escape_html(root))
+    };
+    (detail, html)
+}
+
+fn render_show_json_value(value: &Value, indent: usize) -> String {
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return String::from("<span class=\"json-punct\">{}</span>");
+            }
+            let pad = "  ".repeat(indent + 1);
+            let close = "  ".repeat(indent);
+            let mut out = String::from("<span class=\"json-punct\">{</span>\n");
+            let len = map.len();
+            for (position, (key, item)) in map.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&format!(
+                    "<span class=\"json-key\">&quot;{}&quot;</span><span class=\"json-punct\">: </span>{}{}",
+                    escape_html(key),
+                    render_show_json_value(item, indent + 1),
+                    if position + 1 == len {
+                        ""
+                    } else {
+                        "<span class=\"json-punct\">,</span>"
+                    }
+                ));
+                out.push('\n');
+            }
+            out.push_str(&close);
+            out.push_str("<span class=\"json-punct\">}</span>");
+            out
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return String::from("<span class=\"json-punct\">[]</span>");
+            }
+            let pad = "  ".repeat(indent + 1);
+            let close = "  ".repeat(indent);
+            let mut out = String::from("<span class=\"json-punct\">[</span>\n");
+            let len = items.len();
+            for (position, item) in items.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&render_show_json_value(item, indent + 1));
+                if position + 1 < len {
+                    out.push_str("<span class=\"json-punct\">,</span>");
+                }
+                out.push('\n');
+            }
+            out.push_str(&close);
+            out.push_str("<span class=\"json-punct\">]</span>");
+            out
+        }
+        Value::String(text) => format!(
+            "<span class=\"json-string\">&quot;{}&quot;</span>",
+            escape_html(text)
+        ),
+        Value::Number(number) => {
+            format!("<span class=\"json-number\">{number}</span>")
+        }
+        Value::Bool(flag) => format!("<span class=\"json-bool\">{flag}</span>"),
+        Value::Null => String::from("<span class=\"json-bool\">null</span>"),
+    }
+}
+
+fn render_show(block: &Block) -> String {
+    let kind = if block.show_kind.is_empty() {
+        "plain"
+    } else {
+        block.show_kind.as_str()
+    };
+    let targets_user = block.targets.iter().any(|target| target == "user") || block.targets.is_empty();
+    let targets_context = block.targets.iter().any(|target| target == "context");
+    let label = block
+        .context
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("show");
+    let keep = block
+        .context
+        .get("keep")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chars = block.fallback.chars().count();
+    let context_html = if targets_context {
+        let suffix = if keep { " &middot; keep" } else { "" };
+        format!(
+            r#"<details class="show-context" data-testid="show-context-{id}"><summary><span class="show-context-label">context</span> <span class="show-context-label-name">[{label}]</span> &middot; {kind} &middot; {chars} chars{suffix}</summary><pre class="show-fallback">{fallback}</pre></details>"#,
+            id = escape_html(&block.id),
+            label = escape_html(label),
+            kind = escape_html(kind),
+            fallback = escape_html(&block.fallback),
+        )
+    } else {
+        String::new()
+    };
+    if !targets_user {
+        return if context_html.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<section class=\"block show-block show-context-only\" data-testid=\"show-{}\" data-show-kind=\"{}\">{}</section>",
+                escape_html(&block.id),
+                escape_html(kind),
+                context_html
+            )
+        };
+    }
+    let (detail, body) = match kind {
+        "markdown" => {
+            let source = block.value.as_str().unwrap_or(&block.fallback);
+            let mut html = String::from("<div class=\"show-body show-markdown md\">");
+            html.push_str(&markdown_to_html(source));
+            html.push_str("</div>");
+            (String::new(), html)
+        }
+        "code" => {
+            let source = block.value.as_str().unwrap_or(&block.fallback);
+            let lines = source.lines().count();
+            (
+                format!("{lines} lines"),
+                format!(
+                    "<pre class=\"show-code\"><code>{}</code></pre>",
+                    escape_html(source)
+                ),
+            )
+        }
+        "latex" => {
+            let source = block.value.as_str().unwrap_or(&block.fallback);
+            (
+                String::from("display"),
+                format!(
+                    "<pre class=\"show-latex\">{}</pre>",
+                    escape_html(source)
+                ),
+            )
+        }
+        "plain" => {
+            let source = block.value.as_str().unwrap_or(&block.fallback);
+            (
+                String::new(),
+                format!(
+                    "<pre class=\"show-plain\">{}</pre>",
+                    escape_html(source)
+                ),
+            )
+        }
+        "log" => {
+            let lines: Vec<String> = block
+                .value
+                .get("lines")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| block.fallback.lines().map(str::to_owned).collect());
+            let mut html = String::from("<div class=\"show-log\">");
+            for (index, line) in lines.iter().enumerate() {
+                html.push_str(&format!(
+                    "<div class=\"show-log-line\"><span class=\"show-log-n\">{}</span><code>{}</code></div>",
+                    index + 1,
+                    escape_html(line)
+                ));
+            }
+            html.push_str("</div>");
+            (format!("{} lines", lines.len()), html)
+        }
+        "diff" => render_show_diff(&block.value),
+        "table" => render_show_table(&block.value),
+        "tree" => render_show_tree(&block.value),
+        "json" => {
+            let html = format!(
+                "<pre class=\"show-json\">{}</pre>",
+                render_show_json_value(&block.value, 0)
+            );
+            let keys = block
+                .value
+                .as_object()
+                .map_or(0, serde_json::Map::len);
+            (format!("{keys} keys"), html)
+        }
+        _ => (
+            String::new(),
+            format!(
+                "<pre class=\"show-plain\">{}</pre>",
+                escape_html(&block.fallback)
+            ),
+        ),
+    };
+    let targets = block
+        .targets
+        .iter()
+        .map(|target| {
+            let class = if target == "context" { "context" } else { "user" };
+            format!(
+                "<span class=\"show-target show-target-{class}\">{}</span>",
+                escape_html(target)
+            )
+        })
+        .collect::<String>();
+    format!(
+        r#"<section class="block show-block show-kind-{kind}" data-testid="show-{id}" data-show-kind="{kind}" aria-label="show {kind}">
+<header class="show-head"><span class="show-mark">show</span><span class="show-kind">{kind}</span><span class="show-detail">{detail}</span><span class="show-targets">{targets}</span></header>
+<div class="show-body-wrap">{body}</div>
+{context_html}
+</section>"#,
+        id = escape_html(&block.id),
+        kind = escape_html(kind),
+        detail = detail,
+        targets = targets,
+        body = body,
+        context_html = context_html,
+    )
 }
 
 fn render_closing(block: &Block) -> String {
@@ -4085,6 +4809,151 @@ fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
     )
 }
 
+fn render_terminal_article(terminal: &Value, observer: bool) -> String {
+    let mut html = String::new();
+    let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+    let safe_id = escape_html(id);
+    let purpose = escape_html(
+        terminal
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("python terminal"),
+    );
+    let state = escape_html(
+        terminal
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("idle"),
+    );
+    let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
+    let read_only = observer
+        || terminal
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    html.push_str(&format!(
+        r#"<article id="terminal-{safe_id}" class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}" aria-label="Terminal {safe_id}">"#
+    ));
+    html.push_str(&format!(
+        r#"<header class="terminal-head"><span class="terminal-id">{safe_id}</span><span class="terminal-purpose">{purpose}</span><span class="terminal-state" data-testid="terminal-state-{safe_id}">{state}</span>"#
+    ));
+    if unread > 0 {
+        html.push_str(&format!(
+            r#"<span class="terminal-unread" data-testid="terminal-unread-{safe_id}">{unread} unread</span>"#
+        ));
+    }
+    if read_only {
+        html.push_str(
+            r#"<span class="terminal-readonly" data-testid="terminal-readonly">read-only</span>"#,
+        );
+    }
+    html.push_str("</header>");
+    html.push_str(&terminal_tools_html(terminal, &safe_id));
+    html.push_str(r#"<div class="terminal-transcript">"#);
+    if let Some(events) = terminal.get("events").and_then(Value::as_array) {
+        let start = if events.len() > MAX_RENDERED_TERMINAL_EVENTS {
+            let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
+            events[cutoff..]
+                .iter()
+                .position(|event| {
+                    event.get("kind").and_then(Value::as_str) == Some("run_started")
+                })
+                .map_or(cutoff, |offset| cutoff + offset)
+        } else {
+            0
+        };
+        if start > 0 {
+            html.push_str(&format!(
+                r#"<div class="terminal-omitted" data-testid="terminal-omitted-{safe_id}">{start} earlier event(s) omitted; bounded transcript rendering.</div>"#
+            ));
+        }
+        let mut open_run = false;
+        for event in &events[start..] {
+            let kind = event
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if kind == "run_started" {
+                if open_run {
+                    html.push_str("</div>");
+                }
+                let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+                let run_id = escape_html(
+                    payload
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("run"),
+                );
+                let run_state = escape_html(
+                    payload
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("idle"),
+                );
+                let cell_index = payload.get("cell_index").and_then(Value::as_u64);
+                let rerun_of = payload.get("rerun_of").and_then(Value::as_u64);
+                let testid = cell_index.map_or_else(
+                    || format!("terminal-run-{run_id}"),
+                    |n| format!("terminal-run-{n}"),
+                );
+                html.push_str(&format!(
+                    r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{run_id}" data-state="{run_state}">"#
+                ));
+                html.push_str(&format!(
+                    r#"<div class="terminal-run-boundary" data-run-id="{run_id}">run {run_id} · {run_state}"#
+                ));
+                if let Some(index) = cell_index {
+                    html.push_str(&format!(
+                        r#" <span class="terminal-run-cell">cell {index}</span>"#
+                    ));
+                    if let Some(of) = rerun_of {
+                        html.push_str(&format!(
+                            r#" <span class="rerun-label">rerun of cell {of}</span>"#
+                        ));
+                    }
+                    if !read_only {
+                        html.push_str(&format!(
+                            r#" <button class="mini-button" data-act="rerun:{index}" data-testid="terminal-rerun-{index}">Rerun</button>"#
+                        ));
+                    }
+                }
+                html.push_str("</div>");
+                let code = escape_html(&sanitize_display_text(
+                    payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                    MAX_DISPLAY_TEXT,
+                ));
+                html.push_str(&format!(r#"<pre class="terminal-code">{code}</pre>"#));
+                open_run = true;
+            } else {
+                let expanded = event
+                    .get("payload")
+                    .and_then(|payload| payload.get("cell_index"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|index| {
+                        let index = usize::try_from(index).unwrap_or(usize::MAX);
+                        with_app(|app| app.expanded_tracebacks.contains(&index))
+                    });
+                html.push_str(&render_terminal_event(event, expanded));
+                if kind == "run_finished" && open_run {
+                    html.push_str("</div>");
+                    open_run = false;
+                }
+            }
+        }
+        if open_run {
+            html.push_str("</div>");
+        }
+    }
+    html.push_str("</div>");
+    if !read_only {
+        html.push_str(&format!(
+            r#"<div class="terminal-controls"><label class="sr-only" for="terminal-input-{safe_id}">Run code in {safe_id}</label><input id="terminal-input-{safe_id}" data-testid="terminal-input-{safe_id}" class="terminal-input" type="text" placeholder="Run Python in {safe_id}..." /><button class="mini-button" data-act="terminal-run:{safe_id}" data-testid="terminal-run-{safe_id}">Run</button><button class="mini-button" data-act="terminal-interrupt:{safe_id}" data-testid="terminal-interrupt-{safe_id}">Interrupt</button><button class="mini-button deny-button" data-act="terminal-terminate:{safe_id}" data-testid="terminal-terminate-{safe_id}">Terminate</button></div>"#
+        ));
+    }
+    html.push_str("</article>");
+    html
+}
+
 fn render_terminals(snapshot: &Snapshot) -> String {
     if snapshot.terminals.is_empty() {
         return String::new();
@@ -4108,150 +4977,250 @@ fn render_terminals(snapshot: &Snapshot) -> String {
     }
     html.push_str("</nav>");
     for terminal in &snapshot.terminals {
+        html.push_str(&render_terminal_article(terminal, observer));
+    }
+    html.push_str("</section>");
+    html.push_str(&render_replay_journal(snapshot, observer));
+    html
+}
+
+fn render_terminals_view(snapshot: &Snapshot, selected: Option<&str>) -> String {
+    let observer = observer_active(snapshot);
+    let mut html = String::from(
+        r#"<section class="workspace-view terminals-workspace" data-testid="terminals-view">"#,
+    );
+    html.push_str(
+        r#"<header class="view-head"><div class="view-heading"><h2>Terminals</h2><p>Each terminal the agent created has its own tab. Select one to inspect its runs, tools and transcript.</p></div>"#,
+    );
+    if observer {
+        html.push_str(
+            r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
+        );
+    }
+    html.push_str("</header>");
+    if snapshot.terminals.is_empty() {
+        html.push_str(
+            r#"<p class="empty-state" data-testid="terminals-empty">No terminals recorded for this session. REPL cells appear in the Conversation transcript.</p></section>"#,
+        );
+        return html;
+    }
+    let terminals = ordered_terminals(snapshot);
+    let selected_index = selected
+        .and_then(|wanted| {
+            terminals
+                .iter()
+                .position(|terminal| terminal.get("id").and_then(Value::as_str) == Some(wanted))
+        })
+        .unwrap_or(0);
+    let selected_terminal = terminals[selected_index];
+    let selected_id = selected_terminal
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
+    html.push_str(
+        r#"<div class="terminal-workspace-tabs" role="tablist" aria-label="Select terminal" data-testid="terminal-tabs">"#,
+    );
+    for (index, terminal) in terminals.iter().enumerate() {
         let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
         let safe_id = escape_html(id);
+        let state = terminal
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("idle");
+        let safe_state = escape_html(state);
         let purpose = escape_html(
             terminal
                 .get("purpose")
                 .and_then(Value::as_str)
                 .unwrap_or("python terminal"),
         );
-        let state = escape_html(
-            terminal
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("idle"),
-        );
         let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-        let read_only = observer
-            || terminal
-                .get("read_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let active = index == selected_index;
+        let unread_html = if unread > 0 {
+            format!(r#"<span class="terminal-tab-unread">{unread}</span>"#)
+        } else {
+            String::new()
+        };
         html.push_str(&format!(
-            r#"<article id="terminal-{safe_id}" class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}" aria-label="Terminal {safe_id}">"#
+            r#"<button class="terminal-tab terminal-tab-{safe_state}{active}" role="tab" aria-selected="{selected}" data-act="terminal-select:{safe_id}" data-testid="terminal-tab-{safe_id}"><span class="terminal-dot"></span><span class="terminal-tab-id">{safe_id}</span><span class="terminal-tab-purpose">{purpose}</span><span class="terminal-tab-state">{safe_state}</span>{unread_html}</button>"#,
+            active = if active { " active" } else { "" },
+            selected = active,
         ));
-        html.push_str(&format!(
-            r#"<header class="terminal-head"><span class="terminal-id">{safe_id}</span><span class="terminal-purpose">{purpose}</span><span class="terminal-state" data-testid="terminal-state-{safe_id}">{state}</span>"#
-        ));
-        if unread > 0 {
-            html.push_str(&format!(
-                r#"<span class="terminal-unread" data-testid="terminal-unread-{safe_id}">{unread} unread</span>"#
-            ));
-        }
-        if read_only {
-            html.push_str(
-                r#"<span class="terminal-readonly" data-testid="terminal-readonly">read-only</span>"#,
-            );
-        }
-        html.push_str("</header>");
-        html.push_str(&terminal_tools_html(terminal, &safe_id));
-        html.push_str(r#"<div class="terminal-transcript">"#);
-        if let Some(events) = terminal.get("events").and_then(Value::as_array) {
-            let start = if events.len() > MAX_RENDERED_TERMINAL_EVENTS {
-                let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
-                events[cutoff..]
-                    .iter()
-                    .position(|event| {
-                        event.get("kind").and_then(Value::as_str) == Some("run_started")
-                    })
-                    .map_or(cutoff, |offset| cutoff + offset)
-            } else {
-                0
-            };
-            if start > 0 {
-                html.push_str(&format!(
-                    r#"<div class="terminal-omitted" data-testid="terminal-omitted-{safe_id}">{start} earlier event(s) omitted; bounded transcript rendering.</div>"#
+    }
+    html.push_str("</div>");
+    html.push_str(&render_terminal_article(selected_terminal, observer));
+    let mut filtered = snapshot.clone();
+    filtered.terminals.retain(|terminal| {
+        terminal.get("id").and_then(Value::as_str) == Some(selected_id)
+    });
+    html.push_str(&render_replay_journal(&filtered, observer));
+    html.push_str("</section>");
+    html
+}
+
+fn render_workspace_head(title: &str, subtitle: &str, extra: &str) -> String {
+    format!(
+        r#"<header class="view-head"><div class="view-heading"><h2>{title}</h2><p>{subtitle}</p></div>{extra}</header>"#,
+        title = escape_html(title),
+        subtitle = escape_html(subtitle),
+        extra = extra,
+    )
+}
+
+fn render_context_rounds(snapshot: &Snapshot) -> String {
+    let rounds = &snapshot.context.rounds;
+    let mut html = String::from(
+        r#"<section class="context-rounds" data-testid="context-rounds"><div class="panel-section-label">Captured rounds</div>"#,
+    );
+    if rounds.is_empty() {
+        html.push_str(
+            r#"<p class="empty-state" data-testid="context-rounds-empty">No context rounds captured yet.</p></section>"#,
+        );
+        return html;
+    }
+    for (index, round) in rounds.iter().enumerate() {
+        let turn = round.get("turn").and_then(Value::as_u64).unwrap_or(0);
+        let number = round.get("round").and_then(Value::as_u64).unwrap_or(0);
+        let prompt_tokens = round.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let completion_tokens = round
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut messages = String::new();
+        if let Some(items) = round.get("messages").and_then(Value::as_array) {
+            for message in items {
+                let role = message.get("role").and_then(Value::as_str).unwrap_or("message");
+                let n = message.get("n").and_then(Value::as_u64).unwrap_or(0);
+                let tokens = message.get("tokens_est").and_then(Value::as_u64).unwrap_or(0);
+                let meta = message.get("meta").and_then(Value::as_str).unwrap_or("");
+                let text = message.get("text").and_then(Value::as_str).unwrap_or("");
+                let meta_html = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!("<span class=\"context-message-meta\">{}</span>", escape_html(meta))
+                };
+                messages.push_str(&format!(
+                    r#"<div class="context-message" data-role="{role}"><div class="context-message-head"><span class="context-role">{role}</span><span class="context-message-n">#{n}</span><span class="context-message-tokens">~{tokens} tok</span>{meta_html}</div><p>{text}</p></div>"#,
+                    role = escape_html(role),
+                    n = n,
+                    tokens = tokens,
+                    meta_html = meta_html,
+                    text = escape_html(text),
                 ));
             }
-            let mut open_run = false;
-            for event in &events[start..] {
-                let kind = event
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                if kind == "run_started" {
-                    if open_run {
-                        html.push_str("</div>");
-                    }
-                    let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-                    let run_id = escape_html(
-                        payload
-                            .get("run_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("run"),
-                    );
-                    let run_state = escape_html(
-                        payload
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("idle"),
-                    );
-                    let cell_index = payload.get("cell_index").and_then(Value::as_u64);
-                    let rerun_of = payload.get("rerun_of").and_then(Value::as_u64);
-                    let testid = cell_index.map_or_else(
-                        || format!("terminal-run-{run_id}"),
-                        |n| format!("terminal-run-{n}"),
-                    );
-                    html.push_str(&format!(
-                        r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{run_id}" data-state="{run_state}">"#
-                    ));
-                    html.push_str(&format!(
-                        r#"<div class="terminal-run-boundary" data-run-id="{run_id}">run {run_id} · {run_state}"#
-                    ));
-                    if let Some(index) = cell_index {
-                        html.push_str(&format!(
-                            r#" <span class="terminal-run-cell">cell {index}</span>"#
-                        ));
-                        if let Some(of) = rerun_of {
-                            html.push_str(&format!(
-                                r#" <span class="rerun-label">rerun of cell {of}</span>"#
-                            ));
-                        }
-                        if !read_only {
-                            html.push_str(&format!(
-                                r#" <button class="mini-button" data-act="rerun:{index}" data-testid="terminal-rerun-{index}">Rerun</button>"#
-                            ));
-                        }
-                    }
-                    html.push_str("</div>");
-                    let code = escape_html(&sanitize_display_text(
-                        payload.get("text").and_then(Value::as_str).unwrap_or(""),
-                        MAX_DISPLAY_TEXT,
-                    ));
-                    html.push_str(&format!(r#"<pre class="terminal-code">{code}</pre>"#));
-                    open_run = true;
-                } else {
-                    let expanded = event
-                        .get("payload")
-                        .and_then(|payload| payload.get("cell_index"))
-                        .and_then(Value::as_u64)
-                        .is_some_and(|index| {
-                            let index = usize::try_from(index).unwrap_or(usize::MAX);
-                            with_app(|app| app.expanded_tracebacks.contains(&index))
-                        });
-                    html.push_str(&render_terminal_event(event, expanded));
-                    if kind == "run_finished" && open_run {
-                        html.push_str("</div>");
-                        open_run = false;
-                    }
-                }
-            }
-            if open_run {
-                html.push_str("</div>");
-            }
         }
-        html.push_str("</div>");
-        if !read_only {
-            html.push_str(&format!(
-                r#"<div class="terminal-controls"><label class="sr-only" for="terminal-input-{safe_id}">Run code in {safe_id}</label><input id="terminal-input-{safe_id}" data-testid="terminal-input-{safe_id}" class="terminal-input" type="text" placeholder="Run Python in {safe_id}..." /><button class="mini-button" data-act="terminal-run:{safe_id}" data-testid="terminal-run-{safe_id}">Run</button><button class="mini-button" data-act="terminal-interrupt:{safe_id}" data-testid="terminal-interrupt-{safe_id}">Interrupt</button><button class="mini-button deny-button" data-act="terminal-terminate:{safe_id}" data-testid="terminal-terminate-{safe_id}">Terminate</button></div>"#
-            ));
-        }
-        html.push_str("</article>");
+        html.push_str(&format!(
+            r#"<article class="context-round" data-testid="context-round-{index}"><header class="context-round-head"><strong>turn {turn} &middot; round {number}</strong><span class="context-round-tokens">prompt {prompt_tokens} tok &middot; completion {completion_tokens} tok</span></header>{messages}</article>"#
+        ));
     }
     html.push_str("</section>");
-    html.push_str(&render_replay_journal(snapshot, observer));
     html
+}
+
+fn render_context_view(snapshot: &Snapshot) -> String {
+    let mut html = String::from(
+        r#"<section class="workspace-view context-view" data-testid="context-view">"#,
+    );
+    html.push_str(&render_workspace_head(
+        "Context",
+        "What the model sees now: window budget, retained sections, annotations and captured rounds.",
+        "",
+    ));
+    html.push_str(&render_context_panel(snapshot));
+    html.push_str(&render_context_rounds(snapshot));
+    html.push_str("</section>");
+    html
+}
+
+fn render_instructions_view(snapshot: &Snapshot) -> String {
+    let extra = format!("<span class=\"view-count\">{} fragments</span>", snapshot.instructions.len());
+    format!(
+        r#"<section class="workspace-view instructions-view" data-testid="instructions-view">{}{}</section>"#,
+        render_workspace_head(
+            "Instructions",
+            "Prompt fragments injected into this session, in precedence order.",
+            &extra,
+        ),
+        render_instructions_panel(snapshot),
+    )
+}
+
+fn render_symbols_view(snapshot: &Snapshot) -> String {
+    let extra = format!("<span class=\"view-count\">{} symbols</span>", snapshot.symbols.len());
+    format!(
+        r#"<section class="workspace-view symbols-view" data-testid="symbols-view">{}{}</section>"#,
+        render_workspace_head(
+            "Symbols",
+            "Annotated definitions that persist with the session across compaction.",
+            &extra,
+        ),
+        render_symbols_panel(snapshot),
+    )
+}
+
+fn render_subagents_view(snapshot: &Snapshot) -> String {
+    let extra = format!("<span class=\"view-count\">{} runs</span>", snapshot.subagents.len());
+    format!(
+        r#"<section class="workspace-view subagents-view" data-testid="subagents-view">{}{}</section>"#,
+        render_workspace_head(
+            "Subagents",
+            "Delegated runs with status, model usage, findings and traces.",
+            &extra,
+        ),
+        render_subagents_panel(snapshot),
+    )
+}
+
+fn render_debug_view(snapshot: &Snapshot) -> String {
+    let raw = json!({
+        "session": {
+            "id": snapshot.session.id,
+            "title": snapshot.session.title,
+            "branch": snapshot.session.branch,
+            "model": snapshot.session.model,
+            "status": snapshot.session.status,
+            "effort": snapshot.session.effort,
+        },
+        "status": snapshot.status,
+        "style": snapshot.style,
+        "theme": snapshot.theme,
+        "run": {
+            "model": snapshot.run.model,
+            "turns": snapshot.run.turns,
+            "events": snapshot.run.events.iter().map(|event| json!({"label": event.label, "detail": event.detail})).collect::<Vec<_>>(),
+        },
+        "context": {
+            "used": snapshot.context.used,
+            "window": snapshot.context.window,
+            "percent": snapshot.context.percent,
+            "sections": snapshot.context.sections.iter().map(|section| json!({"label": section.label, "tokens": section.tokens})).collect::<Vec<_>>(),
+            "rounds": snapshot.context.rounds,
+        },
+        "effort": {
+            "level": snapshot.effort.level,
+            "model": snapshot.effort.model,
+            "offered": snapshot.effort.offered,
+        },
+        "terminals": snapshot.terminals,
+        "repl": {
+            "count": snapshot.repl.count,
+            "annotations": snapshot.repl.annotations.iter().map(|annotation| json!({"name": annotation.name, "state": annotation.state, "summary": annotation.summary})).collect::<Vec<_>>(),
+        },
+    });
+    let pretty = serde_json::to_string_pretty(&raw).unwrap_or_default();
+    let capped = sanitize_display_text(&pretty, 32_768);
+    format!(
+        r#"<section class="workspace-view debug-view" data-testid="debug-view">{}{}</section>"#,
+        render_workspace_head(
+            "Debug raw",
+            "Low-level session snapshot fields for diagnostics; not a task view.",
+            "<span class=\"view-count\">read-only</span>",
+        ),
+        format!(
+            r#"<pre class="debug-raw" data-testid="debug-raw">{}</pre>"#,
+            escape_html(&capped)
+        ),
+    )
 }
 
 fn render_cell(block: &Block) -> String {
@@ -6556,4 +7525,115 @@ mod tests {
         assert!(html.len() < 200_000, "bounded DOM was {} bytes", html.len());
         assert!(elapsed < 250, "render took {elapsed}ms, over 250ms budget");
     }
+    #[test]
+    fn rework_workspace_tabs_terminals_and_pretty_shows_render() {
+        let diff: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-diff", "show_kind": "diff",
+            "value": {"path": "src/parser.py", "hunks": [{"line": 186, "removed": ["old"], "added": ["new"]}]},
+            "fallback": "src/parser.py", "targets": ["user"]
+        }))
+        .expect("diff show");
+        let diff_html = super::render_block(&diff, 0);
+        for needle in ["show-diff", "show-diff-line remove", "show-diff-line add", "src/parser.py", "+1 -1"] {
+            assert!(diff_html.contains(needle), "diff missing {needle}: {diff_html}");
+        }
+        let table: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-table", "show_kind": "table",
+            "value": {"headers": ["gate", "ms"], "rows": [["unit", 12], ["integration", 84]]},
+            "fallback": "gate ms", "targets": ["user"]
+        }))
+        .expect("table show");
+        let table_html = super::render_block(&table, 0);
+        for needle in ["show-table", "<th>gate</th>", "<td class=\"num\">84</td>"] {
+            assert!(table_html.contains(needle), "table missing {needle}: {table_html}");
+        }
+        let tree: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-tree", "show_kind": "tree",
+            "value": {"root": "src", "nodes": [{"path": "parser.py", "status": "M", "added": 2}]},
+            "fallback": "src", "targets": ["user"]
+        }))
+        .expect("tree show");
+        let tree_html = super::render_block(&tree, 0);
+        for needle in ["show-tree", "show-tree-root", "parser.py", "status-M", "+2"] {
+            assert!(tree_html.contains(needle), "tree missing {needle}: {tree_html}");
+        }
+        let json_block: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-json", "show_kind": "json",
+            "value": {"ok": true, "passed": 14}, "fallback": "{}", "targets": ["user"]
+        }))
+        .expect("json show");
+        let json_html = super::render_block(&json_block, 0);
+        for needle in ["show-json", "json-key", "ok", "json-number", "14"] {
+            assert!(json_html.contains(needle), "json missing {needle}: {json_html}");
+        }
+        let markdown: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-md", "show_kind": "markdown",
+            "value": "## Verification\n\n**passed**", "fallback": "Verification",
+            "targets": ["user", "context"], "context": {"label": "verification", "keep": true}
+        }))
+        .expect("markdown show");
+        let markdown_html = super::render_block(&markdown, 0);
+        for needle in ["show-markdown", "<h2>Verification</h2>", "<strong>passed</strong>", "show-context", "keep"] {
+            assert!(markdown_html.contains(needle), "markdown missing {needle}: {markdown_html}");
+        }
+
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "epoch": 1, "revision": 2, "status": "complete",
+            "session": {"id": "chat", "title": "Studio", "status": "complete"},
+            "context": {
+                "used": 120, "window": 1000, "percent": 12, "measured": true,
+                "sections": [{"label": "System", "tokens": 20}],
+                "rounds": [{"turn": 1, "round": 1, "prompt_tokens": 20, "completion_tokens": 4,
+                    "messages": [{"role": "user", "n": 1, "tokens_est": 12, "text": "Check the parser"}]}]
+            },
+            "repl": {"count": 0, "annotations": []},
+            "terminals": [
+                {"id": "worker", "purpose": "worker build", "state": "running", "unread": 0,
+                 "tools_executed": ["automata.terminal.run"], "events": [{"kind": "run_started", "payload": {"run_id": "w1", "text": "build()"}}]},
+                {"id": "main", "purpose": "primary python", "state": "idle", "unread": 1,
+                 "tools_executed": ["automata.terminal.run"], "events": [{"kind": "output_delta", "payload": {"text": "ready\n"}}]}
+            ],
+            "sessions": [{"id": "chat", "title": "Studio", "status": "complete", "active": true}],
+            "open_sessions": [{"id": "chat", "title": "Studio", "status": "complete", "active": true}],
+            "workspace": {"name": "studio", "path": "/workspace/studio"}
+        }))
+        .expect("snapshot");
+        let tabs = super::render_workspace_tabs(&snapshot);
+        for needle in [
+            "data-testid=\"workspace-tabs\"",
+            "data-testid=\"view-tab-terminals\"",
+            "<span class=\"workspace-tab-count\">2</span>",
+            "data-testid=\"view-tab-context\"",
+            "<span class=\"workspace-tab-count\">12%</span>",
+        ] {
+            assert!(tabs.contains(needle), "tabs missing {needle}: {tabs}");
+        }
+        let terminals = super::render_terminals_view(&snapshot, Some("worker"));
+        for needle in [
+            "data-testid=\"terminal-tab-main\"",
+            "data-testid=\"terminal-tab-worker\"",
+            "data-act=\"terminal-select:main\"",
+            "aria-selected=\"true\" data-act=\"terminal-select:worker\"",
+            "data-testid=\"terminal-worker\"",
+            "worker build",
+        ] {
+            assert!(terminals.contains(needle), "terminals missing {needle}: {terminals}");
+        }
+        assert!(
+            !terminals.contains("data-testid=\"terminal-main\""),
+            "only the selected terminal pane renders: {terminals}"
+        );
+        let context = super::render_context_view(&snapshot);
+        for needle in ["data-testid=\"context-view\"", "data-testid=\"context-round-0\"", "Check the parser", "context-rounds"] {
+            assert!(context.contains(needle), "context missing {needle}: {context}");
+        }
+        let summary = super::render_terminal_summary(&snapshot);
+        assert!(summary.contains("data-testid=\"terminal-summary-card\""), "{summary}");
+        assert!(summary.contains("1 running"), "{summary}");
+        assert!(summary.contains("1 unread"), "{summary}");
+        let sidebar = super::render_sidebar(&snapshot);
+        assert!(sidebar.contains("data-testid=\"sidebar-terminal-main\""), "{sidebar}");
+        assert!(sidebar.contains("data-testid=\"sidebar-terminal-worker\""), "{sidebar}");
+    }
+
 }
