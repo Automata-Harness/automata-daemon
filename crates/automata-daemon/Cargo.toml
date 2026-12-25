@@ -18,45 +18,45 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
 base64 = "0.22.1"
-automata-core = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-plugins = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-config = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-store = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-events = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-errors = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-agent = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-context = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-budget = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-kernel = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-repl-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-repl-mcp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-mcp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-net = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-bridge = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-knowledge = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-roles = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-vault = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-vault-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-graph = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-permissions = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-skills = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-sandbox = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-plan = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-orchestrator = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-questions = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-lsp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-app = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
+automata-core = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-plugins = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-config = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-store = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-events = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-errors = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-agent = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-context = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-budget = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-kernel = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-repl-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-repl-mcp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-mcp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-net = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-bridge = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-knowledge = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-roles = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-vault = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-vault-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-graph = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-permissions = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-skills = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-sandbox = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-plan = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-orchestrator = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-questions = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-lsp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-app = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
 automata-web = { path = "../automata-web" }
-automata-workflow-host = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
+automata-workflow-host = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
 automata-cli = { path = "../automata-cli" }
 
 [dev-dependencies]
-automata-testkit = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
-automata-events = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "42f169e6f2c241183f1b6e65d7d28b6186b3f099" }
+automata-testkit = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
+automata-events = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "464f02dc81dc00cad4576d01af5b915f81a68766" }
 
 [lints]
 workspace = true
