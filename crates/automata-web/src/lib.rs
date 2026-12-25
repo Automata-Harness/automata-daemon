@@ -84,6 +84,8 @@ use automata_net::notify::{
     DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
     now_ms as notify_now_ms,
 };
+use automata_plugins::manager::{RegistryManager, RegistryOptions, RegistryState};
+use automata_plugins::registry::RegistryIndex;
 use automata_provider::discovery::ModelDeclaration;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
@@ -345,8 +347,10 @@ impl WebState {
         )));
         let background = Arc::new(Mutex::new(open_background_manager(workspace)));
         let delegation = Arc::new(Mutex::new(open_delegation_manager(workspace)));
+        let mut state = State::showcase();
+        state.workspace_path = workspace.display().to_string();
         Self {
-            inner: Arc::new(Mutex::new(State::showcase())),
+            inner: Arc::new(Mutex::new(state)),
             updates,
             step_ms,
             daemon: None,
@@ -544,6 +548,7 @@ impl WebState {
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
         snapshot
     }
 
@@ -564,6 +569,7 @@ impl WebState {
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
         snapshot
     }
 
@@ -1180,6 +1186,7 @@ impl WebState {
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -1203,6 +1210,7 @@ impl WebState {
         self.attach_notifications(&mut snapshot);
         self.attach_background(&mut snapshot);
         self.attach_delegation(&mut snapshot);
+        self.attach_plugin_registry(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -1224,6 +1232,9 @@ impl WebState {
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
         if kind.starts_with("automation_") {
             return self.apply_automation_action(action, surface, kind);
+        }
+        if kind.starts_with("plugin_registry_") {
+            return self.apply_plugin_registry_action(action, surface);
         }
         let intercepted_action = match kind {
             "new_session" => Some(self.intercepted_new_session_action(action, surface)?),
@@ -2246,6 +2257,9 @@ impl WebState {
         }
         if kind.starts_with("background_") {
             return self.apply_background_action(action, surface);
+        }
+        if kind.starts_with("plugin_registry_") {
+            return self.apply_plugin_registry_action(action, surface);
         }
         if kind.starts_with("delegation_")
             || kind.starts_with("message_")
@@ -4135,6 +4149,13 @@ pub const UI_ACTIONS: &[&str] = &[
     "workflow_run",
     "workflow_list",
     "workflow_status",
+    "plugin_registry_state",
+    "plugin_registry_preview",
+    "plugin_registry_install",
+    "plugin_registry_update",
+    "plugin_registry_disable",
+    "plugin_registry_enable",
+    "plugin_registry_rollback",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4258,6 +4279,7 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                     web.attach_notifications(&mut snapshot);
                     web.attach_background(&mut snapshot);
                     web.attach_delegation(&mut snapshot);
+                    web.attach_plugin_registry(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
@@ -5110,6 +5132,10 @@ impl WebState {
         }
     }
 }
+fn manager_index_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".automata/registry/index.json")
+}
+
 fn open_background_manager(workspace: &Path) -> BackgroundManager {
     BackgroundManager::open(workspace).unwrap_or_else(|_| {
         BackgroundManager::open(std::env::temp_dir())
@@ -5120,6 +5146,163 @@ fn open_background_manager(workspace: &Path) -> BackgroundManager {
 impl WebState {
     fn attach_background(&self, snapshot: &mut Value) {
         snapshot["background"] = self.background_snapshot();
+    }
+
+    fn registry_workspace_root(&self) -> PathBuf {
+        if let Some(daemon) = &self.daemon {
+            daemon.workspace().to_path_buf()
+        } else {
+            PathBuf::from(lock(&self.inner).workspace_path.clone())
+        }
+    }
+
+    fn registry_manager(&self) -> (PathBuf, RegistryManager) {
+        let root = self.registry_workspace_root();
+        let base = root.join(".automata/registry");
+        let manager = RegistryManager::new(
+            &root,
+            base.join("index.json"),
+            base.join("plugin-trust.toml"),
+        );
+        (root, manager)
+    }
+
+    fn attach_plugin_registry(&self, snapshot: &mut Value) {
+        snapshot["plugin_registry"] = self.plugin_registry_snapshot();
+    }
+
+    fn plugin_registry_snapshot(&self) -> Value {
+        let (_root, manager) = self.registry_manager();
+        let (state, state_error) = match manager.state() {
+            Ok(state) => (state, None),
+            Err(error) => (RegistryState::default(), Some(error.to_string())),
+        };
+        let (packages, index_error) =
+            match RegistryIndex::load(&manager_index_path(&self.registry_workspace_root())) {
+                Ok(index) => {
+                    let packages: Vec<Value> = index
+                        .packages
+                        .iter()
+                        .map(|package| {
+                            json!({
+                                "name": package.name,
+                                "publisher": package.publisher,
+                                "description": package.description,
+                                "docs": package.docs,
+                                "screenshots": package.screenshots,
+                                "capabilities": package.capabilities,
+                                "compatibility": package.compatibility,
+                                "versions": package.versions.iter().map(|version| json!({
+                                    "version": version.version,
+                                    "digest": version.digest,
+                                    "artifact": version.artifact,
+                                    "manifest_version": version.manifest_version,
+                                    "schema_version": version.schema_version,
+                                    "yanked": version.yanked,
+                                    "revoked": version.revoked,
+                                })).collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect();
+                    (packages, None)
+                }
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+        json!({
+            "state": state,
+            "state_error": state_error,
+            "index_path": ".automata/registry/index.json",
+            "trust_path": ".automata/registry/plugin-trust.toml",
+            "packages": packages,
+            "index_error": index_error,
+        })
+    }
+
+    fn apply_plugin_registry_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).ok_or_else(|| {
+            ActionError::new("invalid_request", "registry action type is required")
+        })?;
+        let (_root, manager) = self.registry_manager();
+        if kind == "plugin_registry_state" {
+            let mut snapshot = if self.daemon.is_some() {
+                self.snapshot_for_surface(surface)
+            } else {
+                let mut snapshot = self.commit();
+                self.attach_plugin_controls(&mut snapshot, surface);
+                snapshot
+            };
+            snapshot["plugin_registry"] = self.plugin_registry_snapshot();
+            return Ok(snapshot);
+        }
+        let package = action
+            .get("package")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ActionError::new("invalid_request", "package is required"))?;
+        let options = RegistryOptions {
+            version: action.get("version").and_then(Value::as_str),
+            host_version: action
+                .get("host_version")
+                .and_then(Value::as_str)
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+            manifest_version: action
+                .get("manifest_version")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(2),
+            schema_version: action
+                .get("schema_version")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(1),
+        };
+        let preview = action
+            .get("preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let change = match kind {
+            "plugin_registry_preview" => manager.preview(package, options),
+            "plugin_registry_install" if preview => manager.preview(package, options),
+            "plugin_registry_install" => manager.install(package, options),
+            "plugin_registry_update" if preview => manager.preview(package, options),
+            "plugin_registry_update" => manager.update(package, options),
+            "plugin_registry_disable" => manager.disable(package),
+            "plugin_registry_enable" => manager.enable(package),
+            "plugin_registry_rollback" => manager.rollback(package, options),
+            _ => {
+                return Err(ActionError::new(
+                    "unknown_action",
+                    format!("unknown plugin registry action {kind}"),
+                ));
+            }
+        }
+        .map_err(|error| ActionError::new("plugin_registry_error", error.to_string()))?;
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["plugin_registry"] = self.plugin_registry_snapshot();
+        snapshot["plugin_registry_change"] = json!({
+            "action": change.action,
+            "package": change.package,
+            "from_version": change.from_version,
+            "to_version": change.to_version,
+            "digest": change.digest,
+            "manifest_name": change.manifest_name,
+            "capabilities": change.capabilities,
+            "preview": change.preview,
+        });
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
     }
 
     fn background_snapshot(&self) -> Value {
@@ -7878,6 +8061,236 @@ capabilities = ["ui:block"]
         assert_eq!(
             listed["delegation"]["workflows"].as_array().map(Vec::len),
             Some(1)
+        );
+        Ok(())
+    }
+    #[test]
+    fn plugin_registry_web_actions_cover_lifecycle_and_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use automata_plugins::manager::artifact_tree_digest;
+        use automata_plugins::registry::{
+            REGISTRY_SCHEMA, RegistryCompatibility, RegistryIndex, RegistryPackage,
+            RegistryRevocations, RegistryVersion, version_signing_payload,
+        };
+        use automata_plugins::security::hex_encode;
+        use automata_plugins::{MANIFEST_VERSION, PluginManifest, RuntimePart, all_targets};
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let workspace = automata_testkit::TempDir::new("web-registry")?;
+        let root = workspace.path();
+        let registry_dir = root.join(".automata/registry");
+        std::fs::create_dir_all(&registry_dir)?;
+        let config = "# operator config\n[extensions.plugins.demo]\nenabled = true\n";
+        std::fs::write(root.join(".automata/config.toml"), config)?;
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut artifacts = Vec::new();
+        for version in ["0.1.0", "0.2.0"] {
+            let dir = registry_dir.join(format!("artifacts/demo-{version}"));
+            std::fs::create_dir_all(&dir)?;
+            let manifest = PluginManifest {
+                name: String::from("demo"),
+                version: version.to_owned(),
+                description: String::from("Web registry fixture"),
+                entry: String::from("probe"),
+                capabilities: Vec::new(),
+                digest: None,
+                targets: all_targets(),
+                manifest_version: MANIFEST_VERSION,
+                runtime: Some(RuntimePart {
+                    capabilities: vec![String::from("tool:register")],
+                }),
+                ui: None,
+                publisher: None,
+                signature: None,
+                env: Vec::new(),
+                require_sandbox: false,
+            };
+            std::fs::write(dir.join("plugin.toml"), toml::to_string(&manifest)?)?;
+            let probe = dir.join("probe");
+            std::fs::write(&probe, format!("#!/bin/sh\necho demo {version}\n"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))?;
+            }
+            artifacts.push((
+                version,
+                dir,
+                artifact_tree_digest(&registry_dir.join(format!("artifacts/demo-{version}")))?,
+            ));
+        }
+        let mut package = RegistryPackage {
+            name: String::from("acme/demo"),
+            publisher: String::from("acme"),
+            description: String::from("Web registry fixture"),
+            docs: String::from("docs/demo.md"),
+            screenshots: Vec::new(),
+            capabilities: vec![String::from("tool:register")],
+            compatibility: RegistryCompatibility {
+                min_host_version: String::from("0.1.0"),
+                max_host_version: Some(String::from("1.0.0")),
+                manifest_versions: vec![2],
+                schema_versions: vec![1],
+            },
+            versions: Vec::new(),
+        };
+        for (version, _dir, digest) in &artifacts {
+            let mut entry = RegistryVersion {
+                version: (*version).to_owned(),
+                digest: digest.clone(),
+                signature: "00".repeat(64),
+                artifact: Some(format!("artifacts/demo-{version}")),
+                manifest_version: 2,
+                schema_version: 1,
+                yanked: false,
+                revoked: None,
+            };
+            let payload = version_signing_payload(&package, &entry)?;
+            entry.signature = hex_encode(pair.sign(&payload).as_ref());
+            package.versions.push(entry);
+        }
+        let index = registry_dir.join("index.json");
+        let write_index = |index_data: &RegistryIndex| -> Result<(), Box<dyn std::error::Error>> {
+            std::fs::write(&index, serde_json::to_string_pretty(index_data)?)?;
+            Ok(())
+        };
+        let mut index_data = RegistryIndex {
+            schema: REGISTRY_SCHEMA.to_owned(),
+            packages: vec![package],
+            revoked: RegistryRevocations::default(),
+        };
+        write_index(&index_data)?;
+        std::fs::write(
+            registry_dir.join("plugin-trust.toml"),
+            format!(
+                "version = 1\nrequire_signed = true\n[keys]\nacme = \"{}\"\n",
+                hex_encode(pair.public_key().as_ref())
+            ),
+        )?;
+        assert!(UI_ACTIONS.contains(&"plugin_registry_install"));
+        let web = WebState::new_with_workspace(root, 0);
+        let rt = tokio::runtime::Runtime::new()?;
+        let plugin_dir = root.join(".automata/plugins/demo");
+        let preview = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "plugin_registry_preview",
+                    "package": "acme/demo",
+                    "version": "0.1.0",
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(preview["plugin_registry_change"]["action"], "install");
+        assert_eq!(preview["plugin_registry_change"]["preview"], true);
+        assert!(!plugin_dir.exists());
+        let installed = rt
+            .block_on(web.apply_for_surface(
+                &json!({
+                    "type": "plugin_registry_install",
+                    "package": "acme/demo",
+                    "version": "0.1.0",
+                }),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(installed["plugin_registry_change"]["to_version"], "0.1.0");
+        assert_eq!(
+            installed["plugin_registry"]["state"]["packages"]["acme/demo"]["version"],
+            "0.1.0"
+        );
+        assert_eq!(
+            installed["plugin_registry"]["packages"][0]["name"],
+            "acme/demo"
+        );
+        assert!(PluginManifest::load(&plugin_dir.join("plugin.toml")).is_ok());
+        let updated = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "plugin_registry_update", "package": "acme/demo"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(updated["plugin_registry_change"]["to_version"], "0.2.0");
+        assert_eq!(
+            PluginManifest::load(&plugin_dir.join("plugin.toml"))?.version,
+            "0.2.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".automata/config.toml"))?,
+            config
+        );
+        let disabled = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "plugin_registry_disable", "package": "acme/demo"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            disabled["plugin_registry"]["state"]["packages"]["acme/demo"]["disabled"],
+            true
+        );
+        assert!(!plugin_dir.exists());
+        rt.block_on(web.apply_for_surface(
+            &json!({"type": "plugin_registry_enable", "package": "acme/demo"}),
+            automata_core::Surface::Web,
+        ))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(plugin_dir.join("plugin.toml").is_file());
+        let rolled = rt
+            .block_on(web.apply_for_surface(
+                &json!({"type": "plugin_registry_rollback", "package": "acme/demo"}),
+                automata_core::Surface::Web,
+            ))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(rolled["plugin_registry_change"]["to_version"], "0.1.0");
+        assert_eq!(
+            PluginManifest::load(&plugin_dir.join("plugin.toml"))?.version,
+            "0.1.0"
+        );
+        let incompatible = rt.block_on(web.apply_for_surface(
+            &json!({
+                "type": "plugin_registry_update",
+                "package": "acme/demo",
+                "host_version": "0.0.1",
+            }),
+            automata_core::Surface::Web,
+        ));
+        assert!(
+            incompatible
+                .err()
+                .is_some_and(|error| error.message().contains("incompatible host version"))
+        );
+        let probe = registry_dir.join("artifacts/demo-0.2.0/probe");
+        let original = std::fs::read(&probe)?;
+        std::fs::write(&probe, b"#!/bin/sh\necho tampered\n")?;
+        let tampered = rt.block_on(web.apply_for_surface(
+            &json!({"type": "plugin_registry_update", "package": "acme/demo"}),
+            automata_core::Surface::Web,
+        ));
+        assert!(
+            tampered
+                .err()
+                .is_some_and(|error| error.message().contains("digest"))
+        );
+        std::fs::write(&probe, original)?;
+        index_data
+            .revoked
+            .publishers
+            .insert(String::from("acme"), String::from("compromised"));
+        write_index(&index_data)?;
+        let revoked = rt.block_on(web.apply_for_surface(
+            &json!({"type": "plugin_registry_update", "package": "acme/demo"}),
+            automata_core::Surface::Web,
+        ));
+        assert!(
+            revoked
+                .err()
+                .is_some_and(|error| error.message().contains("revoked"))
         );
         Ok(())
     }
