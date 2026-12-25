@@ -705,6 +705,7 @@ pub struct GenerationManager {
     reload_lock: Mutex<()>,
     retired: Mutex<Vec<Arc<ProviderSlot>>>,
     publisher: Mutex<Option<Arc<dyn Publisher>>>,
+    plugin_runtime: Mutex<Option<Arc<automata_plugins::PluginRuntime>>>,
 }
 
 impl std::fmt::Debug for GenerationManager {
@@ -779,7 +780,16 @@ impl GenerationManager {
             reload_lock: Mutex::new(()),
             retired: Mutex::new(Vec::new()),
             publisher: Mutex::new(None),
+            plugin_runtime: Mutex::new(None),
         }))
+    }
+
+    /// Share the workspace plugin runtime for generationed plugin reloads.
+    pub fn set_plugin_runtime(&self, runtime: Arc<automata_plugins::PluginRuntime>) {
+        *self
+            .plugin_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime);
     }
 
     /// Install the event publisher used for reload events and diagnostics.
@@ -941,9 +951,45 @@ impl GenerationManager {
             self.publish_event("config.diagnostic", diagnostic.to_json());
         }
         self.publish_reload_events(&snapshot, provider_changed, changes);
+        self.reload_plugins(&snapshot);
         ReloadReport::Updated {
             generation: attempted,
             snapshot,
+        }
+    }
+
+    fn reload_plugins(&self, snapshot: &GenerationSnapshot) {
+        let runtime = self
+            .plugin_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let report = runtime.reload_staged(snapshot.generation, Duration::from_millis(250));
+        self.publish_event(
+            "plugins.reloaded",
+            json!({
+                "schema": GENERATION_SCHEMA,
+                "generation": snapshot.generation,
+                "reloaded": report.reloaded,
+                "unchanged": report.unchanged,
+                "failed": report.failed,
+                "skipped_backoff": report.skipped_backoff,
+                "plugin_generation": runtime.generation(),
+            }),
+        );
+        for failure in &report.failed {
+            let diagnostic = Diagnostic {
+                component: String::from("plugin"),
+                file: None,
+                key: Some(failure.plugin.clone()),
+                message: failure.cause.clone(),
+                generation: snapshot.generation,
+                attempted_generation: snapshot.generation,
+            };
+            self.publish_event("config.diagnostic", diagnostic.to_json());
         }
     }
 
@@ -1853,6 +1899,57 @@ mod tests {
             "reload-under-load: generation={final_generation} checks={checks} events={} drain_ms={}",
             events.len(),
             elapsed.as_millis()
+        );
+        Ok(())
+    }
+    #[test]
+    fn plugin_reload_event_records_generation_and_audit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let workspace = scratch("t26-plugins")?;
+        let root = workspace.path();
+        write_config(
+            root,
+            "merge",
+            &provider_config("https://mock.invalid/v1", "m1"),
+        );
+        let closed = Arc::new(AtomicUsize::new(0));
+        let manager = GenerationManager::new(
+            layers_for(root),
+            root.to_path_buf(),
+            None,
+            builder_with(closed),
+        )?;
+        let publisher = Arc::new(RecordingPublisher::default());
+        manager.set_publisher(publisher.clone());
+        let plugin_runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
+            root,
+            Some(&root.join(".automata").join("state")),
+            200,
+            None,
+        ));
+        manager.set_plugin_runtime(Arc::clone(&plugin_runtime));
+        write_config(
+            root,
+            "rebase",
+            &provider_config("https://mock.invalid/v1", "m1"),
+        );
+        let report = manager.reload(false);
+        let ReloadReport::Updated { generation, .. } = report else {
+            return Err(format!("expected update, got {report:?}").into());
+        };
+        assert_eq!(generation, 2);
+        let events = publisher.events();
+        let reloaded = events
+            .iter()
+            .find(|event| event.kind() == "plugins.reloaded")
+            .ok_or("no plugins.reloaded event")?;
+        assert_eq!(reloaded.data()["generation"], 2);
+        assert_eq!(reloaded.data()["plugin_generation"], 2);
+        assert!(
+            plugin_runtime
+                .audit_records()
+                .iter()
+                .any(|record| { record.kind == "reload" && record.action == "generation=2" })
         );
         Ok(())
     }

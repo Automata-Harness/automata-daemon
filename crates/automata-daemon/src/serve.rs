@@ -632,6 +632,7 @@ fn start_with_trust(
     .map_err(|diagnostic| ServeError::Generation {
         message: diagnostic.message,
     })?;
+    generations.set_plugin_runtime(Arc::clone(&plugin_runtime));
     let config = ServeConfig {
         socket,
         root: root.to_path_buf(),
