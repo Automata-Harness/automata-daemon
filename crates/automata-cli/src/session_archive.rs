@@ -14,9 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use automata_core::WORKSPACE_MARKER;
 use automata_events::{Actor, EventDraft, Payload, Seq, Timestamp};
 use automata_proto::archive::{
-    ArchiveAttachment, ArchiveEvent, ArchiveFile, RedactionPolicy, RedactionReport, SessionArchive,
+    ArchiveAttachment, ArchiveEvent, ArchiveFile, ArchiveMemoryEntry, RedactionPolicy,
+    RedactionReport, SessionArchive,
 };
 use automata_proto::serde_json::{self, Value, json};
+use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
 use automata_store::Store;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -24,6 +26,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use crate::output;
 use crate::replay::{check_session_name, log_path};
 use crate::session::session_component;
+use crate::session_memory::MemoryService;
 
 /// Usage text for the session archive verb.
 pub const USAGE: &str = "\
@@ -255,6 +258,54 @@ pub fn build_archive(
         });
     }
     let attachments = read_attachments(root, &session, &policy, &mut report)?;
+    let memory_state = MemoryService::new(root)
+        .load()
+        .map_err(|error| format!("cannot read memory state: {error}"))?;
+    let workspace_label = root.display().to_string();
+    let mut memory = Vec::new();
+    for entry in memory_state.store.entries() {
+        let scope = match entry.scope {
+            MemoryScope::Session => "session",
+            MemoryScope::Workspace => "workspace",
+            MemoryScope::Global => continue,
+        };
+        let in_scope = match entry.scope {
+            MemoryScope::Session => {
+                entry.workspace.as_deref() == Some(workspace_label.as_str())
+                    && (entry.session_id.as_deref() == Some(session_name)
+                        || entry.session_id.as_deref() == Some(session.as_str()))
+            }
+            MemoryScope::Workspace => entry.workspace.as_deref() == Some(workspace_label.as_str()),
+            MemoryScope::Global => false,
+        };
+        if !in_scope {
+            continue;
+        }
+        let mut text = entry.text.clone();
+        let mut redacted = entry.redacted;
+        if policy.redact_secrets {
+            let mut value = json!({"text": text});
+            let changed = automata_proto::archive::redact_value(&mut value, &policy);
+            if changed > 0 {
+                report.redacted_fields = report.redacted_fields.saturating_add(changed);
+                redacted = true;
+            }
+            text = String::from(value["text"].as_str().unwrap_or(""));
+        }
+        memory.push(ArchiveMemoryEntry {
+            id: entry.id.clone(),
+            scope: scope.to_owned(),
+            workspace: entry.workspace.clone(),
+            session_id: entry.session_id.clone(),
+            text,
+            tags: entry.tags.clone(),
+            provenance_session: entry.provenance.session_id.clone(),
+            provenance_seq: entry.provenance.seq,
+            created_at_ms: entry.provenance.created_at_ms,
+            confidence: entry.provenance.confidence,
+            redacted,
+        });
+    }
     let mut archive = SessionArchive::new(
         session,
         title,
@@ -263,7 +314,8 @@ pub fn build_archive(
         archived_events,
         attachments,
         report,
-    );
+    )
+    .with_memory(memory);
     archive.seal().map_err(|error| error.to_string())?;
     Ok(archive)
 }
@@ -279,6 +331,10 @@ pub struct ImportSummary {
     pub attachments: u64,
     /// Number of metadata-only attachments skipped.
     pub skipped_attachments: u64,
+    /// Number of scoped memory entries imported.
+    pub memory_imported: u64,
+    /// Number of scoped memory entries skipped (disabled/policy scope).
+    pub memory_skipped: u64,
 }
 
 /// Import one archive into a fresh session directory under the workspace.
@@ -397,12 +453,15 @@ pub fn import_archive(root: &Path, archive: &SessionArchive) -> Result<ImportSum
             events,
             attachments,
             skipped_attachments,
+            memory_imported: 0,
+            memory_skipped: 0,
         })
     })();
     match result {
-        Ok(summary) => {
+        Ok(mut summary) => {
             std::fs::rename(&temp, &target)
                 .map_err(|error| format!("cannot install imported session: {error}"))?;
+            import_archive_memory(root, archive, &mut summary)?;
             Ok(summary)
         }
         Err(error) => {
@@ -410,6 +469,71 @@ pub fn import_archive(root: &Path, archive: &SessionArchive) -> Result<ImportSum
             Err(error)
         }
     }
+}
+
+fn import_archive_memory(
+    root: &Path,
+    archive: &SessionArchive,
+    summary: &mut ImportSummary,
+) -> Result<(), String> {
+    if archive.memory.is_empty() {
+        return Ok(());
+    }
+    let service = MemoryService::new(root);
+    let state = service
+        .load()
+        .map_err(|error| format!("cannot read target memory state: {error}"))?;
+    if !state.policy.enabled {
+        summary.memory_skipped = archive.memory.len() as u64;
+        return Ok(());
+    }
+    let workspace = root.display().to_string();
+    let now = u64::try_from(now_ms().max(0)).unwrap_or(0);
+    for archived in &archive.memory {
+        let scope = match archived.scope.as_str() {
+            "session" => MemoryScope::Session,
+            "workspace" => MemoryScope::Workspace,
+            other => {
+                return Err(format!(
+                    "archive memory entry {} has invalid scope {other:?}",
+                    archived.id
+                ));
+            }
+        };
+        if scope == MemoryScope::Session
+            && archived.session_id.as_deref() != Some(archive.session.id.as_str())
+        {
+            summary.memory_skipped = summary.memory_skipped.saturating_add(1);
+            continue;
+        }
+        if !state.policy.allowed_scopes.contains(&scope) {
+            summary.memory_skipped = summary.memory_skipped.saturating_add(1);
+            continue;
+        }
+        let entry = MemoryEntry {
+            id: archived.id.clone(),
+            scope,
+            workspace: Some(workspace.clone()),
+            session_id: (scope == MemoryScope::Session).then(|| archive.session.id.clone()),
+            text: archived.text.clone(),
+            tags: archived.tags.clone(),
+            provenance: MemoryProvenance {
+                session_id: archived.provenance_session.clone(),
+                seq: archived.provenance_seq,
+                created_at_ms: archived.created_at_ms,
+                confidence: archived.confidence,
+            },
+            redacted: archived.redacted,
+        };
+        service.remember(entry, now).map_err(|error| {
+            format!(
+                "archive memory entry {} import refused: {error}",
+                archived.id
+            )
+        })?;
+        summary.memory_imported = summary.memory_imported.saturating_add(1);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,6 +660,7 @@ fn run_export(args: &ExportArgs) -> Result<String, CliError> {
             "session": archive.session.id,
             "events": archive.session.event_count,
             "attachments": archive.attachments.len(),
+            "memory": archive.memory.len(),
             "redacted_fields": archive.redaction.redacted_fields,
             "omitted_attachments": archive.redaction.omitted_attachments,
             "signed": archive.signature.is_some(),
@@ -563,8 +688,13 @@ fn run_import(args: &ImportArgs) -> Result<String, CliError> {
         }
     })?;
     Ok(format!(
-        "archive import: session={} events={} attachments={} skipped_attachments={}",
-        summary.session, summary.events, summary.attachments, summary.skipped_attachments
+        "archive import: session={} events={} attachments={} skipped_attachments={} memory_imported={} memory_skipped={}",
+        summary.session,
+        summary.events,
+        summary.attachments,
+        summary.skipped_attachments,
+        summary.memory_imported,
+        summary.memory_skipped
     ))
 }
 
@@ -582,6 +712,7 @@ fn run_inspect(args: &ImportArgs) -> Result<String, CliError> {
         "redaction": archive.redaction,
         "events": archive.events.len(),
         "attachments": archive.attachments.len(),
+        "memory": archive.memory.len(),
         "attachments_with_bytes": archive.attachments.iter().filter(|a| a.data_base64.is_some()).count(),
         "integrity": archive.integrity,
         "signed": archive.signature.is_some(),
@@ -957,6 +1088,167 @@ mod tests {
         assert!(imported.contains("attachments=0"), "{imported}");
         assert!(imported.contains("skipped_attachments=1"), "{imported}");
         let _ = fs::remove_dir_all(base);
+        Ok(())
+    }
+    #[test]
+    fn archive_export_import_scopes_memory_and_respects_target_opt_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::session_memory::MemoryService;
+        use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
+
+        let source = scratch("memory-source")?;
+        let session = "sess_0000000000000000000000000a";
+        fixture_session(&source, session, "archive memory cleanly")?;
+        let workspace = source.display().to_string();
+        let memory = MemoryService::new(&source);
+        memory
+            .configure(true, None)
+            .map_err(std::io::Error::other)?;
+        let entry = |id: &str,
+                     scope: MemoryScope,
+                     workspace: Option<&str>,
+                     session_id: Option<&str>,
+                     text: &str| MemoryEntry {
+            id: id.to_owned(),
+            scope,
+            workspace: workspace.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
+            text: text.to_owned(),
+            tags: vec![String::from("archive")],
+            provenance: MemoryProvenance {
+                session_id: session_id.unwrap_or("seed").to_owned(),
+                seq: 7,
+                created_at_ms: 1_000,
+                confidence: 80,
+            },
+            redacted: false,
+        };
+        memory
+            .remember(
+                entry(
+                    "m1",
+                    MemoryScope::Session,
+                    Some(&workspace),
+                    Some(session),
+                    "session memory content",
+                ),
+                1_000,
+            )
+            .map_err(std::io::Error::other)?;
+        memory
+            .remember(
+                entry(
+                    "m2",
+                    MemoryScope::Workspace,
+                    Some(&workspace),
+                    None,
+                    "workspace memory content",
+                ),
+                1_000,
+            )
+            .map_err(std::io::Error::other)?;
+        memory
+            .remember(
+                entry(
+                    "m3",
+                    MemoryScope::Workspace,
+                    Some("other-workspace"),
+                    None,
+                    "other workspace memory",
+                ),
+                1_000,
+            )
+            .map_err(std::io::Error::other)?;
+        memory
+            .remember(
+                entry(
+                    "m4",
+                    MemoryScope::Global,
+                    None,
+                    None,
+                    "global memory content",
+                ),
+                1_000,
+            )
+            .map_err(std::io::Error::other)?;
+        let archive = build_archive(
+            &source,
+            session,
+            RedactionPolicy {
+                redact_secrets: true,
+                include_attachments: false,
+            },
+            1_700_000_002_000,
+        )?;
+        assert_eq!(archive.memory.len(), 2);
+        assert!(
+            archive
+                .memory
+                .iter()
+                .all(|item| item.id != "m3" && item.id != "m4")
+        );
+        let plain = ArchiveFile::plain(archive.clone())?;
+        let bytes = plain.to_bytes()?;
+        let opened = ArchiveFile::from_bytes(&bytes)?.open(None)?;
+        assert_eq!(opened.memory, archive.memory);
+
+        let target = scratch("memory-target")?;
+        MemoryService::new(&target)
+            .configure(true, None)
+            .map_err(std::io::Error::other)?;
+        let summary = import_archive(&target, &archive)?;
+        assert_eq!(summary.memory_imported, 2);
+        assert_eq!(summary.memory_skipped, 0);
+        let target_workspace = target.display().to_string();
+        let hits = MemoryService::new(&target)
+            .retrieve("memory", &target_workspace, session, 2_000)
+            .map_err(std::io::Error::other)?;
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.entry.workspace.as_deref() == Some(target_workspace.as_str()))
+        );
+        let other_hits = MemoryService::new(&target)
+            .retrieve("memory", "other-workspace", "s2", 2_000)
+            .map_err(std::io::Error::other)?;
+        assert_eq!(other_hits.len(), 0);
+
+        let source2 = scratch("memory-disabled-source")?;
+        fixture_session(&source2, session, "disabled target source")?;
+        let source2_workspace = source2.display().to_string();
+        let memory2 = MemoryService::new(&source2);
+        memory2
+            .configure(true, None)
+            .map_err(std::io::Error::other)?;
+        memory2
+            .remember(
+                entry(
+                    "m5",
+                    MemoryScope::Workspace,
+                    Some(&source2_workspace),
+                    None,
+                    "workspace memory disabled",
+                ),
+                1_000,
+            )
+            .map_err(std::io::Error::other)?;
+        let archive2 = build_archive(
+            &source2,
+            session,
+            RedactionPolicy {
+                redact_secrets: true,
+                include_attachments: false,
+            },
+            1_700_000_002_000,
+        )?;
+        let target2 = scratch("memory-disabled-target")?;
+        let summary2 = import_archive(&target2, &archive2)?;
+        assert_eq!(summary2.memory_imported, 0);
+        assert_eq!(summary2.memory_skipped, 1);
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(target);
+        let _ = fs::remove_dir_all(source2);
+        let _ = fs::remove_dir_all(target2);
         Ok(())
     }
 }
