@@ -75,6 +75,8 @@ pub mod selection;
 mod serve;
 mod session;
 pub mod session_archive;
+pub mod session_memory;
+mod session_memory_cli;
 pub mod skills;
 pub mod spend;
 pub mod supervise;
@@ -253,6 +255,18 @@ const VERBS: &[Verb] = &[
         summary: "export, import and inspect redacted session archives",
         later: None,
         run: Some(session_archive_verb),
+    },
+    Verb {
+        name: "search",
+        summary: "search indexed session history in this workspace",
+        later: None,
+        run: Some(search_verb),
+    },
+    Verb {
+        name: "memory",
+        summary: "manage opt-in persistent memory entries",
+        later: None,
+        run: Some(memory_verb),
     },
     Verb {
         name: "notify",
@@ -480,6 +494,14 @@ fn plugins_verb(args: &[String]) -> ExitCode {
     forwarded.push(String::from("plugins"));
     forwarded.extend(args.iter().cloned());
     extensions::main(&forwarded)
+}
+
+fn search_verb(args: &[String]) -> ExitCode {
+    session_memory_cli::search(args)
+}
+
+fn memory_verb(args: &[String]) -> ExitCode {
+    session_memory_cli::memory(args)
 }
 
 fn config_verb(args: &[String]) -> ExitCode {

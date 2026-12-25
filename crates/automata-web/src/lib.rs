@@ -81,6 +81,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use automata_cli::admin::AdminStore;
 use automata_cli::background::{BackgroundManager, TaskSpec as BackgroundTaskSpec};
 use automata_cli::delegation::{DelegationManager, SubagentSpec, WorkflowTemplate};
+use automata_cli::session_memory::{MemoryService, SearchService};
 use automata_net::notify::{
     DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
     now_ms as notify_now_ms,
@@ -92,6 +93,8 @@ use automata_proto::identity::{
     Permission as AdminPermission, Role as AdminRole, ScimUser,
 };
 use automata_provider::discovery::ModelDeclaration;
+use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
+use automata_session::search::SearchFilter;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -553,6 +556,7 @@ impl WebState {
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         snapshot
     }
 
@@ -575,6 +579,7 @@ impl WebState {
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         snapshot
     }
 
@@ -1193,6 +1198,7 @@ impl WebState {
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         snapshot
     }
@@ -1218,6 +1224,7 @@ impl WebState {
         self.attach_delegation(&mut snapshot);
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
+        self.attach_session_memory(&mut snapshot);
         let _ = self.updates.send(snapshot.clone());
         Ok(snapshot)
     }
@@ -1245,6 +1252,9 @@ impl WebState {
         }
         if kind.starts_with("admin_") {
             return self.apply_admin_action(action, surface);
+        }
+        if kind.starts_with("session_search") || kind.starts_with("memory_") {
+            return self.apply_session_memory_action(action, surface);
         }
         let intercepted_action = match kind {
             "new_session" => Some(self.intercepted_new_session_action(action, surface)?),
@@ -2273,6 +2283,9 @@ impl WebState {
         }
         if kind.starts_with("admin_") {
             return self.apply_admin_action(action, surface);
+        }
+        if kind.starts_with("session_search") || kind.starts_with("memory_") {
+            return self.apply_session_memory_action(action, surface);
         }
         if kind.starts_with("delegation_")
             || kind.starts_with("message_")
@@ -4185,6 +4198,14 @@ pub const UI_ACTIONS: &[&str] = &[
     "admin_authorize",
     "admin_break_glass_issue",
     "admin_break_glass_redeem",
+    "session_search",
+    "session_search_rebuild",
+    "memory_state",
+    "memory_configure",
+    "memory_remember",
+    "memory_retrieve",
+    "memory_clear",
+    "memory_delete",
 ];
 
 async fn health(AxumState(web): AxumState<WebState>) -> Response {
@@ -4310,6 +4331,7 @@ async fn events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Resp
                     web.attach_delegation(&mut snapshot);
                     web.attach_plugin_registry(&mut snapshot);
                     web.attach_admin(&mut snapshot);
+                    web.attach_session_memory(&mut snapshot);
                     let data = snapshot.to_string();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(data)),
@@ -5694,6 +5716,304 @@ impl WebState {
             other => Err(ActionError::new(
                 "unknown_action",
                 format!("unknown admin action {other}"),
+            )),
+        }
+    }
+
+    fn search_service(&self) -> SearchService {
+        SearchService::new(&self.registry_workspace_root())
+    }
+
+    fn memory_service(&self) -> MemoryService {
+        MemoryService::new(&self.registry_workspace_root())
+    }
+
+    fn session_search_snapshot(&self) -> Value {
+        let service = self.search_service();
+        match service.load_index() {
+            Ok(index) => json!({
+                "workspace": service.workspace(),
+                "documents": index.len(),
+            }),
+            Err(error) => json!({
+                "workspace": service.workspace(),
+                "error": error,
+            }),
+        }
+    }
+
+    fn memory_snapshot(&self) -> Value {
+        match self.memory_service().load() {
+            Ok(state) => json!(state),
+            Err(error) => json!({"state_error": error}),
+        }
+    }
+
+    fn attach_session_memory(&self, snapshot: &mut Value) {
+        snapshot["session_search"] = self.session_search_snapshot();
+        snapshot["memory"] = self.memory_snapshot();
+    }
+
+    fn session_memory_response(
+        &self,
+        surface: automata_core::Surface,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Value, ActionError> {
+        let mut snapshot = if self.daemon.is_some() {
+            self.snapshot_for_surface(surface)
+        } else {
+            let mut snapshot = self.commit();
+            self.attach_plugin_controls(&mut snapshot, surface);
+            snapshot
+        };
+        snapshot["session_search"] = self.session_search_snapshot();
+        snapshot["memory"] = self.memory_snapshot();
+        if let Some((key, value)) = extra {
+            snapshot[key] = value;
+        }
+        if self.daemon.is_some() {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn apply_session_memory_action(
+        &self,
+        action: &Value,
+        surface: automata_core::Surface,
+    ) -> Result<Value, ActionError> {
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ActionError::new("invalid_request", "action type is required"))?;
+        let now_ms = action
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(automata_plugins::automation::current_unix_ms);
+        match kind {
+            "session_search_rebuild" => {
+                let service = self.search_service();
+                let index = service.backfill().map_err(admin_action_error)?;
+                self.session_memory_response(
+                    surface,
+                    Some((
+                        "session_search_rebuilt",
+                        json!({"workspace": service.workspace(), "documents": index.len()}),
+                    )),
+                )
+            }
+            "session_search" => {
+                let query = action
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "query is required"))?;
+                let service = self.search_service();
+                let rebuild = action
+                    .get("rebuild")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let index = if rebuild || !service.index_path().is_file() {
+                    service.backfill().map_err(admin_action_error)?
+                } else {
+                    service.load_index().map_err(admin_action_error)?
+                };
+                let mut filter = SearchFilter::for_workspace(service.workspace());
+                filter.session_id = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                filter.tool = action
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                filter.status = action
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                filter.date_from_ms = action.get("from_ms").and_then(Value::as_u64);
+                filter.date_to_ms = action.get("to_ms").and_then(Value::as_u64);
+                filter.limit = action
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(20);
+                filter.include_archived = action
+                    .get("include_archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                filter.include_deleted = action
+                    .get("include_deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                filter.include_redacted = action
+                    .get("include_redacted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let hits = index.search(query, &filter);
+                self.session_memory_response(surface, Some(("session_search_hits", json!(hits))))
+            }
+            "memory_state" => {
+                let state = self.memory_service().load().map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory", json!(state))))
+            }
+            "memory_configure" => {
+                let enabled = action
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| ActionError::new("invalid_request", "enabled is required"))?;
+                let scopes = match action.get("allowed_scopes") {
+                    Some(value) => Some(
+                        serde_json::from_value::<Vec<MemoryScope>>(value.clone())
+                            .map_err(admin_action_error)?
+                            .into_iter()
+                            .collect(),
+                    ),
+                    None => None,
+                };
+                let state = self
+                    .memory_service()
+                    .configure(enabled, scopes)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory", json!(state))))
+            }
+            "memory_remember" => {
+                let id = admin_action_string(action, "id")?;
+                let text = admin_action_string(action, "text")?;
+                let scope = match action.get("scope") {
+                    Some(value) => serde_json::from_value::<MemoryScope>(value.clone())
+                        .map_err(admin_action_error)?,
+                    None => MemoryScope::Workspace,
+                };
+                let root_workspace = self.registry_workspace_root().display().to_string();
+                let workspace = action
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| root_workspace.clone());
+                let workspace_binding = match scope {
+                    MemoryScope::Global => None,
+                    MemoryScope::Session | MemoryScope::Workspace => Some(workspace.clone()),
+                };
+                let session_id = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let session_binding = match scope {
+                    MemoryScope::Session => {
+                        Some(session_id.clone().unwrap_or_else(|| String::from("web")))
+                    }
+                    _ => None,
+                };
+                let tags = action
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let provenance = if let Some(value) = action.get("provenance") {
+                    serde_json::from_value::<MemoryProvenance>(value.clone())
+                        .map_err(admin_action_error)?
+                } else {
+                    MemoryProvenance {
+                        session_id: session_id.unwrap_or_else(|| String::from("web")),
+                        seq: action.get("seq").and_then(Value::as_u64).unwrap_or(1),
+                        created_at_ms: action
+                            .get("created_at_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(now_ms),
+                        confidence: action
+                            .get("confidence")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u8::try_from(value).ok())
+                            .unwrap_or(80),
+                    }
+                };
+                let entry = MemoryEntry {
+                    id,
+                    scope,
+                    workspace: workspace_binding,
+                    session_id: session_binding,
+                    text,
+                    tags,
+                    provenance,
+                    redacted: false,
+                };
+                let changed = self
+                    .memory_service()
+                    .remember(entry, now_ms)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_changed", json!(changed))))
+            }
+            "memory_retrieve" => {
+                let query = action
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ActionError::new("invalid_request", "query is required"))?;
+                let root_workspace = self.registry_workspace_root().display().to_string();
+                let workspace = action
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&root_workspace);
+                let session = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("web");
+                let hits = self
+                    .memory_service()
+                    .retrieve(query, workspace, session, now_ms)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_matches", json!(hits))))
+            }
+            "memory_clear" => {
+                let scope_value = action
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ActionError::new("invalid_request", "scope is required"))?;
+                let scope =
+                    serde_json::from_value::<MemoryScope>(Value::String(scope_value.to_owned()))
+                        .map_err(admin_action_error)?;
+                let root_workspace = self.registry_workspace_root().display().to_string();
+                let workspace = if scope == MemoryScope::Workspace {
+                    Some(
+                        action
+                            .get("workspace")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&root_workspace),
+                    )
+                } else {
+                    action.get("workspace").and_then(Value::as_str)
+                };
+                let session = action
+                    .get("session_id")
+                    .or_else(|| action.get("session"))
+                    .and_then(Value::as_str);
+                let removed = self
+                    .memory_service()
+                    .clear(scope, workspace, session)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_removed", json!(removed))))
+            }
+            "memory_delete" => {
+                let id = admin_action_string(action, "id")?;
+                let removed = self
+                    .memory_service()
+                    .delete(&id)
+                    .map_err(admin_action_error)?;
+                self.session_memory_response(surface, Some(("memory_removed", json!(removed))))
+            }
+            other => Err(ActionError::new(
+                "unknown_action",
+                format!("unknown session/memory action {other}"),
             )),
         }
     }
@@ -8938,6 +9258,161 @@ capabilities = ["ui:block"]
             replayed
                 .err()
                 .is_some_and(|error| error.message().contains("break-glass"))
+        );
+        Ok(())
+    }
+    #[test]
+    fn web_session_search_and_memory_actions_enforce_opt_in_and_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use automata_session::search::{SearchDocument, SessionSearchIndex};
+
+        let workspace = automata_testkit::TempDir::new("web-search-memory")?;
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        lock(&web.inner).workspace_path = workspace.path().display().to_string();
+        let rt = tokio::runtime::Runtime::new()?;
+        let apply = |action: serde_json::Value| {
+            rt.block_on(web.apply_for_surface(&action, automata_core::Surface::Web))
+        };
+        let rebuilt = apply(json!({"type": "session_search_rebuild"}))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(rebuilt["session_search"]["documents"], 0);
+        let mut index = SessionSearchIndex::new();
+        index.upsert(SearchDocument {
+            workspace: workspace.path().display().to_string(),
+            session_id: String::from("s1"),
+            seq: 2,
+            timestamp_ms: 2_000,
+            kind: String::from("prompt"),
+            text: String::from("parser streaming bug"),
+            tool: None,
+            status: Some(String::from("complete")),
+            archived: false,
+            deleted: false,
+            redacted: false,
+        })?;
+        SearchService::new(workspace.path()).save_index(&index)?;
+        let searched = apply(json!({
+            "type": "session_search",
+            "query": "parser",
+            "session_id": "s1",
+            "status": "complete"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            searched["session_search_hits"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(searched["session_search_hits"][0]["seq"], 2);
+        assert_eq!(searched["session_search"]["documents"], 1);
+
+        let default_state =
+            apply(json!({"type": "memory_state"})).map_err(|error| error.message().to_owned())?;
+        assert_eq!(default_state["memory"]["policy"]["enabled"], false);
+        let disabled = apply(json!({
+            "type": "memory_remember",
+            "id": "m0",
+            "text": "should refuse",
+            "scope": "workspace"
+        }));
+        assert!(
+            disabled
+                .err()
+                .is_some_and(|error| error.message().contains("disabled"))
+        );
+        let configured = apply(json!({
+            "type": "memory_configure",
+            "enabled": true,
+            "allowed_scopes": ["session", "workspace"]
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(configured["memory"]["policy"]["enabled"], true);
+        let remembered = apply(json!({
+            "type": "memory_remember",
+            "id": "m1",
+            "text": "release retry policy",
+            "scope": "workspace",
+            "tags": ["deploy"],
+            "now_ms": 1_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(remembered["memory_changed"], true);
+        let secret = apply(json!({
+            "type": "memory_remember",
+            "id": "m2",
+            "text": "release token sk-canary-123456",
+            "scope": "workspace",
+            "now_ms": 1_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(!secret.to_string().contains("sk-canary"));
+        assert!(secret.to_string().contains("[REDACTED]"));
+        let session_entry = apply(json!({
+            "type": "memory_remember",
+            "id": "m3",
+            "text": "release session only",
+            "scope": "session",
+            "session_id": "s1",
+            "now_ms": 1_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(session_entry["memory_changed"], true);
+        let hits = apply(json!({
+            "type": "memory_retrieve",
+            "query": "release retry",
+            "session_id": "s1",
+            "now_ms": 2_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(
+            hits["memory_matches"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["entry"]["id"] == "m1"))
+        );
+        let global_disabled = apply(json!({
+            "type": "memory_remember",
+            "id": "m4",
+            "text": "global memory",
+            "scope": "global",
+            "now_ms": 1_000
+        }));
+        assert!(
+            global_disabled
+                .err()
+                .is_some_and(|error| error.message().contains("scope"))
+        );
+        let cleared = apply(json!({
+            "type": "memory_clear",
+            "scope": "workspace"
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(cleared["memory_removed"], 2);
+        let remaining = apply(json!({
+            "type": "memory_retrieve",
+            "query": "release",
+            "session_id": "s1",
+            "now_ms": 2_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert!(
+            remaining["memory_matches"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item["entry"]["id"] != "m1"))
+        );
+        let deleted = apply(json!({"type": "memory_delete", "id": "m3"}))
+            .map_err(|error| error.message().to_owned())?;
+        assert_eq!(deleted["memory_removed"], true);
+        apply(json!({"type": "memory_configure", "enabled": false}))
+            .map_err(|error| error.message().to_owned())?;
+        let disabled_hits = apply(json!({
+            "type": "memory_retrieve",
+            "query": "release",
+            "session_id": "s1",
+            "now_ms": 2_000
+        }))
+        .map_err(|error| error.message().to_owned())?;
+        assert_eq!(
+            disabled_hits["memory_matches"].as_array().map(Vec::len),
+            Some(0)
         );
         Ok(())
     }
