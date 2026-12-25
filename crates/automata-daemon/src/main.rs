@@ -27,6 +27,7 @@ mod credentials;
 mod dossier;
 mod event_log;
 mod finish;
+mod generation;
 mod graph;
 mod groups;
 mod key_presence;

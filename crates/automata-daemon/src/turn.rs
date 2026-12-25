@@ -155,6 +155,7 @@ use crate::ask::{
 };
 
 use crate::event_log::{DurablePublisher, SessionEventLogs};
+use crate::generation::{GenerationManager, ProviderLease, ReloadReport};
 use crate::permission_ask::{PermissionHub, WaitOutcome};
 
 use crate::groups::{
@@ -517,6 +518,7 @@ pub struct PythonKernelLauncher {
     runtime: Option<PathBuf>,
     workspace: Option<Workspace>,
     layers: Option<Layers>,
+    generations: Option<Arc<GenerationManager>>,
     skill_layers: SkillLayers,
     /// A launcher named by the caller, for a test or an embedding host. The
     /// production daemon leaves it `None` and takes the one search every
@@ -833,6 +835,7 @@ impl PythonKernelLauncher {
             runtime,
             workspace: None,
             layers: None,
+            generations: None,
             skill_layers,
             launcher: None,
             overlay_root: None,
@@ -874,6 +877,13 @@ impl PythonKernelLauncher {
     #[must_use]
     pub fn with_layers(mut self, layers: Layers) -> Self {
         self.layers = Some(layers);
+        self
+    }
+
+    /// Use the generationed reload pipeline for permissions and providers.
+    #[must_use]
+    pub fn with_generations(mut self, generations: Arc<GenerationManager>) -> Self {
+        self.generations = Some(generations);
         self
     }
 
@@ -1267,6 +1277,15 @@ impl PythonKernelLauncher {
             return Workspace::open(&self.root)
                 .map_err(|refusal| LaunchError::new(ErrorCode::PathInvalid, refusal.to_string()));
         };
+        if let Some(generations) = &self.generations {
+            let mut workspace = Workspace::open(&self.root)
+                .map_err(|refusal| LaunchError::new(ErrorCode::PathInvalid, refusal.to_string()))?;
+            let manager = Arc::clone(generations);
+            workspace = workspace.with_dynamic_policies(Arc::new(move || manager.policies()));
+            workspace =
+                workspace.with_network_allow(generations.resolved().config().network.allow.clone());
+            return Ok(workspace);
+        }
         permission_workspace(&self.root, layers)
     }
 }
@@ -2293,6 +2312,8 @@ pub struct Registry {
     /// embeddings; `serve` installs the shared cache so an invalid reload keeps
     /// serving the last accepted configuration while diagnostics are published.
     config_cache: Option<Arc<std::sync::Mutex<Option<Resolved>>>>,
+    /// Generationed reload pipeline shared with the watcher and launcher.
+    generations: Option<Arc<GenerationManager>>,
     /// The workflow questions, shared with the host that waits on them.
     ///
     /// The record and the fold are `automata-questions`'; this is the one map a
@@ -2699,6 +2720,7 @@ impl Registry {
             trust_window: Mutex::new(TrustWindow::default()),
             layers,
             config_cache: None,
+            generations: None,
             questions: Arc::new(crate::workflow_host::Questions::new()),
             asks: Arc::new(AskHub::new()),
             ask_policy: AskPolicy::Wait,
@@ -2763,6 +2785,13 @@ impl Registry {
     #[must_use]
     pub fn with_config_cache(mut self, cache: Arc<std::sync::Mutex<Option<Resolved>>>) -> Self {
         self.config_cache = Some(cache);
+        self
+    }
+
+    /// Share the generationed reload pipeline.
+    #[must_use]
+    pub fn with_generations(mut self, generations: Arc<GenerationManager>) -> Self {
+        self.generations = Some(generations);
         self
     }
 
@@ -2972,6 +3001,9 @@ impl Registry {
     /// Whether a provider is admitted, which is what a prompt checks first.
     #[must_use]
     pub fn has_provider(&self) -> bool {
+        if let Some(generations) = &self.generations {
+            return generations.snapshot().provider.is_some();
+        }
         self.provider.is_some()
     }
 
@@ -2982,8 +3014,35 @@ impl Registry {
     /// default `"default"` refuses every call with `provider.unknown_model`
     /// naming a model nobody configured.
     #[must_use]
-    pub fn model(&self) -> &str {
-        &self.model
+    pub fn model(&self) -> String {
+        self.current_model()
+    }
+
+    fn current_model(&self) -> String {
+        if let Some(generations) = &self.generations
+            && let Some(provider) = &generations.snapshot().provider
+        {
+            return provider.metadata().model.clone();
+        }
+        self.model.clone()
+    }
+
+    fn current_provider(&self) -> Option<Arc<dyn Provider + Send + Sync>> {
+        if let Some(generations) = &self.generations {
+            return generations.acquire_provider().map(|lease| lease.provider());
+        }
+        self.provider.clone()
+    }
+
+    fn current_provider_lease(
+        &self,
+    ) -> Option<(Arc<dyn Provider + Send + Sync>, Option<ProviderLease>)> {
+        if let Some(generations) = &self.generations {
+            return generations
+                .acquire_provider()
+                .map(|lease| (lease.provider(), Some(lease)));
+        }
+        self.provider.clone().map(|provider| (provider, None))
     }
 
     /// Answer the workspace graph query the TUI draws.
@@ -3368,6 +3427,9 @@ impl Registry {
     }
 
     fn resolved(&self) -> Result<Resolved, Refusal> {
+        if let Some(generations) = &self.generations {
+            return Ok(generations.resolved());
+        }
         if let Some(cache) = &self.config_cache {
             let guard = cache
                 .lock()
@@ -3396,7 +3458,8 @@ impl Registry {
     /// here, so no reason is recorded and the spend view says "not recorded".
     fn bill_run(&self, who: Attribution) {
         self.install_prices();
-        self.ledger.route(who, self.model.clone(), None, None, None);
+        self.ledger
+            .route(who, self.current_model(), None, None, None);
     }
 
     /// The persistent kernel supervisor for one session.
@@ -4422,7 +4485,9 @@ impl Backend for Registry {
             allow_ask,
         ) = prompt_identity(&self.sessions, params.session)?;
         let resolved = self.resolved()?;
-        let selected_model = session_model.clone().unwrap_or_else(|| self.model.clone());
+        let selected_model = session_model
+            .clone()
+            .unwrap_or_else(|| self.current_model());
         if !resolved.config().managed.allows_model(&selected_model) {
             return Err(Refusal::permission_denied(
                 "model.call",
@@ -4441,9 +4506,8 @@ impl Backend for Registry {
         if let Some(layers) = self.launcher.skill_layers() {
             lock(&skills).reload(layers);
         }
-        let provider = self
-            .provider
-            .clone()
+        let (provider, provider_lease) = self
+            .current_provider_lease()
             .ok_or_else(Refusal::provider_not_admitted)?;
         let attachment_store = self.attachments_for(params.session).ok();
         if has_prompt_images_with(&params.text, |id| {
@@ -4452,7 +4516,9 @@ impl Backend for Registry {
                 .and_then(|store| store.metadata(id).ok())
                 .map(|record| record.mime)
         }) {
-            let model_name = session_model.clone().unwrap_or_else(|| self.model.clone());
+            let model_name = session_model
+                .clone()
+                .unwrap_or_else(|| self.current_model());
             let capability = provider.capabilities(&model_name).map_err(|error| {
                 Refusal::invalid_params(format!(
                     "cannot check image input support for model {model_name}: {error}"
@@ -4520,7 +4586,7 @@ impl Backend for Registry {
             run,
             Arc::clone(&self.clock),
         ));
-        let model_name = session_model.unwrap_or_else(|| self.model.clone());
+        let model_name = session_model.unwrap_or_else(|| self.current_model());
         let title_claimed = {
             let mut sessions = lock(&self.sessions);
             sessions.get_mut(&params.session).is_some_and(|row| {
@@ -4625,6 +4691,7 @@ impl Backend for Registry {
         control.reset_stop();
         let input = RunInput {
             provider,
+            provider_lease,
             ledger: Arc::clone(&self.ledger),
             clock: Arc::clone(&self.clock),
             launcher: Arc::clone(&self.launcher),
@@ -4699,7 +4766,7 @@ impl Backend for Registry {
         let current = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone())
-            .unwrap_or_else(|| self.model.clone());
+            .unwrap_or_else(|| self.current_model());
         let lookup = |name: &str| -> Option<(String, automata_config::ModelRoute)> {
             routing
                 .models
@@ -4757,7 +4824,7 @@ impl Backend for Registry {
         let selected = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone())
-            .unwrap_or_else(|| self.model.clone());
+            .unwrap_or_else(|| self.current_model());
         let route = lookup(&selected);
         let provider = route.as_ref().and_then(|(_, route)| route.provider.clone());
         let offered = routing
@@ -5054,7 +5121,7 @@ impl Backend for Registry {
         let session_model = lock(&self.sessions)
             .get(&params.session)
             .and_then(|row| row.model.clone());
-        let model = session_model.unwrap_or_else(|| self.model.clone());
+        let model = session_model.unwrap_or_else(|| self.current_model());
         let resolved = self.resolved()?;
         let config = resolved.config();
         let routing = &config.routing;
@@ -6541,13 +6608,48 @@ impl Backend for Registry {
                 params.hash.as_deref(),
             )
             .map_err(|error| write_refusal(&error))?;
-        let resolved =
-            resolve(&self.layers).map_err(|error| Refusal::invalid_params(error.to_string()))?;
-        if let Some(cache) = &self.config_cache {
-            *cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
-        }
+        let resolved = if let Some(generations) = &self.generations {
+            match generations.reload(false) {
+                ReloadReport::Updated { snapshot, .. } => {
+                    if let Some(cache) = &self.config_cache {
+                        *cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(snapshot.resolved.clone());
+                    }
+                    snapshot.resolved.clone()
+                }
+                ReloadReport::Unchanged { .. } => {
+                    let resolved = generations.resolved();
+                    if let Some(cache) = &self.config_cache {
+                        *cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(resolved.clone());
+                    }
+                    resolved
+                }
+                ReloadReport::Rejected { diagnostic } => {
+                    return Err(Refusal::invalid_params(format!(
+                        "config.set stage rejected by {} at file {:?} key {:?}: {}; generation {} remains in force",
+                        diagnostic.component,
+                        diagnostic.file,
+                        diagnostic.key,
+                        diagnostic.message,
+                        diagnostic.generation
+                    )));
+                }
+            }
+        } else {
+            let resolved = resolve(&self.layers)
+                .map_err(|error| Refusal::invalid_params(error.to_string()))?;
+            if let Some(cache) = &self.config_cache {
+                *cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+            }
+            resolved
+        };
         let explanation = resolved
             .explain(&params.key)
             .map_err(|error| Refusal::invalid_params(error.to_string()))?;
@@ -6795,6 +6897,17 @@ impl Backend for Registry {
             &refused_artifacts,
             now,
         )?;
+        if !params.answers.is_empty()
+            && let Some(generations) = &self.generations
+        {
+            let _ = generations.reload(false);
+            if let Some(cache) = &self.config_cache {
+                *cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(generations.resolved());
+            }
+        }
 
         let (verdicts, pending, expired, expires_in_ms) =
             Self::trust_state(&gate, &mut window, answerable, span, now);
@@ -6838,10 +6951,10 @@ impl Backend for Registry {
                 .with_run(params.session, run)
                 .with_envs(self.workflow_env.clone())
                 .with_model(
-                    self.provider.clone(),
+                    self.current_provider(),
                     Arc::clone(&self.ledger),
                     Arc::clone(&self.clock),
-                    self.model.clone(),
+                    self.current_model(),
                     self.reserve,
                     self.limits,
                 )
@@ -7107,9 +7220,13 @@ impl Backend for Registry {
         // `[permissions]` table the launcher hands a run. A decision computed
         // here instead would be a second resolver, and the first time the two
         // disagreed a person would be told a rule that did not refuse them.
-        let resolved = self.resolved()?;
-        let policies = crate::permissions::policies(&resolved, &self.layers)
-            .map_err(|error| Refusal::invalid_params(error.to_string()))?;
+        let policies = if let Some(generations) = &self.generations {
+            generations.policies()
+        } else {
+            let resolved = self.resolved()?;
+            crate::permissions::policies(&resolved, &self.layers)
+                .map_err(|error| Refusal::invalid_params(error.to_string()))?
+        };
         let mut broker =
             Broker::new(&self.root).map_err(|error| Refusal::internal(error.to_string()))?;
         for policy in policies {
@@ -8169,6 +8286,7 @@ fn wake_message(batch: &Batch) -> String {
 /// Everything one run thread owns.
 struct RunInput {
     provider: Arc<dyn Provider + Send + Sync>,
+    provider_lease: Option<ProviderLease>,
     ledger: Arc<Ledger>,
     clock: Arc<dyn Clock + Send + Sync>,
     launcher: Arc<dyn KernelLauncher>,
@@ -15880,6 +15998,7 @@ refused";
         ));
         Ok(RunInput {
             provider: scripted(Vec::new()).provider,
+            provider_lease: None,
             ledger: default_ledger(),
             clock: Arc::new(automata_agent::SystemClock),
             launcher: Arc::clone(&launcher),
