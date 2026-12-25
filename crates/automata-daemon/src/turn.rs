@@ -168,9 +168,6 @@ pub const REPL: &str = "repl";
 /// Show user-facing content; one call is one rendered block.
 pub const SAY: &str = "say";
 
-/// Re-execute an earlier cell's source as a new execution.
-pub const RREPL: &str = "rrepl";
-
 /// What the model reads about `repl` on every request.
 ///
 /// One line, and the rule in miniature: batching, the digest, and a `bash()`
@@ -183,8 +180,6 @@ const REPL_DESCRIPTION: &str = "run Python in the session's kernel; one cell is 
                                  ai.capability.list() names the catalog";
 
 const SAY_DESCRIPTION: &str = "show content to the user; kind is markdown, math or diagram";
-
-const RREPL_DESCRIPTION: &str = "run the source of earlier cell i again as a new execution";
 
 /// The hand-written prompt for the daemon's `skills` namespace.
 const SKILLS_PROMPT: &str = r#"### ai.skills
@@ -10124,6 +10119,19 @@ impl PermissionAsker for DaemonPermissionAsker {
 /// Every parameter carries a description: a schema error returns the tool's
 /// definition, so a model that guessed an argument name reads the accepted
 /// shape in the error itself.
+/// Typed refusal for a retired legacy tool name, pointing at its replacement.
+fn legacy_tool_removed(name: &str) -> Option<automata_agent::ToolError> {
+    if name == "rrepl" {
+        return Some(automata_agent::ToolError::Refused {
+            code: ErrorCode::ToolRemoved,
+            message: String::from(
+                "tool.removed: 'rrepl' was removed; use terminal_run or automata.terminal.run with a terminal id instead",
+            ),
+        });
+    }
+    None
+}
+
 fn run_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(REPL, REPL_DESCRIPTION).with_parameters(serde_json::json!({
@@ -10149,18 +10157,6 @@ fn run_tool_definitions() -> Vec<ToolDefinition> {
                 "title": {"type": "string", "description": "an optional heading for the block"}
             },
             "required": ["kind", "text"],
-            "additionalProperties": false,
-        })),
-        ToolDefinition::new(RREPL, RREPL_DESCRIPTION).with_parameters(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "i": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "the zero-based index of the earlier cell to run again",
-                }
-            },
-            "required": ["i"],
             "additionalProperties": false,
         })),
     ]
@@ -10498,6 +10494,10 @@ impl automata_agent::Tools for RunTools {
         }
         let name = request.name();
         let raw = request.call().arguments.as_str();
+        if let Some(error) = legacy_tool_removed(name) {
+            self.note(request.call_id(), name, raw, false, &summary_of(&error));
+            return Err(error);
+        }
         match name {
             SAY => self.call_say(request, raw),
             REPL => {
@@ -10511,28 +10511,6 @@ impl automata_agent::Tools for RunTools {
                 let index = self.cells.borrow().len();
                 self.cells.borrow_mut().push(code.clone());
                 self.call_cell(request, REPL, &code, None, index)
-            }
-            RREPL => {
-                let target = match rerun_index(raw) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        self.note(request.call_id(), name, raw, false, &summary_of(&error));
-                        return Err(error);
-                    }
-                };
-                let code = match self.cells.borrow().get(target).cloned() {
-                    Some(code) => code,
-                    None => {
-                        let error = automata_agent::ToolError::Schema {
-                            detail: format!("`$.i`: no executed cell {target}"),
-                        };
-                        self.note(request.call_id(), name, raw, false, &summary_of(&error));
-                        return Err(error);
-                    }
-                };
-                let index = self.cells.borrow().len();
-                self.cells.borrow_mut().push(code.clone());
-                self.call_cell(request, RREPL, &code, Some(target), index)
             }
             _ => Err(automata_agent::ToolError::Unknown {
                 name: name.to_owned(),
@@ -11844,24 +11822,6 @@ fn code_of(raw: &str) -> Result<String, automata_agent::ToolError> {
         })
 }
 
-/// The earlier cell index in an `rrepl` call's arguments.
-fn rerun_index(raw: &str) -> Result<usize, automata_agent::ToolError> {
-    let arguments: Value =
-        serde_json::from_str(raw).map_err(|error| automata_agent::ToolError::Schema {
-            detail: format!("the arguments are not JSON: {error}"),
-        })?;
-    let index = arguments
-        .get("i")
-        .and_then(Value::as_i64)
-        .filter(|index| *index >= 0)
-        .ok_or_else(|| automata_agent::ToolError::Schema {
-            detail: String::from("`$.i`: expected a non-negative integer cell index"),
-        })?;
-    usize::try_from(index).map_err(|_| automata_agent::ToolError::Schema {
-        detail: String::from("`$.i`: cell index does not fit this platform"),
-    })
-}
-
 /// A one-line digest of the code, for the event log.
 fn digest_arguments(code: &str) -> String {
     clip_one_line(code, 120)
@@ -12513,6 +12473,21 @@ name = "on_success"
     /// The schema travels in the request's tool list; a description that
     /// restated it would pay the schema tax twice and grow with the capability
     /// surface (`SPEC.md` section 6 mechanisms 1 and 2).
+    #[test]
+    fn removed_legacy_tools_return_typed_migration_errors() {
+        assert!(
+            run_tool_definitions()
+                .iter()
+                .all(|definition| definition.name != "rrepl"),
+            "rrepl must not be advertised to the model"
+        );
+        let error = legacy_tool_removed("rrepl").expect("rrepl removal error");
+        assert_eq!(error.code(), ErrorCode::ToolRemoved);
+        assert!(error.message().contains("automata.terminal.run"));
+        assert!(error.message().contains("terminal_run"));
+        assert!(legacy_tool_removed("repl").is_none());
+    }
+
     #[test]
     fn the_repl_description_is_one_line_and_does_not_restate_the_schema() {
         const CHARS: usize = 220;

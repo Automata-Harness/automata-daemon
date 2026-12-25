@@ -1240,7 +1240,7 @@ impl DaemonRuntime {
                 "tool_call.started" => {
                     let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
                     session.delta_block = None;
-                    if tool == "repl" || tool == "rerun" || tool == "rrepl" {
+                    if tool == "repl" || tool == "rerun" {
                         let n = session.cells;
                         let call = data
                             .get("call")
