@@ -3352,13 +3352,15 @@ impl State {
                 "type": "cell", "id": "cell-main-0", "n": 0, "run_id": "main-run-1",
                 "terminal_id": "main", "purpose": "primary python", "state": "ok",
                 "code": "print('main ready')\n21 * 2", "stdout": "\u{1b}[31mmain ready\u{1b}[0m\n",
-                "result": "42", "annotations": []
+                "result": "42", "annotations": [],
+                "tools_executed": ["automata.terminal.run"]
             }),
             json!({
                 "type": "cell", "id": "cell-main-1", "n": 1, "run_id": "main-run-2",
                 "terminal_id": "main", "purpose": "primary python", "state": "ok",
                 "code": "automata.fs.edit('note.py', 'old', 'new')", "stdout": "",
                 "result": "edited note.py", "annotations": [],
+                "tools_executed": ["automata.terminal.run", "automata.fs.edit", "automata.knowledge.refresh"],
                 "semantic_cells": [
                     {"cell": "diff", "path": "note.py", "summary": "Edited note.py",
                      "diff": "--- a/note.py\n+++ b/note.py\n@@ -1 +1 @@\n-old\n+new\n"},
@@ -3373,19 +3375,22 @@ impl State {
                 "type": "cell", "id": "cell-worker-0", "n": 2, "run_id": "worker-run-1",
                 "terminal_id": "worker", "purpose": "worker build", "state": "running",
                 "terminal_state": "running", "code": "print('live line')",
-                "stdout": "live line\n", "result": "", "annotations": []
+                "stdout": "live line\n", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.run", "automata.knowledge.search"]
             }),
             json!({
                 "type": "cell", "id": "cell-build-0", "n": 3, "run_id": "build-run-1",
                 "terminal_id": "build", "purpose": "build program", "terminal_kind": "program",
                 "state": "ok", "terminal_state": "exited", "code": "printf 'built\\n'",
-                "stdout": "built\n", "result": "", "annotations": []
+                "stdout": "built\n", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.start", "automata.terminal.status"]
             }),
             json!({
                 "type": "cell", "id": "cell-retired-0", "n": 4, "run_id": "retired-run-1",
                 "terminal_id": "retired", "purpose": "retired terminal", "state": "cancelled",
                 "terminal_state": "terminated", "code": "while True: pass",
-                "stdout": "", "result": "", "annotations": []
+                "stdout": "", "result": "", "annotations": [],
+                "tools_executed": ["automata.terminal.run", "automata.todo.block_item"]
             }),
         ];
         state

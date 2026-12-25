@@ -1843,6 +1843,12 @@ await test('terminal view renders semantic cells, safe text and owner controls',
     await page.getByTestId('terminal-' + id).waitFor();
   }
   assert((await page.getByTestId('terminal-state-main').innerText()) === 'idle', 'main idle');
+  const mainTools = await page.getByTestId('terminal-tools-main').innerText();
+  assert(mainTools.includes('automata.terminal.run') && mainTools.includes('automata.fs.edit'), 'main REPL-Tools ' + mainTools);
+  const workerTools = await page.getByTestId('terminal-tools-worker').innerText();
+  assert(workerTools.includes('automata.knowledge.search'), 'worker REPL-Tools ' + workerTools);
+  const buildTools = await page.getByTestId('terminal-tools-build').innerText();
+  assert(buildTools.includes('automata.terminal.start'), 'build REPL-Tools ' + buildTools);
   assert((await page.getByTestId('terminal-state-worker').innerText()) === 'running', 'worker running');
   assert((await page.getByTestId('terminal-state-build').innerText()) === 'exited', 'build exited');
   assert((await page.getByTestId('terminal-state-retired').innerText()) === 'terminated', 'retired terminated');

@@ -2596,6 +2596,9 @@ kbd {
 .terminal-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
 .terminal-id { font-weight: 700; }
 .terminal-purpose, .terminal-unread { color: var(--muted); }
+.terminal-tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; margin: 4px 0 6px; font-size: 11px; color: var(--muted); }
+.terminal-tools-label { text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); font-weight: 700; }
+.terminal-tools-list { font-family: var(--font-mono); color: var(--text); overflow-wrap: anywhere; }
 .terminal-state { padding: 1px 6px; border-radius: var(--radius-chrome); background: var(--surface-raised); }
 .terminal-panel.terminal-idle .terminal-state { color: var(--muted); }
 .terminal-panel.terminal-running .terminal-state { color: var(--accent); }

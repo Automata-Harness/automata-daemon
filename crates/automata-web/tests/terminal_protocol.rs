@@ -14,13 +14,14 @@ fn transcript() -> Vec<Value> {
             "type": "cell", "id": "cell-0", "n": 0, "run_id": "main-run-1",
             "terminal_id": "main", "purpose": "primary python", "state": "ok",
             "code": "print('main')\n21 * 2", "stdout": "main\n", "result": "42",
-            "annotations": []
+            "annotations": [], "tools_executed": ["automata.terminal.run"]
         }),
         json!({
             "type": "cell", "id": "cell-1", "n": 1, "run_id": "main-run-2",
             "terminal_id": "main", "purpose": "primary python", "state": "ok",
             "code": "automata.fs.edit('note.py', 'old', 'new')", "stdout": "",
             "result": "edited", "annotations": [],
+            "tools_executed": ["automata.terminal.run", "automata.fs.edit", "automata.knowledge.refresh"],
             "semantic_cells": [
                 {"cell": "diff", "path": "note.py", "summary": "Edited note.py", "diff": "-old\n+new\n"},
                 {"cell": "table", "columns": ["file", "result"], "rows": [["note.py", "ok"]]},
@@ -31,13 +32,15 @@ fn transcript() -> Vec<Value> {
             "type": "cell", "id": "cell-2", "n": 2, "run_id": "worker-run-1",
             "terminal_id": "worker", "purpose": "worker build", "state": "running",
             "terminal_state": "running", "code": "print('live')",
-            "stdout": "live line\n", "result": "", "annotations": []
+            "stdout": "live line\n", "result": "", "annotations": [],
+            "tools_executed": ["automata.terminal.run", "automata.knowledge.search"]
         }),
         json!({
             "type": "cell", "id": "cell-3", "n": 3, "run_id": "build-run-1",
             "terminal_id": "build", "purpose": "build program", "terminal_kind": "program",
             "state": "ok", "terminal_state": "exited", "code": "true",
-            "stdout": "", "result": "", "annotations": []
+            "stdout": "", "result": "", "annotations": [],
+            "tools_executed": ["automata.terminal.start", "automata.terminal.status"]
         }),
     ]
 }
@@ -52,6 +55,14 @@ fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown()
         .expect("main terminal");
     assert_eq!(main["purpose"], "primary python");
     assert_eq!(main["state"], "idle");
+    assert_eq!(
+        main["tools_executed"],
+        json!([
+            "automata.terminal.run",
+            "automata.fs.edit",
+            "automata.knowledge.refresh"
+        ])
+    );
     let events = main["events"].as_array().expect("events");
     let kinds: Vec<&str> = events
         .iter()
@@ -86,6 +97,10 @@ fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown()
         .expect("build terminal");
     assert_eq!(build["state"], "exited");
     assert_eq!(build["kind"], "program");
+    assert_eq!(
+        build["tools_executed"],
+        json!(["automata.terminal.start", "automata.terminal.status"])
+    );
     let snapshot = terminal_snapshot("chat", "chat", false, 4000, &terminals, &deltas);
     assert_eq!(snapshot["schema"], TERMINAL_SNAPSHOT_SCHEMA);
     assert_eq!(snapshot["sequence"], deltas.len());
@@ -137,6 +152,16 @@ fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
         .collect();
     assert!(ids.contains(&"main"));
     assert!(ids.contains(&"worker"));
+    let main = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == "main")
+        .expect("main terminal");
+    assert!(
+        main["tools_executed"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "automata.fs.edit")),
+        "{main}"
+    );
     assert_eq!(
         owner["terminal_snapshot"]["schema"],
         TERMINAL_SNAPSHOT_SCHEMA

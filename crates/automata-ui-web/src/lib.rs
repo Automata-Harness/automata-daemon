@@ -3833,6 +3833,61 @@ const MAX_RENDERED_TERMINAL_EVENTS: usize = 512;
 const MAX_RENDERED_REPLAY_EVENTS: usize = 64;
 const MAX_RENDERED_REPLAY_RUNS: usize = 64;
 
+fn terminal_tools_executed(terminal: &Value) -> Vec<String> {
+    let mut tools: Vec<String> = Vec::new();
+    if let Some(items) = terminal.get("tools_executed").and_then(Value::as_array) {
+        for item in items {
+            if let Some(name) = item.as_str() {
+                let name = sanitize_display_text(name.trim(), 96);
+                if !name.is_empty() && !tools.contains(&name) && tools.len() < 32 {
+                    tools.push(name);
+                }
+            }
+        }
+    }
+    for event in terminal
+        .get("events")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if matches!(
+            event.get("kind").and_then(Value::as_str),
+            Some("tool_called" | "tool_executed")
+        ) && let Some(name) = event
+            .get("payload")
+            .and_then(|payload| payload.get("tool"))
+            .and_then(Value::as_str)
+        {
+            let name = sanitize_display_text(name.trim(), 96);
+            if !name.is_empty() && !tools.contains(&name) && tools.len() < 32 {
+                tools.push(name);
+            }
+        }
+    }
+    tools
+}
+
+fn terminal_tools_html(terminal: &Value, safe_id: &str) -> String {
+    let tools = terminal_tools_executed(terminal);
+    let mut text = if tools.is_empty() {
+        String::from("none")
+    } else {
+        tools
+            .iter()
+            .take(16)
+            .map(|tool| escape_html(tool))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if tools.len() > 16 {
+        text.push_str(&format!(" (+{} more)", tools.len().saturating_sub(16)));
+    }
+    format!(
+        r#"<div class="terminal-tools" data-testid="terminal-tools-{safe_id}"><span class="terminal-tools-label">REPL-Tools</span><span class="terminal-tools-list">{text}</span></div>"#
+    )
+}
+
 fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
     let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
     let safe_id = escape_html(id);
@@ -4086,7 +4141,9 @@ fn render_terminals(snapshot: &Snapshot) -> String {
                 r#"<span class="terminal-readonly" data-testid="terminal-readonly">read-only</span>"#,
             );
         }
-        html.push_str(r#"</header><div class="terminal-transcript">"#);
+        html.push_str("</header>");
+        html.push_str(&terminal_tools_html(terminal, &safe_id));
+        html.push_str(r#"<div class="terminal-transcript">"#);
         if let Some(events) = terminal.get("events").and_then(Value::as_array) {
             let start = if events.len() > MAX_RENDERED_TERMINAL_EVENTS {
                 let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
@@ -6059,6 +6116,7 @@ mod tests {
                 {
                     "id": "main", "purpose": "primary python", "state": "idle",
                     "read_only": false, "unread": 2,
+                    "tools_executed": ["automata.terminal.run", "automata.fs.edit", "automata.knowledge.refresh"],
                     "events": [
                         {"kind": "run_started", "payload": {"run_id": "main-run-1", "text": "print('x')"}},
                         {"kind": "output_delta", "payload": {"text": "x\n"}},
@@ -6071,6 +6129,7 @@ mod tests {
                 {
                     "id": "worker", "purpose": "worker build", "state": "running",
                     "read_only": false, "unread": 0,
+                    "tools_executed": ["automata.terminal.run", "automata.knowledge.search"],
                     "events": [{"kind": "mystery_event", "payload": {"text": "unknown payload"}}]
                 }
             ]
@@ -6090,6 +6149,16 @@ mod tests {
         assert!(!html.contains("http://evil"), "{html}");
         assert!(html.contains("unknown payload"), "{html}");
         assert!(html.contains("terminal-run-main"), "{html}");
+        assert!(
+            html.contains(r#"data-testid="terminal-tools-main""#),
+            "{html}"
+        );
+        assert!(html.contains("automata.fs.edit"), "{html}");
+        assert!(
+            html.contains(r#"data-testid="terminal-tools-worker""#),
+            "{html}"
+        );
+        assert!(html.contains("automata.knowledge.search"), "{html}");
         let mut observer = snapshot;
         observer.read_only = true;
         let observer_html = super::render_terminals(&observer);
@@ -6273,6 +6342,7 @@ mod tests {
                 {
                     "id": "main", "purpose": "primary python", "state": "running",
                     "read_only": false, "unread": 1,
+                    "tools_executed": ["automata.terminal.run", "automata.fs.edit"],
                     "events": [
                         {"kind": "run_started", "payload": {"run_id": "main-run-1", "text": "print('x')"}},
                         {"kind": "output_delta", "payload": {"text": "x\n"}},
@@ -6287,6 +6357,7 @@ mod tests {
         let owner = super::render_terminals(&snapshot);
         let repeat = super::render_terminals(&snapshot);
         assert_eq!(owner, repeat, "owner DOM snapshot deterministic");
+        assert!(owner.contains("terminal-tools"), "{owner}");
         for class in [
             "terminal-view",
             "terminal-panel terminal-running",
@@ -6325,6 +6396,7 @@ mod tests {
                 {
                     "id": "main", "purpose": "primary python", "state": "idle",
                     "read_only": false, "unread": 2,
+                    "tools_executed": ["automata.terminal.run", "automata.fs.edit"],
                     "events": [
                         {"seq": 1, "cursor": "c0:1", "run_id": "main-run-1", "kind": "run_started", "payload": {"run_id": "main-run-1", "text": "print('a')", "state": "ok", "cell_index": 0, "generation": "gen-a"}},
                         {"seq": 2, "cursor": "c0:2", "run_id": "main-run-1", "kind": "output_delta", "payload": {"text": "a\\n", "generation": "gen-a"}},
@@ -6348,6 +6420,8 @@ mod tests {
             r##"href="#terminal-main""##,
             r#"aria-label="main: primary python, idle, 2 unread""#,
             r#"data-testid="terminal-tab-worker""#,
+            r#"data-testid="terminal-tools-main""#,
+            "automata.fs.edit",
             r#"data-testid="replay-journal""#,
             r#"data-testid="replay-run-main-run-1""#,
             r#"data-testid="replay-review-main-run-1""#,

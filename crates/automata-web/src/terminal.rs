@@ -257,6 +257,7 @@ struct TerminalBuilder {
     seq: u64,
     runs: Vec<Value>,
     events: Vec<Value>,
+    tools_executed: Vec<String>,
 }
 
 impl TerminalBuilder {
@@ -271,6 +272,24 @@ impl TerminalBuilder {
             seq: 0,
             runs: Vec::new(),
             events: Vec::new(),
+            tools_executed: Vec::new(),
+        }
+    }
+
+    fn record_tools(&mut self, block: &Value) {
+        let Some(items) = block.get("tools_executed").and_then(Value::as_array) else {
+            return;
+        };
+        for item in items {
+            let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if self.tools_executed.len() >= 64 {
+                break;
+            }
+            if !self.tools_executed.iter().any(|existing| existing == name) {
+                self.tools_executed.push(name.to_owned());
+            }
         }
     }
 
@@ -316,6 +335,7 @@ impl TerminalBuilder {
             "program": Value::Null,
             "events": self.events,
             "runs": self.runs,
+            "tools_executed": self.tools_executed,
         })
     }
 }
@@ -352,6 +372,7 @@ pub fn project_terminals(
         if let Some(kind) = block.get("terminal_kind").and_then(Value::as_str) {
             builder.kind = kind.to_owned();
         }
+        builder.record_tools(block);
         let number = block
             .get("n")
             .and_then(Value::as_u64)
@@ -615,6 +636,7 @@ pub fn apply_terminal_delta(terminals: &mut Vec<Value>, delta: &Value) {
         "program": Value::Null,
         "events": [event.clone()],
         "runs": [],
+        "tools_executed": [],
     }));
 }
 
