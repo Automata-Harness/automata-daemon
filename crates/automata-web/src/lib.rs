@@ -1400,8 +1400,9 @@ impl WebState {
             }
             "set_style" => {
                 let style = action.get("style").and_then(Value::as_str).unwrap_or("");
-                const STYLES: [&str; 17] = [
+                const STYLES: [&str; 18] = [
                     "loom",
+                    "atrium",
                     "folio",
                     "signal",
                     "ayu-slate",
@@ -1429,6 +1430,7 @@ impl WebState {
                         "folio" => "paper",
                         "signal" => "signal",
                         "loom" => "ayu-dark",
+                        "atrium" => "catppuccin-latte",
                         other => other,
                     }
                     .to_owned();
@@ -3446,6 +3448,7 @@ impl State {
             "folio" => "paper",
             "signal" => "signal",
             "loom" => "ayu-dark",
+            "atrium" => "catppuccin-latte",
             other => other,
         }
         .to_owned();
