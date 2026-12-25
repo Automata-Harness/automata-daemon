@@ -1596,6 +1596,7 @@ impl DaemonRuntime {
                 let style = action.get("style").and_then(Value::as_str).unwrap_or("");
                 if ![
                     "loom",
+                    "nocturne",
                     "folio",
                     "signal",
                     "ayu-slate",
@@ -1624,6 +1625,7 @@ impl DaemonRuntime {
                         "folio" => "paper",
                         "signal" => "signal",
                         "loom" => "ayu-dark",
+                        "nocturne" => "rose-pine",
                         other => other,
                     }
                     .to_owned();

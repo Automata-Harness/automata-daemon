@@ -2647,3 +2647,83 @@ kbd {
 @media (pointer: coarse), (max-width: 760px) {
   .terminal-tab { min-height: 44px; }
 }
+
+/* Nocturne: plum dusk reading room; centered column, soft pills, quiet rules */
+[data-style='nocturne'] {
+  --sidebar-w: 0px;
+  --inspector-w: 0px;
+  --radius: 14px;
+  --radius-chrome: 10px;
+  --topbar-h: 58px;
+}
+[data-style='nocturne'] .sidebar,
+[data-style='nocturne'] .inspector { display: none !important; }
+[data-style='nocturne'] .workspace { grid-template-columns: minmax(0, 1fr) !important; }
+[data-style='nocturne'] .topbar {
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  padding: 0 28px;
+}
+[data-style='nocturne'] .topbar-brand {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--faint);
+}
+[data-style='nocturne'] .session-name { font-size: 15px; font-weight: 500; }
+[data-style='nocturne'] .status-pill,
+[data-style='nocturne'] .command-button,
+[data-style='nocturne'] .style-picker,
+[data-style='nocturne'] .icon-button { border-radius: 999px; }
+[data-style='nocturne'] .transcript-scroll { padding-top: 36px; }
+[data-style='nocturne'] .transcript { max-width: 760px; padding: 0 28px; gap: 30px; }
+[data-style='nocturne'] .md { font-size: 15.5px; line-height: 1.72; }
+[data-style='nocturne'] .md h1, [data-style='nocturne'] .md h2 { font-family: var(--font-serif); font-weight: 500; letter-spacing: 0; }
+[data-style='nocturne'] .block-user {
+  background: transparent;
+  border: 0;
+  border-left: 2px solid var(--accent);
+  border-radius: 0;
+  padding: 2px 0 2px 18px;
+}
+[data-style='nocturne'] .terminal-view {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 16px 18px;
+}
+[data-style='nocturne'] .terminal-tabs { gap: 8px; }
+[data-style='nocturne'] .terminal-tab {
+  border-radius: 999px;
+  background: transparent;
+  border-color: var(--border);
+  min-height: 34px;
+  padding: 5px 13px;
+}
+[data-style='nocturne'] .terminal-tab:hover { border-color: var(--accent); color: var(--accent); }
+[data-style='nocturne'] .terminal-code, [data-style='nocturne'] .terminal-output,
+[data-style='nocturne'] .terminal-diff, [data-style='nocturne'] .terminal-exception,
+[data-style='nocturne'] .terminal-unknown { border-radius: 10px; background: var(--bg); }
+[data-style='nocturne'] .cell {
+  background: color-mix(in srgb, var(--surface) 68%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+[data-style='nocturne'] .cell-head { border-bottom-color: color-mix(in srgb, var(--border) 70%, transparent); }
+[data-style='nocturne'] .cell-code { padding: 15px 18px; }
+[data-style='nocturne'] .composer-area { background: var(--bg); border-top: 0; padding: 10px 28px 16px; }
+[data-style='nocturne'] .composer {
+  max-width: 760px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: none;
+}
+[data-style='nocturne'] .send-button { border-radius: 999px; min-width: 86px; }
+[data-style='nocturne'] .composer-footer { max-width: 760px; }
+[data-style='nocturne'] .math-block { border-radius: 14px; background: var(--surface); }
+[data-style='nocturne'] .artifact-chip { border-radius: 12px; }
+[data-style='nocturne'] .ui-document { background: var(--bg); border-bottom: 1px solid var(--border); padding: 12px 28px 10px; }
+[data-style='nocturne'] .ui-tab, [data-style='nocturne'] .ui-button, [data-style='nocturne'] .ui-toggle { border-radius: 999px; }
+[data-style='nocturne'] .ui-card, [data-style='nocturne'] .ui-list-item, [data-style='nocturne'] .ui-fallback { border-radius: 12px; }
