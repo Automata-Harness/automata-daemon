@@ -1223,7 +1223,7 @@ await test('keyboard-only navigation, accessibility semantics, contrast and redu
     function luminance(rgb) {
       const channels = rgb.slice(0, 3).map((value) => {
         const scaled = value / 255;
-        return scaled <= 0.03928 ? scaled / 12.92 : Math.pow((scaled + 0.055) / 1.055, 2.4);
+        return scaled <= 0.03928 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4;
       });
       return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
     }
@@ -1305,7 +1305,7 @@ await test('mobile touch matrix keeps controls at 44px, overlays accessible and 
     'sidebar collapsed on phone',
   );
   const smallTargets = await mobilePage.evaluate(() =>
-    [...document.querySelectorAll('button, label.attach-button, select, input, textarea')]
+    [...document.querySelectorAll('button, label.attach-button, select, input, textarea, .terminal-tab')]
       .filter((el) => {
         const style = getComputedStyle(el);
         const rect = el.getBoundingClientRect();
@@ -1878,6 +1878,43 @@ await test('terminal view renders semantic cells, safe text and owner controls',
   await page.screenshot({ path: path.join(artifacts, 'terminal-owner.png') });
 });
 
+await test('terminal tabs and replay journal browser support review and fork affordances', async () => {
+  await fresh('terminal');
+  const tabs = page.getByTestId('terminal-tabs');
+  await tabs.waitFor();
+  for (const id of ['main', 'worker', 'build', 'retired']) {
+    const tab = page.getByTestId('terminal-tab-' + id);
+    await tab.waitFor();
+    assert((await tab.getAttribute('href')) === '#terminal-' + id, 'terminal tab anchor ' + id);
+    const label = await tab.getAttribute('aria-label');
+    assert(label?.includes(id), 'terminal tab label ' + label);
+  }
+  const journal = page.getByTestId('replay-journal');
+  await journal.waitFor();
+  assert((await page.locator('.replay-run').count()) >= 2, 'replay runs listed');
+  assert(
+    (await page.getByTestId('replay-note').innerText()).includes('live re-execution can diverge'),
+    'replay divergence note',
+  );
+  const review = page.locator('[data-testid^="replay-review-"]').first();
+  const reviewId = await review.getAttribute('data-testid');
+  await review.click();
+  const detail = page.locator('[data-testid^="replay-detail-"]').first();
+  await detail.waitFor();
+  assert((await review.getAttribute('aria-expanded')) === 'true', 'review expanded ' + reviewId);
+  assert((await detail.locator('li').count()) >= 1, 'review journal events visible');
+  await page.screenshot({ path: path.join(artifacts, 'terminal-replay-journal.png') });
+  const fork = page.locator('[data-testid^="replay-fork-"]').first();
+  await fork.click();
+  await page.getByTestId('rewind-dialog').waitFor();
+  assert(await page.getByTestId('rewind-fork-confirm').isVisible(), 'fork confirmation visible');
+  await page.getByTestId('rewind-cancel').click();
+  const live = page.locator('#live-announcer');
+  assert((await live.getAttribute('aria-live')) === 'polite', 'live announcer polite');
+  assert((await live.getAttribute('role')) === 'status', 'live announcer status');
+  assert((await live.innerText()).includes('Session'), 'live announcer session text');
+});
+
 await test('observer terminal view is read-only, receives live output and refuses mutations after reload', async () => {
   await fresh('terminal');
   const observerPage = await context.newPage();
@@ -1905,6 +1942,18 @@ await test('observer terminal view is read-only, receives live output and refuse
     assert((await observerPage.getByTestId('terminal-terminate-main').count()) === 0, 'no observer terminate');
     assert((await observerPage.getByTestId('composer-input').count()) === 0, 'no observer composer');
     assert(await observerPage.getByTestId('observer-readonly').isVisible(), 'observer read-only notice');
+    assert(await observerPage.getByTestId('terminal-tabs').isVisible(), 'observer terminal tabs');
+    assert(await observerPage.getByTestId('replay-journal').isVisible(), 'observer replay journal');
+    assert(
+      (await observerPage.locator('[data-testid^="replay-review-"]').count()) >= 1,
+      'observer can review recorded runs',
+    );
+    assert(
+      (await observerPage.locator('[data-testid^="replay-fork-"]').count()) === 0,
+      'observer has no fork affordance',
+    );
+    const observerLive = observerPage.locator('#live-announcer');
+    assert((await observerLive.getAttribute('aria-live')) === 'polite', 'observer live region');
 
     await page.getByTestId('terminal-input-main').fill("print('observer live output')");
     await page.getByTestId('terminal-run-main').click();

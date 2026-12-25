@@ -2614,3 +2614,33 @@ kbd {
 .terminal-controls { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .terminal-input { flex: 1; min-width: 180px; }
 .observer-readonly { color: var(--muted); padding: 10px; border-top: 1px solid var(--border); }
+
+/* Terminal switcher and replay/journal browser (T-32) */
+.terminal-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.terminal-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-chrome); background: var(--surface-raised); color: var(--text); text-decoration: none; font-size: 12px; }
+.terminal-tab:hover, .terminal-tab:focus-visible { border-color: var(--focus); color: var(--text); }
+.terminal-tab-purpose { color: var(--muted); }
+.terminal-tab-state { color: var(--muted); }
+.terminal-tab-running .terminal-tab-state { color: var(--accent); }
+.terminal-tab-exited .terminal-tab-state { color: var(--success); }
+.terminal-tab-interrupted .terminal-tab-state, .terminal-tab-terminated .terminal-tab-state { color: var(--danger); }
+.terminal-tab-unread { color: var(--accent); }
+.terminal-omitted { color: var(--muted); font-size: 11px; padding: 6px 0; }
+.replay-journal { border: 1px solid var(--border); border-radius: var(--radius); margin: 8px 0 14px; padding: 10px; background: var(--surface); }
+.replay-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px; }
+.replay-note { color: var(--muted); font-size: 11px; }
+.replay-run { border-top: 1px solid var(--border); padding: 8px 0; }
+.replay-run-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+.replay-run-id { font-weight: 700; font-family: var(--font-mono); }
+.replay-run-state { color: var(--muted); }
+.replay-run-generation, .replay-run-count { color: var(--muted); font-size: 11px; }
+.replay-detail { margin-top: 6px; }
+.replay-detail-meta { color: var(--muted); font-size: 11px; }
+.replay-events { margin: 4px 0 0; padding-left: 18px; font-family: var(--font-mono); font-size: 11px; }
+.replay-events li { margin: 2px 0; }
+.replay-event-kind { color: var(--accent); margin-right: 6px; }
+.replay-event-cursor, .replay-event-gen { color: var(--muted); margin-right: 6px; }
+.replay-event-text { white-space: pre-wrap; word-break: break-word; }
+@media (pointer: coarse), (max-width: 760px) {
+  .terminal-tab { min-height: 44px; }
+}

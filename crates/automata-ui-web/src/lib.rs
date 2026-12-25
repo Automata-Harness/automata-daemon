@@ -480,6 +480,7 @@ struct AppState {
     attachments_open: bool,
     queue_next_round: bool,
     background_diff: Option<Value>,
+    replay_review: Option<(String, String)>,
 }
 
 impl Default for AppState {
@@ -519,6 +520,7 @@ impl Default for AppState {
             attachments_open: false,
             queue_next_round: false,
             background_diff: None,
+            replay_review: None,
         }
     }
 }
@@ -1627,6 +1629,26 @@ fn handle_click(window: &Window, action: &str) {
         post_action(json!({"type": "terminal_terminate", "terminal_id": id}));
         return;
     }
+    if let Some(rest) = action.strip_prefix("replay-review:") {
+        if let Some((terminal_id, run_id)) = rest.split_once(':') {
+            with_app(|app| {
+                let key = (terminal_id.to_owned(), run_id.to_owned());
+                if app.replay_review.as_ref() == Some(&key) {
+                    app.replay_review = None;
+                } else {
+                    app.replay_review = Some(key);
+                }
+            });
+            redraw(window);
+        }
+        return;
+    }
+    if let Some(index) = action.strip_prefix("replay-fork:") {
+        if let Ok(index) = index.parse::<usize>() {
+            open_rewind(window.clone(), index);
+        }
+        return;
+    }
     if let Some(rest) = action.strip_prefix("thought:") {
         with_app(|app| {
             if !app.expanded_thoughts.remove(rest) {
@@ -2719,6 +2741,13 @@ fn draw(window: &Window, document: &Document) {
     }
     body_html.push_str("</div>");
     root.set_inner_html(&body_html);
+    let announcement = live_announcement_text(&snapshot);
+    if let Some(region) = document.get_element_by_id("live-announcer") {
+        let current = region.text_content().unwrap_or_default();
+        if current != announcement {
+            region.set_text_content(Some(&announcement));
+        }
+    }
     if let Some(style_el) = document
         .query_selector("[data-testid='theme-style']")
         .ok()
@@ -3800,6 +3829,196 @@ fn render_terminal_event(event: &Value, traceback_expanded: bool) -> String {
     }
 }
 
+const MAX_RENDERED_TERMINAL_EVENTS: usize = 512;
+const MAX_RENDERED_REPLAY_EVENTS: usize = 64;
+
+fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
+    let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+    let safe_id = escape_html(id);
+    let purpose = escape_html(
+        terminal
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("python terminal"),
+    );
+    let state = escape_html(
+        terminal
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("idle"),
+    );
+    let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
+    let read_only = observer
+        || terminal
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let mut label = format!("{id}: {purpose}, {state}");
+    if unread > 0 {
+        label.push_str(&format!(", {unread} unread"));
+    }
+    if read_only {
+        label.push_str(", read-only");
+    }
+    let unread_badge = if unread > 0 {
+        format!(
+            r#"<span class="terminal-tab-unread" data-testid="terminal-tab-unread-{safe_id}">{unread} unread</span>"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r##"<a class="terminal-tab terminal-tab-{state}" href="#terminal-{safe_id}" data-testid="terminal-tab-{safe_id}" aria-label="{}"><span class="terminal-tab-id">{safe_id}</span><span class="terminal-tab-purpose">{purpose}</span><span class="terminal-tab-state">{state}</span>{unread_badge}</a>"##,
+        escape_html(&label)
+    )
+}
+
+fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
+    let mut entries = String::new();
+    let mut total = 0usize;
+    for terminal in &snapshot.terminals {
+        let terminal_id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+        let Some(events) = terminal.get("events").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: std::collections::BTreeMap<String, Vec<&Value>> =
+            std::collections::BTreeMap::new();
+        for event in events {
+            if let Some(run_id) = event.get("run_id").and_then(Value::as_str) {
+                if !grouped.contains_key(run_id) {
+                    order.push(run_id.to_owned());
+                }
+                grouped.entry(run_id.to_owned()).or_default().push(event);
+            }
+        }
+        for run_id in order {
+            let Some(run_events) = grouped.get(&run_id) else {
+                continue;
+            };
+            total += 1;
+            let safe_run_id = escape_html(&run_id);
+            let safe_terminal = escape_html(terminal_id);
+            let state = run_events
+                .iter()
+                .rev()
+                .find_map(|event| {
+                    (event.get("kind").and_then(Value::as_str) == Some("run_finished"))
+                        .then(|| {
+                            event
+                                .get("payload")
+                                .and_then(|payload| payload.get("run_state"))
+                                .and_then(Value::as_str)
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    run_events.iter().find_map(|event| {
+                        (event.get("kind").and_then(Value::as_str) == Some("run_started"))
+                            .then(|| {
+                                event
+                                    .get("payload")
+                                    .and_then(|payload| payload.get("state"))
+                                    .and_then(Value::as_str)
+                            })
+                            .flatten()
+                    })
+                })
+                .unwrap_or("running");
+            let safe_state = escape_html(state);
+            let cell_index = run_events.iter().find_map(|event| {
+                event
+                    .get("payload")
+                    .and_then(|payload| payload.get("cell_index"))
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+            });
+            let mut generations: Vec<String> = Vec::new();
+            for event in run_events {
+                let generation = event
+                    .get("payload")
+                    .and_then(|payload| payload.get("generation"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("snapshot-rev-{}", snapshot.revision));
+                if !generations.contains(&generation) {
+                    generations.push(generation);
+                }
+            }
+            let generation_label = generations.join(", ");
+            let changed = generations.len() > 1;
+            let safe_generation = escape_html(&generation_label);
+            let selected = with_app(|app| {
+                app.replay_review
+                    .as_ref()
+                    .is_some_and(|(terminal, run)| terminal == terminal_id && run == &run_id)
+            });
+            let review_label = if selected { "Hide review" } else { "Review" };
+            let mut buttons = format!(
+                r#"<button class="mini-button" data-act="replay-review:{}:{}" data-testid="replay-review-{safe_run_id}" aria-expanded="{}">{review_label}</button>"#,
+                safe_terminal,
+                safe_run_id,
+                if selected { "true" } else { "false" }
+            );
+            if !observer && let Some(index) = cell_index {
+                buttons.push_str(&format!(
+                    r#"<button class="mini-button" data-act="replay-fork:{index}" data-testid="replay-fork-{safe_run_id}">Fork from here</button>"#
+                ));
+            }
+            let mut detail = String::new();
+            if selected {
+                let omitted = run_events.len().saturating_sub(MAX_RENDERED_REPLAY_EVENTS);
+                let visible = &run_events[omitted..];
+                detail.push_str(&format!(
+                    r#"<div class="replay-detail" data-testid="replay-detail-{safe_run_id}"><div class="replay-detail-meta">generation {safe_generation}; {} event(s){}{}</div><ol class="replay-events">"#,
+                    run_events.len(),
+                    if changed { " · changed generation components" } else { "" },
+                    if omitted > 0 {
+                        format!(" · {omitted} earlier event(s) omitted")
+                    } else {
+                        String::new()
+                    }
+                ));
+                for event in visible {
+                    let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    let kind = escape_html(
+                        event
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                    );
+                    let cursor =
+                        escape_html(event.get("cursor").and_then(Value::as_str).unwrap_or("c0"));
+                    let generation = escape_html(
+                        event
+                            .get("payload")
+                            .and_then(|payload| payload.get("generation"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("snapshot"),
+                    );
+                    let text =
+                        escape_html(&sanitize_display_text(&terminal_event_text(event), 512));
+                    detail.push_str(&format!(
+                        r#"<li data-testid="replay-event-{safe_run_id}-{seq}"><span class="replay-event-kind">{kind}</span><span class="replay-event-cursor">{cursor}</span><span class="replay-event-gen">{generation}</span><span class="replay-event-text">{text}</span></li>"#
+                    ));
+                }
+                detail.push_str("</ol></div>");
+            }
+            entries.push_str(&format!(
+                r#"<article class="replay-run" data-testid="replay-run-{safe_run_id}" data-run-id="{safe_run_id}" data-state="{safe_state}" data-generation="{safe_generation}"><div class="replay-run-head"><span class="replay-run-id">{safe_run_id}</span><span class="replay-run-terminal">{safe_terminal}</span><span class="replay-run-state">{safe_state}</span><span class="replay-run-generation">generation {safe_generation}{}</span><span class="replay-run-count">{} events</span>{buttons}</div>{detail}</article>"#,
+                if changed { " (changed generation components)" } else { "" },
+                run_events.len()
+            ));
+        }
+    }
+    if total == 0 {
+        return String::new();
+    }
+    format!(
+        r#"<section class="replay-journal" data-testid="replay-journal" aria-label="Replay and journal browser"><div class="replay-head"><strong>Replay &amp; journal</strong><span class="replay-note" data-testid="replay-note">Recorded events replay exactly; fork branches the session; live re-execution can diverge when generation components change.</span></div>{entries}</section>"#
+    )
+}
+
 fn render_terminals(snapshot: &Snapshot) -> String {
     if snapshot.terminals.is_empty() {
         return String::new();
@@ -3815,6 +4034,13 @@ fn render_terminals(snapshot: &Snapshot) -> String {
         );
     }
     html.push_str("</div>");
+    html.push_str(
+        r#"<nav class="terminal-tabs" aria-label="Terminal switcher" data-testid="terminal-tabs">"#,
+    );
+    for terminal in &snapshot.terminals {
+        html.push_str(&terminal_tab_html(terminal, observer));
+    }
+    html.push_str("</nav>");
     for terminal in &snapshot.terminals {
         let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
         let safe_id = escape_html(id);
@@ -3837,7 +4063,7 @@ fn render_terminals(snapshot: &Snapshot) -> String {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         html.push_str(&format!(
-            r#"<article class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}">"#
+            r#"<article id="terminal-{safe_id}" class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}" aria-label="Terminal {safe_id}">"#
         ));
         html.push_str(&format!(
             r#"<header class="terminal-head"><span class="terminal-id">{safe_id}</span><span class="terminal-purpose">{purpose}</span><span class="terminal-state" data-testid="terminal-state-{safe_id}">{state}</span>"#
@@ -3854,8 +4080,24 @@ fn render_terminals(snapshot: &Snapshot) -> String {
         }
         html.push_str(r#"</header><div class="terminal-transcript">"#);
         if let Some(events) = terminal.get("events").and_then(Value::as_array) {
+            let start = if events.len() > MAX_RENDERED_TERMINAL_EVENTS {
+                let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
+                events[cutoff..]
+                    .iter()
+                    .position(|event| {
+                        event.get("kind").and_then(Value::as_str) == Some("run_started")
+                    })
+                    .map_or(cutoff, |offset| cutoff + offset)
+            } else {
+                0
+            };
+            if start > 0 {
+                html.push_str(&format!(
+                    r#"<div class="terminal-omitted" data-testid="terminal-omitted-{safe_id}">{start} earlier event(s) omitted; bounded transcript rendering.</div>"#
+                ));
+            }
             let mut open_run = false;
-            for event in events {
+            for event in &events[start..] {
                 let kind = event
                     .get("kind")
                     .and_then(Value::as_str)
@@ -3940,6 +4182,7 @@ fn render_terminals(snapshot: &Snapshot) -> String {
         html.push_str("</article>");
     }
     html.push_str("</section>");
+    html.push_str(&render_replay_journal(snapshot, observer));
     html
 }
 
@@ -5220,6 +5463,37 @@ fn observer_active(snapshot: &Snapshot) -> bool {
     snapshot.read_only || snapshot.observer
 }
 
+fn live_announcement_text(snapshot: &Snapshot) -> String {
+    let title = if snapshot.session.title.is_empty() {
+        "Automata"
+    } else {
+        snapshot.session.title.as_str()
+    };
+    let mut parts = vec![format!("Session {title}")];
+    if snapshot.status == "permission" {
+        parts.push(String::from("waiting for permission"));
+    } else if !snapshot.status.is_empty() {
+        parts.push(snapshot.status.clone());
+    }
+    let running = snapshot
+        .terminals
+        .iter()
+        .filter(|terminal| terminal.get("state").and_then(Value::as_str) == Some("running"))
+        .count();
+    let unread: u64 = snapshot
+        .terminals
+        .iter()
+        .filter_map(|terminal| terminal.get("unread").and_then(Value::as_u64))
+        .sum();
+    if running > 0 {
+        parts.push(format!("{running} terminal(s) running"));
+    }
+    if unread > 0 {
+        parts.push(format!("{unread} unread terminal update(s)"));
+    }
+    parts.join(", ")
+}
+
 fn markdown_to_html(text: &str) -> String {
     let text = sanitize_markdown_safe(text);
     let mut html = String::new();
@@ -6030,6 +6304,153 @@ mod tests {
                 &observer_html,
             )
             .ok();
+        }
+    }
+    #[test]
+    fn terminal_tabs_replay_journal_observer_and_bounds() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 4,
+            "status": "complete",
+            "session": {"id": "chat", "title": "Replay browser"},
+            "terminals": [
+                {
+                    "id": "main", "purpose": "primary python", "state": "idle",
+                    "read_only": false, "unread": 2,
+                    "events": [
+                        {"seq": 1, "cursor": "c0:1", "run_id": "main-run-1", "kind": "run_started", "payload": {"run_id": "main-run-1", "text": "print('a')", "state": "ok", "cell_index": 0, "generation": "gen-a"}},
+                        {"seq": 2, "cursor": "c0:2", "run_id": "main-run-1", "kind": "output_delta", "payload": {"text": "a\\n", "generation": "gen-a"}},
+                        {"seq": 3, "cursor": "c0:3", "run_id": "main-run-1", "kind": "run_finished", "payload": {"run_id": "main-run-1", "run_state": "ok", "generation": "gen-b"}}
+                    ]
+                },
+                {
+                    "id": "worker", "purpose": "worker build", "state": "running",
+                    "read_only": false, "unread": 0,
+                    "events": [
+                        {"seq": 1, "cursor": "c0:1", "run_id": "worker-run-1", "kind": "run_started", "payload": {"run_id": "worker-run-1", "text": "build()", "state": "running", "cell_index": 1}}
+                    ]
+                }
+            ]
+        }))
+        .expect("snapshot");
+        let owner = super::render_terminals(&snapshot);
+        for needle in [
+            r#"data-testid="terminal-tabs""#,
+            r#"data-testid="terminal-tab-main""#,
+            r##"href="#terminal-main""##,
+            r#"aria-label="main: primary python, idle, 2 unread""#,
+            r#"data-testid="terminal-tab-worker""#,
+            r#"data-testid="replay-journal""#,
+            r#"data-testid="replay-run-main-run-1""#,
+            r#"data-testid="replay-review-main-run-1""#,
+            r#"data-testid="replay-fork-main-run-1""#,
+            "changed generation components",
+            "live re-execution can diverge",
+        ] {
+            assert!(owner.contains(needle), "owner missing {needle}: {owner}");
+        }
+        super::with_app(|app| {
+            app.replay_review = Some((String::from("main"), String::from("main-run-1")));
+        });
+        let expanded = super::render_terminals(&snapshot);
+        assert!(expanded.contains(r#"data-testid="replay-detail-main-run-1""#));
+        assert!(expanded.contains(r#"aria-expanded="true""#));
+        assert!(expanded.contains(r#"data-testid="replay-event-main-run-1-2""#));
+        assert!(expanded.contains("output_delta"), "{expanded}");
+        super::with_app(|app| app.replay_review = None);
+
+        let mut observer = snapshot;
+        observer.read_only = true;
+        let observer_html = super::render_terminals(&observer);
+        assert!(observer_html.contains(r#"data-testid="observer-badge""#));
+        assert!(observer_html.contains(r#"data-testid="replay-review-main-run-1""#));
+        assert!(!observer_html.contains("replay-fork-"), "{observer_html}");
+        assert!(
+            !observer_html.contains("terminal-input-main"),
+            "{observer_html}"
+        );
+        assert!(
+            !observer_html.contains("terminal-run-main"),
+            "{observer_html}"
+        );
+
+        let mut many = Vec::new();
+        for index in 0..600u64 {
+            let kind = if index % 3 == 0 {
+                "run_started"
+            } else {
+                "output_delta"
+            };
+            many.push(json!({
+                "seq": index + 1,
+                "cursor": format!("c0:{}", index + 1),
+                "run_id": format!("run-{}", index / 3),
+                "kind": kind,
+                "payload": {"run_id": format!("run-{}", index / 3), "text": "x", "state": "ok"}
+            }));
+        }
+        let bounded: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 1,
+            "session": {"id": "chat", "title": "Bounded"},
+            "terminals": [{
+                "id": "main", "purpose": "bounded", "state": "idle", "unread": 0,
+                "events": many
+            }]
+        }))
+        .expect("bounded snapshot");
+        let bounded_html = super::render_terminals(&bounded);
+        assert!(bounded_html.contains(r#"data-testid="terminal-omitted-main""#));
+        assert!(bounded_html.contains("earlier event(s) omitted"));
+        assert!(
+            bounded_html.len() < 200_000,
+            "bounded DOM {}",
+            bounded_html.len()
+        );
+    }
+
+    #[test]
+    fn live_announcer_and_help_cover_accessibility_state() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 1,
+            "status": "permission",
+            "session": {"id": "chat", "title": "Live"},
+            "terminals": [
+                {"id": "main", "state": "running", "unread": 2},
+                {"id": "worker", "state": "idle", "unread": 0}
+            ]
+        }))
+        .expect("snapshot");
+        let announcement = super::live_announcement_text(&snapshot);
+        assert!(announcement.contains("Session Live"), "{announcement}");
+        assert!(
+            announcement.contains("waiting for permission"),
+            "{announcement}"
+        );
+        assert!(
+            announcement.contains("1 terminal(s) running"),
+            "{announcement}"
+        );
+        assert!(
+            announcement.contains("2 unread terminal update(s)"),
+            "{announcement}"
+        );
+        let index = include_str!("../index.html");
+        assert!(index.contains(r#"id="live-announcer""#));
+        assert!(index.contains(r#"aria-live="polite""#));
+        assert!(index.contains(r#"role="status""#));
+        let help = super::render_help();
+        assert!(help.contains("Keyboard shortcuts"), "{help}");
+        assert!(help.contains("Esc"), "{help}");
+        let css = include_str!("../styles.css");
+        for needle in [
+            ".terminal-tabs",
+            ".terminal-tab",
+            ".replay-journal",
+            ".replay-run",
+        ] {
+            assert!(css.contains(needle), "missing CSS {needle}");
         }
     }
 }
