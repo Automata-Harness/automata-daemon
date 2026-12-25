@@ -5847,4 +5847,189 @@ mod tests {
         let unknown = json!({"kind": "mystery", "payload": {"text": "bounded"}});
         assert!(super::terminal_event_text(&unknown).contains("bounded"));
     }
+    fn parse_theme_css_blocks(css: &str) -> Vec<(String, Vec<(String, String)>)> {
+        let mut blocks = Vec::new();
+        let mut lines = css.lines();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            let Some(name) = trimmed
+                .strip_prefix("[data-theme='")
+                .and_then(|rest| rest.strip_suffix("'] {"))
+            else {
+                continue;
+            };
+            let mut vars = Vec::new();
+            for inner in lines.by_ref() {
+                let inner = inner.trim();
+                if inner == "}" {
+                    break;
+                }
+                if let Some(body) = inner.strip_suffix(';')
+                    && let Some((key, value)) = body.split_once(": ")
+                {
+                    vars.push((key.trim_start_matches("--").to_owned(), value.to_owned()));
+                }
+            }
+            blocks.push((name.to_owned(), vars));
+        }
+        blocks
+    }
+
+    fn css_outside_token_blocks(css: &str) -> String {
+        let mut out = String::new();
+        let mut in_block = false;
+        for line in css.lines() {
+            let trimmed = line.trim();
+            if trimmed == ":root {"
+                || (trimmed.starts_with("[data-theme='") && trimmed.ends_with("'] {"))
+            {
+                in_block = true;
+                continue;
+            }
+            if in_block {
+                if trimmed == "}" {
+                    in_block = false;
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn first_hex_colour(text: &str) -> Option<String> {
+        let bytes = text.as_bytes();
+        let mut index = 0;
+        while index + 7 <= bytes.len() {
+            if bytes[index] == b'#'
+                && bytes[index + 1..index + 7]
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+            {
+                return Some(text[index..index + 7].to_owned());
+            }
+            index += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn web_css_theme_blocks_match_shared_tokens_and_primitives() {
+        let css = include_str!("../styles.css");
+        let blocks = parse_theme_css_blocks(css);
+        let catalog = automata_ui::ThemeCatalog::bundled();
+        assert_eq!(blocks.len(), catalog.themes().len());
+        for theme in catalog.themes() {
+            let (_, vars) = blocks
+                .iter()
+                .find(|(name, _)| name == &theme.name)
+                .unwrap_or_else(|| panic!("missing CSS theme block {}", theme.name));
+            let map: std::collections::BTreeMap<&str, &str> = vars
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            for role in automata_ui::tokens::TOKEN_ROLE_NAMES {
+                assert_eq!(
+                    map.get(role).copied(),
+                    theme.tokens.role(role),
+                    "{} CSS role {role}",
+                    theme.name
+                );
+            }
+            assert_eq!(
+                map.get("color-scheme").copied(),
+                Some(if theme.dark { "dark" } else { "light" }),
+                "{} color-scheme",
+                theme.name
+            );
+        }
+        for name in ["ayu-dark", "ayu-light", "tokyo-night"] {
+            let theme = catalog.get(name).expect("theme");
+            let snapshot = automata_ui::tokens::snapshot(theme);
+            let (_, vars) = blocks
+                .iter()
+                .find(|(block, _)| block == name)
+                .expect("theme block");
+            let map: std::collections::BTreeMap<&str, &str> = vars
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            for (role, colour) in &snapshot.roles {
+                assert_eq!(map.get(role.as_str()).copied(), Some(colour.as_str()));
+            }
+        }
+        for token in [
+            "--space-4: 16px;",
+            "--radius: 10px;",
+            "--radius-chrome: 2px;",
+            "--focus-ring-width: 2px;",
+            "--motion-normal: 160ms;",
+            "--motion-easing: ease-out;",
+            "--touch-target-min: 44px;",
+            "--status-observer: var(--focus);",
+            "@media (prefers-reduced-motion: reduce)",
+        ] {
+            assert!(css.contains(token), "missing Web token primitive {token}");
+        }
+        let outside = css_outside_token_blocks(css);
+        assert_eq!(
+            first_hex_colour(&outside),
+            None,
+            "hardcoded hex colour outside token adapter blocks"
+        );
+    }
+
+    #[test]
+    fn web_primitive_dom_snapshot_is_deterministic() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 2,
+            "status": "complete",
+            "session": {"id": "chat", "title": "Token primitives"},
+            "terminals": [
+                {
+                    "id": "main", "purpose": "primary python", "state": "running",
+                    "read_only": false, "unread": 1,
+                    "events": [
+                        {"kind": "run_started", "payload": {"run_id": "main-run-1", "text": "print('x')"}},
+                        {"kind": "output_delta", "payload": {"text": "x\n"}},
+                        {"kind": "semantic_cell", "payload": {"cell": "diff", "path": "note.py", "summary": "Edited note.py", "diff": "-old\n+new\n"}},
+                        {"kind": "semantic_cell", "payload": {"cell": "table", "columns": ["a", "b"], "rows": [["1", "2"]]}},
+                        {"kind": "run_finished", "payload": {"run_state": "ok", "exception": null}}
+                    ]
+                }
+            ]
+        }))
+        .expect("snapshot");
+        let owner = super::render_terminals(&snapshot);
+        let repeat = super::render_terminals(&snapshot);
+        assert_eq!(owner, repeat, "owner DOM snapshot deterministic");
+        for class in [
+            "terminal-view",
+            "terminal-panel terminal-running",
+            "terminal-state",
+            "semantic-cell semantic-diff",
+            "semantic-cell semantic-table",
+        ] {
+            assert!(owner.contains(class), "missing DOM primitive class {class}");
+        }
+        let mut observer = snapshot;
+        observer.read_only = true;
+        let observer_html = super::render_terminals(&observer);
+        assert!(observer_html.contains("observer-badge"), "{observer_html}");
+        assert!(
+            !observer_html.contains("terminal-input-main"),
+            "{observer_html}"
+        );
+        if let Ok(dir) = std::env::var("AUTOMATA_SNAPSHOT_DIR") {
+            std::fs::create_dir_all(&dir).ok();
+            std::fs::write(format!("{dir}/web-primitives-owner.html"), &owner).ok();
+            std::fs::write(
+                format!("{dir}/web-primitives-observer.html"),
+                &observer_html,
+            )
+            .ok();
+        }
+    }
 }
