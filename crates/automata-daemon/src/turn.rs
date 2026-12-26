@@ -168,6 +168,9 @@ pub const REPL: &str = "repl";
 /// Show user-facing content; one call is one rendered block.
 pub const SAY: &str = "say";
 
+/// Open a named conversation section the TUI folds the following work under.
+pub const SECTION: &str = "section";
+
 /// What the model reads about `repl` on every request.
 ///
 /// One line, and the rule in miniature: batching, the digest, and a `bash()`
@@ -180,6 +183,8 @@ const REPL_DESCRIPTION: &str = "run Python in the session's kernel; one cell is 
                                  ai.capability.list() names the catalog";
 
 const SAY_DESCRIPTION: &str = "show content to the user; kind is markdown, math or diagram";
+
+const SECTION_DESCRIPTION: &str = "open a conversation section before a batch of work; title is the short \"what\" label the TUI shows for the thoughts, tools and text that follow until the next section or user turn";
 
 /// The hand-written prompt for the daemon's `skills` namespace.
 const SKILLS_PROMPT: &str = r#"### ai.skills
@@ -7491,6 +7496,8 @@ struct DeltaBatch {
     at: Option<Attempt>,
     started: Option<Millis>,
     last: Option<Millis>,
+    /// The attempt whose reasoning is currently open, and when it started.
+    reasoning: Option<(Attempt, Millis)>,
 }
 
 impl DeltaBatch {
@@ -7544,6 +7551,86 @@ impl RunEvents {
     fn emit(&self, kind: &str, data: Value) -> u64 {
         self.flush_delta();
         self.publish(kind, data)
+    }
+
+    /// Publish one reasoning delta with the live elapsed time.
+    fn reasoning_delta(&self, at: Attempt, fragment: &str) -> u64 {
+        if fragment.is_empty() {
+            return 0;
+        }
+        self.flush_delta();
+        let now = self.clock.now();
+        let elapsed = {
+            let mut batch = lock(&self.batch);
+            let started = match batch.reasoning {
+                Some((held, started)) if held == at => started,
+                _ => {
+                    batch.reasoning = Some((at, now));
+                    now
+                }
+            };
+            now.saturating_sub(started).as_millis()
+        };
+        self.publish_inner(
+            "reasoning.delta",
+            serde_json::json!({
+                "run": self.run.to_string(),
+                "call": at.call,
+                "attempt": at.attempt,
+                "text": fragment,
+                "elapsed_ms": elapsed,
+            }),
+        )
+    }
+
+    /// Publish one complete reasoning block and close its timing span.
+    fn reasoning_block(
+        &self,
+        at: Attempt,
+        kind: &str,
+        displayable: bool,
+    ) -> u64 {
+        self.flush_delta();
+        let now = self.clock.now();
+        let elapsed = {
+            let mut batch = lock(&self.batch);
+            let started = match batch.reasoning.take() {
+                Some((held, started)) if held == at => started,
+                Some((_, started)) => started,
+                None => now,
+            };
+            now.saturating_sub(started).as_millis()
+        };
+        self.publish_inner(
+            "reasoning.block",
+            serde_json::json!({
+                "run": self.run.to_string(),
+                "call": at.call,
+                "attempt": at.attempt,
+                "kind": kind,
+                "displayable": displayable,
+                "elapsed_ms": elapsed,
+            }),
+        )
+    }
+
+    /// Close an open reasoning span, publishing its final duration once.
+    fn finish_reasoning(&self) {
+        let span = lock(&self.batch).reasoning.take();
+        let Some((at, started)) = span else {
+            return;
+        };
+        let elapsed = self.clock.now().saturating_sub(started).as_millis();
+        self.publish_inner(
+            "reasoning.finished",
+            serde_json::json!({
+                "run": self.run.to_string(),
+                "call": at.call,
+                "attempt": at.attempt,
+                "elapsed_ms": elapsed,
+                "seconds": elapsed as f64 / 1000.0,
+            }),
+        );
     }
 
     /// Append one provider fragment, publishing the batch it closes.
@@ -7654,8 +7741,21 @@ impl RunEvents {
         ))
     }
 
-    /// Publish one event, and keep the session's `last_seq` truthful.
+    /// Publish one event, closing an open reasoning span first.
+    ///
+    /// Every event that is not reasoning itself ends the thought it followed:
+    /// text, a tool call, a cell result or the run's terminal event. Closing it
+    /// here means every path that publishes a fact gets the final duration
+    /// without each caller remembering to flush it.
     fn publish(&self, kind: &str, data: Value) -> u64 {
+        if !kind.starts_with("reasoning.") {
+            self.finish_reasoning();
+        }
+        self.publish_inner(kind, data)
+    }
+
+    /// Publish one event, and keep the session's `last_seq` truthful.
+    fn publish_inner(&self, kind: &str, data: Value) -> u64 {
         match self
             .publisher
             .publish(PendingEvent::session(self.session, kind).with_data(data))
@@ -9890,27 +9990,23 @@ impl automata_agent::Sink for RunSink<'_> {
 
     fn reasoning(&self, fragment: &str) {
         let at = *lock(&self.at);
-        self.events.emit(
-            "reasoning.delta",
-            serde_json::json!({
-                "run": self.events.run.to_string(),
-                "call": at.call,
-                "attempt": at.attempt,
-                "text": fragment,
-            }),
-        );
+        let _ = self.events.reasoning_delta(at, fragment);
     }
 
     fn reasoning_block(&self, block: &automata_provider::ReasoningBlock) {
         let at = *lock(&self.at);
+        let _ = self
+            .events
+            .reasoning_block(at, &block.kind, !block.text.trim().is_empty());
+    }
+
+    fn continuation(&self, text: &str) {
         self.events.emit(
-            "reasoning.block",
+            "prompt.injected",
             serde_json::json!({
                 "run": self.events.run.to_string(),
-                "call": at.call,
-                "attempt": at.attempt,
-                "kind": block.kind,
-                "displayable": !block.text.trim().is_empty(),
+                "text": text,
+                "origin": "harness",
             }),
         );
     }
@@ -10321,6 +10417,15 @@ fn run_tool_definitions() -> Vec<ToolDefinition> {
             "required": ["kind", "text"],
             "additionalProperties": false,
         })),
+        ToolDefinition::new(SECTION, SECTION_DESCRIPTION).with_parameters(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "the short what label for this section"},
+                "summary": {"type": "string", "description": "an optional one-line description"}
+            },
+            "required": ["title"],
+            "additionalProperties": false,
+        })),
     ]
 }
 
@@ -10687,6 +10792,7 @@ impl automata_agent::Tools for RunTools {
         }
         match name {
             SAY => self.call_say(request, raw),
+            SECTION => self.call_section(request, raw),
             REPL => {
                 let code = match code_of(raw) {
                     Ok(code) => code,
@@ -10749,6 +10855,41 @@ impl automata_agent::Tools for RunTools {
 }
 
 impl RunTools {
+    /// Open a named conversation section and answer the model's tool call.
+    fn call_section(
+        &self,
+        request: &automata_agent::ToolRequest<'_>,
+        raw: &str,
+    ) -> Result<automata_agent::ToolOutput, automata_agent::ToolError> {
+        let arguments: Value =
+            serde_json::from_str(raw).map_err(|error| automata_agent::ToolError::Schema {
+                detail: format!("the arguments are not JSON: {error}"),
+            })?;
+        let title = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .ok_or_else(|| automata_agent::ToolError::Schema {
+                detail: String::from("`$.title`: expected a non-empty section title"),
+            })?;
+        let summary = arguments
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.events.emit(
+            "section",
+            serde_json::json!({
+                "run": self.events.run.to_string(),
+                "call": request.call_id(),
+                "title": title,
+                "summary": summary,
+            }),
+        );
+        self.note(request.call_id(), SECTION, raw, true, "section opened");
+        Ok(automata_agent::ToolOutput::text("section opened"))
+    }
+
     /// Publish a `say` block and answer the model's tool call.
     fn call_say(
         &self,

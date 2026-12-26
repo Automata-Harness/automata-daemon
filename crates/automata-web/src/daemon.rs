@@ -31,8 +31,8 @@ use automata_proto::method::{
 };
 use automata_ui::projection::{
     QueueDispatchProjection, QueueItemProjection, apply_closing_display, apply_reasoning_block,
-    apply_reasoning_delta, fork_transcript, hide_rewound_suffix, invalidate_after_rewind,
-    restore_rewound_suffix, stream_key,
+    apply_reasoning_delta, apply_reasoning_finished, fork_transcript, hide_rewound_suffix,
+    invalidate_after_rewind, restore_rewound_suffix, stream_key,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -156,6 +156,8 @@ struct DaemonSession {
     status: String,
     cells: usize,
     context: Value,
+    /// Latest budget report totals and money for the session.
+    budget: Value,
     instructions: Vec<Value>,
     /// Child agent runs as the delegate display fact states them.
     subagents: Vec<Value>,
@@ -184,6 +186,8 @@ struct DaemonSession {
     paused: bool,
     rewind_note_id: Option<String>,
     rewind_hidden_count: usize,
+    /// Whether an activity section is open for the current run.
+    section_open: bool,
     workspace_checkpoints: BTreeMap<String, crate::checkpoint::WorkspaceCheckpoint>,
 }
 
@@ -191,6 +195,20 @@ struct DaemonEffort {
     level: String,
     model: String,
     offered: Vec<String>,
+}
+
+/// Open an implicit activity section before the first block of a run.
+fn ensure_section(session: &mut DaemonSession, seq: u64) {
+    if !session.section_open {
+        session.transcript.push(json!({
+            "type": "section",
+            "id": format!("section-implicit-{seq}"),
+            "title": "Activity",
+            "summary": "",
+            "implicit": true,
+        }));
+        session.section_open = true;
+    }
 }
 
 fn unmeasured_context() -> Value {
@@ -242,6 +260,7 @@ impl DaemonSession {
             status: String::from("idle"),
             cells: 0,
             context: unmeasured_context(),
+            budget: Value::Null,
             instructions: Vec::new(),
             subagents: Vec::new(),
             symbols: BTreeMap::new(),
@@ -260,6 +279,7 @@ impl DaemonSession {
             paused: false,
             rewind_note_id: None,
             rewind_hidden_count: 0,
+            section_open: false,
             workspace_checkpoints: BTreeMap::new(),
         }
     }
@@ -453,6 +473,7 @@ impl DaemonUi {
             "queue_paused": active.and_then(|session| session.queue_paused.clone()),
             "paused": active.is_some_and(|session| session.paused),
             "context": context,
+            "budget": active.map_or(Value::Null, |session| session.budget.clone()),
             "repl": repl,
             "instructions": instructions,
             "symbols": active.map_or_else(Vec::new, |session| {
@@ -1042,6 +1063,41 @@ impl DaemonRuntime {
                 (provider.name.clone(), state.to_owned())
             })
             .collect();
+        let money = report.money.map(|money| {
+            json!({
+                "currency": money.currency,
+                "micros": money.micros,
+                "priced_turns": money.priced_turns,
+                "unpriced_turns": money.unpriced_turns,
+            })
+        });
+        let budget = json!({
+            "totals": {
+                "turns": report.totals.turns,
+                "input": report.totals.input,
+                "cache_read": report.totals.cache_read,
+                "cache_write": report.totals.cache_write,
+                "output": report.totals.output,
+                "reasoning": report.totals.reasoning,
+                "weighted": report.totals.weighted,
+                "priced_turns": report.totals.priced_turns,
+                "unpriced_turns": report.totals.unpriced_turns,
+            },
+            "money": money,
+            "pool": {
+                "credits": report.pool.credits,
+                "credits_committed": report.pool.credits_committed,
+                "credits_available": report.pool.credits_available,
+                "tokens_per_credit": report.pool.tokens_per_credit,
+                "capacity": report.pool.capacity,
+                "spent": report.pool.spent,
+                "reserved": report.pool.reserved,
+                "available": report.pool.available,
+                "deficit": report.pool.deficit,
+                "live": report.pool.live,
+            },
+            "notes": report.notes,
+        });
         let mut ui = lock(&self.state);
         if let Some(session) = ui.sessions.get_mut(session_id) {
             context["rounds"] = session
@@ -1051,6 +1107,7 @@ impl DaemonRuntime {
                 .unwrap_or_else(|| json!([]));
             apply_turn_usage(&mut context, &report.turns);
             session.context = context;
+            session.budget = budget;
         }
         for model in &mut ui.models {
             if let Some(provider) = model.get("provider").and_then(Value::as_str)
@@ -1168,6 +1225,7 @@ impl DaemonRuntime {
             match event.kind.as_str() {
                 "prompt.submitted" => {
                     session.status = String::from("streaming");
+                    session.section_open = false;
                     let message_id = format!("user-{}", event.seq);
                     let text = data.get("text").and_then(Value::as_str).unwrap_or("");
                     let origin = data.get("origin").and_then(Value::as_str).unwrap_or("user");
@@ -1244,6 +1302,7 @@ impl DaemonRuntime {
                 }
                 "prompt.injected" => {
                     session.status = String::from("streaming");
+                    session.section_open = false;
                     let text = data.get("text").and_then(Value::as_str).unwrap_or("");
                     let origin = data
                         .get("origin")
@@ -1257,12 +1316,25 @@ impl DaemonRuntime {
                         {
                             session.queue.remove(position);
                         }
-                        session.transcript.push(json!({
-                            "type": "user",
-                            "id": format!("user-injected-{}", event.seq),
-                            "text": text,
-                            "origin": origin,
-                        }));
+                        if origin == "harness" {
+                            ensure_section(session, event.seq);
+                            session.transcript.push(json!({
+                                "type": "system",
+                                "id": format!("system-harness-{}", event.seq),
+                                "system_kind": "harness",
+                                "title": "Harness continuation",
+                                "summary": text.lines().next().unwrap_or("").chars().take(160).collect::<String>(),
+                                "text": text,
+                                "collapsed": true,
+                            }));
+                        } else {
+                            session.transcript.push(json!({
+                                "type": "user",
+                                "id": format!("user-injected-{}", event.seq),
+                                "text": text,
+                                "origin": origin,
+                            }));
+                        }
                     }
                 }
                 "run.started" => {
@@ -1270,10 +1342,12 @@ impl DaemonRuntime {
                     session.current_run =
                         data.get("run").and_then(Value::as_str).map(str::to_owned);
                     session.delta_block = None;
+                    session.section_open = false;
                 }
                 "turn.delta" => {
                     let text = data.get("text").and_then(Value::as_str).unwrap_or("");
                     if !text.is_empty() {
+                        ensure_section(session, event.seq);
                         let key = stream_key(data);
                         let contiguous = session
                             .delta_block
@@ -1298,6 +1372,7 @@ impl DaemonRuntime {
                     }
                 }
                 "reasoning.delta" => {
+                    ensure_section(session, event.seq);
                     apply_reasoning_delta(
                         &mut session.transcript,
                         &mut session.thought_block,
@@ -1306,6 +1381,7 @@ impl DaemonRuntime {
                     );
                 }
                 "reasoning.block" => {
+                    ensure_section(session, event.seq);
                     apply_reasoning_block(
                         &mut session.transcript,
                         &mut session.thought_block,
@@ -1313,7 +1389,53 @@ impl DaemonRuntime {
                         &event.data,
                     );
                 }
+                "reasoning.finished" => {
+                    apply_reasoning_finished(
+                        &mut session.transcript,
+                        &mut session.thought_block,
+                        &mut session.reasoning_run,
+                        &event.data,
+                    );
+                }
+                "section" => {
+                    let title = data.get("title").and_then(Value::as_str).unwrap_or("");
+                    let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
+                    if !title.is_empty() {
+                        // A model opens its section after its first thought:
+                        // retitle the implicit section when that thought is
+                        // all it holds, so the label names the work it starts.
+                        let retitle = session
+                            .transcript
+                            .iter()
+                            .rposition(|block| block.get("type") == Some(&json!("section")))
+                            .filter(|&index| {
+                                session.transcript[index].get("implicit")
+                                    == Some(&json!(true))
+                                    && session.transcript[index + 1..]
+                                        .iter()
+                                        .all(|block| {
+                                            block.get("type") == Some(&json!("thought"))
+                                        })
+                            });
+                        if let Some(index) = retitle {
+                            session.transcript[index]["title"] = json!(title);
+                            session.transcript[index]["summary"] = json!(summary);
+                            if let Some(object) = session.transcript[index].as_object_mut() {
+                                object.remove("implicit");
+                            }
+                        } else {
+                            session.transcript.push(json!({
+                                "type": "section",
+                                "id": format!("section-{}", event.seq),
+                                "title": title,
+                                "summary": summary,
+                            }));
+                        }
+                        session.section_open = true;
+                    }
+                }
                 "say" => {
+                    ensure_section(session, event.seq);
                     let kind = data
                         .get("kind")
                         .and_then(Value::as_str)
@@ -1337,6 +1459,7 @@ impl DaemonRuntime {
                     if display_kind == "closing"
                         && let Some(fact) = data.get("data").and_then(Value::as_object)
                     {
+                        ensure_section(session, event.seq);
                         apply_closing_display(
                             &mut session.transcript,
                             &mut session.delta_block,
@@ -1509,6 +1632,7 @@ impl DaemonRuntime {
                     let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
                     session.delta_block = None;
                     if tool == "repl" || tool == "rerun" {
+                        ensure_section(session, event.seq);
                         let n = session.cells;
                         let call = data
                             .get("call")

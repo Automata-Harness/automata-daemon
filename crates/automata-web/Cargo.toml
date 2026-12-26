@@ -35,6 +35,8 @@ automata-proto = { git = "https://github.com/Automata-Harness/automata-base.git"
 automata-provider = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "ff523a16eaa02111b5883dd7d9b86a11041c67f2" }
 automata-secrets = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "ff523a16eaa02111b5883dd7d9b86a11041c67f2" }
 automata-session = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "ff523a16eaa02111b5883dd7d9b86a11041c67f2" }
+automata-repl-tools = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "ff523a16eaa02111b5883dd7d9b86a11041c67f2" }
+automata-repl-mcp = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "ff523a16eaa02111b5883dd7d9b86a11041c67f2" }
 
 automata-cli = { path = "../automata-cli" }
 

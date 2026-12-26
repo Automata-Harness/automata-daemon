@@ -650,6 +650,7 @@ impl WebState {
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
         self.attach_session_memory(&mut snapshot);
+        self.attach_integrations(&mut snapshot);
         snapshot
     }
 
@@ -689,6 +690,7 @@ impl WebState {
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
         self.attach_session_memory(&mut snapshot);
+        self.attach_integrations(&mut snapshot);
         snapshot
     }
 
@@ -6070,6 +6072,100 @@ impl WebState {
 
     fn attach_admin(&self, snapshot: &mut Value) {
         snapshot["admin"] = self.admin_snapshot();
+    }
+
+    fn attach_integrations(&self, snapshot: &mut Value) {
+        snapshot["integrations"] = self.integrations_snapshot();
+    }
+
+    /// Active REPL-Tools, MCP declarations, plugins and addons the TUI
+    /// sidebar lists. Empty lists are the honest state, never hidden.
+    fn integrations_snapshot(&self) -> Value {
+        let root = if let Some(daemon) = &self.daemon {
+            daemon.workspace().to_path_buf()
+        } else {
+            std::path::PathBuf::from(lock(&self.inner).workspace_path.clone())
+        };
+        let repl_catalog = automata_repl_tools::Catalog::load(
+            &automata_repl_tools::Discovery::for_workspace(&root),
+        );
+        let repl_tools: Vec<Value> = repl_catalog
+            .list()
+            .iter()
+            .map(|package| {
+                json!({
+                    "name": package.name(),
+                    "namespace": package.namespace(),
+                    "version": package.version(),
+                    "state": "active",
+                    "description": package.description(),
+                })
+            })
+            .collect();
+        let rejected_tools: Vec<Value> = repl_catalog
+            .rejected()
+            .iter()
+            .map(|error| json!({"state": "rejected", "error": error.to_string()}))
+            .collect();
+        let mcp_catalog = automata_repl_mcp::Config::load(
+            &automata_repl_mcp::Discovery::for_workspace(&root),
+        );
+        let mcp: Vec<Value> = mcp_catalog
+            .list()
+            .iter()
+            .map(|server| {
+                json!({
+                    "name": server.name(),
+                    "transport": server.transport().as_str(),
+                    "state": "configured",
+                })
+            })
+            .collect();
+        let rejected_mcp: Vec<Value> = mcp_catalog
+            .rejected()
+            .iter()
+            .map(|error| json!({"state": "rejected", "error": error.to_string()}))
+            .collect();
+        let plugins: Vec<Value> = self
+            .plugins
+            .projection_json()
+            .get("plugins")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|plugin| {
+                        json!({
+                            "name": plugin.get("name").and_then(Value::as_str).unwrap_or(""),
+                            "state": plugin.get("status").and_then(Value::as_str).unwrap_or("unknown"),
+                            "description": plugin.get("description").and_then(Value::as_str).unwrap_or(""),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let addons: Vec<Value> = automata_cli::addons::list_workspace(&root)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| {
+                        json!({
+                            "name": row.id,
+                            "version": row.version,
+                            "state": row.state,
+                            "description": row.kind,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({
+            "repl_tools": repl_tools,
+            "repl_tools_rejected": rejected_tools,
+            "mcp": mcp,
+            "mcp_rejected": rejected_mcp,
+            "plugins": plugins,
+            "addons": addons,
+        })
     }
 
     fn admin_snapshot(&self) -> Value {
