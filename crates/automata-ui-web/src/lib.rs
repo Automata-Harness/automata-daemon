@@ -1186,8 +1186,11 @@ fn reconnect_now(window: Window) {
                     accept_snapshot(snapshot);
                     with_app(|app| {
                         app.connected = true;
-                        app.error = None;
-                        app.failed_action = None;
+                        // A failed action stays retryable after reconnecting:
+                        // only clear the connection error when no action failed.
+                        if app.failed_action.is_none() {
+                            app.error = None;
+                        }
                     });
                 }
             }

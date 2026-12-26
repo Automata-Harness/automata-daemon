@@ -1168,16 +1168,22 @@ await test('offline banner keeps cached state, reconnect and failed action retry
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForFunction(() => !document.querySelector('[data-testid="connection-banner"]'));
   await fresh('empty');
+  await page.waitForFunction(() => document.documentElement.dataset.stream === 'open');
   await context.setOffline(true);
-  await page.getByTestId('composer-input').fill('Retry after offline');
-  await page.getByTestId('composer-submit').click();
-  await page.getByTestId('error-banner').waitFor();
-  assert(await page.getByTestId('error-retry').isVisible(), 'retry action visible');
-  await page.screenshot({ path: path.join(artifacts, 'error-retry.png') });
-  await context.setOffline(false);
-  await page.evaluate(() => {
-    document.querySelector('[data-testid="error-retry"]')?.click();
-  });
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.getByTestId('connection-banner').waitFor();
+    await page.getByTestId('composer-input').fill('Retry after offline');
+    await page.getByTestId('composer-submit').click();
+    await page.getByTestId('error-banner').waitFor();
+    assert(await page.getByTestId('error-retry').isVisible(), 'retry action visible');
+    await page.screenshot({ path: path.join(artifacts, 'error-retry.png') });
+  } finally {
+    await context.setOffline(false);
+  }
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => !document.querySelector('[data-testid="connection-banner"]'));
+  await page.getByTestId('error-retry').click();
   await page.waitForFunction(() =>
     document.querySelector('.transcript')?.textContent?.includes('Retry after offline'),
   );
