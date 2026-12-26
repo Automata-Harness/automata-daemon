@@ -2253,6 +2253,16 @@ fn base_url_of(entry: &automata_config::ProviderEntry, live: &Live) -> String {
 
 /// Run the command and return the process exit code.
 fn run(invocation: &Invocation) -> ExitCode {
+    // Refuse a symlinked workspace marker before initialization writes any
+    // config or session file through it.
+    let marker = invocation.root.join(WORKSPACE_MARKER);
+    if std::fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        output::err(&format!(
+            "automata run: the artifact tree: {} is a symbolic link\n",
+            marker.display()
+        ));
+        return ExitCode::from(2);
+    }
     if let Err(error) = crate::init::ensure_workspace_ready(&invocation.root) {
         output::err(&format!(
             "automata run: cannot initialize the workspace: {error}\n"
