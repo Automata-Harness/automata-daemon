@@ -70,7 +70,9 @@ def worker_rss_kib(pids: list[int]) -> int:
     return total
 
 
-def wait_completed(binary: Path, root: Path, ids: list[str], timeout: float = 10.0) -> float:
+def wait_completed(
+    binary: Path, root: Path, ids: list[str], timeout: float = 10.0
+) -> float:
     start = time.perf_counter()
     deadline = start + timeout
     pending = set(ids)
@@ -87,7 +89,9 @@ def wait_completed(binary: Path, root: Path, ids: list[str], timeout: float = 10
 
 
 def measure(binary: Path, count: int) -> dict:
-    temp = Path(tempfile.mkdtemp(prefix=f"automata-bg-bench-{count}-", dir="/tmp/opencode"))
+    temp = Path(
+        tempfile.mkdtemp(prefix=f"automata-bg-bench-{count}-", dir="/tmp/opencode")
+    )
     root = temp / "repo"
     try:
         init_repo(root)
@@ -110,7 +114,7 @@ def measure(binary: Path, count: int) -> dict:
         started = time.perf_counter()
         for index in range(count):
             script = (
-                "while [ ! -s \"$AUTOMATA_TASK_INBOX\" ]; do :; done; "
+                'while [ ! -s "$AUTOMATA_TASK_INBOX" ]; do :; done; '
                 f"printf '%s' \"$AUTOMATA_TASK_ID\" > task-{index}.txt"
             )
             task = run(
@@ -191,7 +195,10 @@ def measure_recovery(binary: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bin", default=str(Path(__file__).resolve().parents[1] / "target/debug/automata"))
+    parser.add_argument(
+        "--bin",
+        default=str(Path(__file__).resolve().parents[1] / "target/debug/automata"),
+    )
     parser.add_argument("--counts", default="1,2,4")
     args = parser.parse_args()
     binary = Path(args.bin)

@@ -20,3 +20,5 @@ mutants.out.old/
 dist/
 tests/web/artifacts/
 /.cargo/
+
+**/.automata/state/

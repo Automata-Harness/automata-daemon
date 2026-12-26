@@ -9,7 +9,7 @@
 //! --include-global.
 //!
 //! A backup is a directory containing manifest.json, manifest.blake3 and
-//! files/<scope>/<path>. Every copied file carries its BLAKE3 digest, size and
+//! `files/<scope>/<path>`. Every copied file carries its BLAKE3 digest, size and
 //! mode. Backup creation writes a temporary sibling and renames it only when
 //! complete; restore verifies the manifest digest, every entry digest, missing
 //! files and unsigned extra files before staging and atomically swapping the

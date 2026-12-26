@@ -48,6 +48,8 @@ nursery = { level = "warn", priority = -1 }
 # manifest.
 [workspace.lints.cargo]
 unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+unused_workspace_package_fields = "allow"
 
 [workspace.dependencies]
 # Only what the first waves need, pinned here so an item never adds a row but
@@ -108,7 +110,13 @@ protobuf = "=3.7.2"
 # `unsafe_code = "forbid"` holds without a second exemption. The `fs` feature
 # carries `fcntl::Flock`, which is how the terminal client makes one stale
 # socket's removal a single starter's job (P1.8c).
-nix = { version = "0.31.4", features = ["signal", "process", "fs", "socket", "user"] }
+nix = { version = "0.31.4", features = [
+  "signal",
+  "process",
+  "fs",
+  "socket",
+  "user",
+] }
 # Search (R2.5). The three crates ripgrep is built from, so a cell gets the
 # regex dialect and the selection rules `rg` has without a process spawn:
 # `grep-matcher` is the matcher seam, `grep-regex` the regex implementation of
