@@ -242,6 +242,38 @@ impl ChangeSignal {
     }
 }
 
+/// Strip the web-only heavy sections from a fixture snapshot so the fixture
+/// `/api/tui/state` route follows the same lean contract as the live daemon.
+fn strip_fixture_lean_sections(snapshot: &mut Value) {
+    let Some(object) = snapshot.as_object_mut() else {
+        return;
+    };
+    object.remove("terminal_snapshot");
+    object.remove("terminal_deltas");
+    object.remove("hidden_transcript");
+    if let Some(rounds) = object
+        .get_mut("context")
+        .and_then(|context| context.get_mut("rounds"))
+        .and_then(Value::as_array_mut)
+    {
+        for round in rounds {
+            if let Some(fields) = round.as_object_mut() {
+                fields.remove("messages");
+            }
+        }
+    }
+    if let Some(repl) = object.get_mut("repl").and_then(Value::as_object_mut) {
+        repl.remove("cells");
+    }
+    if let Some(instructions) = object.get_mut("instructions").and_then(Value::as_array_mut) {
+        for fragment in instructions {
+            if let Some(fields) = fragment.as_object_mut() {
+                fields.remove("text");
+            }
+        }
+    }
+}
+
 /// One web backend state shared by all handlers and stream tasks.
 #[derive(Clone)]
 pub struct WebState {
@@ -645,7 +677,9 @@ impl WebState {
         let mut snapshot = if let Some(daemon) = &self.daemon {
             daemon.snapshot_tui()
         } else {
-            lock(&self.inner).snapshot()
+            let mut snapshot = lock(&self.inner).snapshot();
+            strip_fixture_lean_sections(&mut snapshot);
+            snapshot
         };
         self.attach_plugin_controls(&mut snapshot, automata_core::Surface::Tui);
         self.attach_presence(&mut snapshot);
@@ -10174,6 +10208,24 @@ capabilities = ["ui:block"]
             )
             .expect("legacy automata-ui command alias resolves");
         assert_eq!(command["plugin_command"]["plugin"], "automata-ui");
+    }
+
+    #[test]
+    fn tui_fixture_snapshot_is_lean_like_the_daemon_projection() {
+        let web = WebState::new(0);
+        let lean = web.snapshot_tui();
+        let full = web.snapshot();
+        assert!(lean.get("terminal_snapshot").is_none());
+        assert!(lean.get("terminal_deltas").is_none());
+        assert!(lean.get("hidden_transcript").is_none());
+        assert!(lean["repl"].get("cells").is_none());
+        assert!(full.get("terminal_snapshot").is_some());
+        if let Some(round) = lean["context"]["rounds"].as_array().and_then(|r| r.first())
+            && let Some(full_round) = full["context"]["rounds"].as_array().and_then(|r| r.first())
+            && full_round.get("messages").is_some()
+        {
+            assert!(round.get("messages").is_none());
+        }
     }
 
     #[test]
