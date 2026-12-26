@@ -69,6 +69,7 @@ async function test(name, fn) {
     console.log(`not ok - ${name}: ${error?.message || error}`);
   }
 }
+
 function assert(condition, message) {
   if (!condition) throw new Error(message || 'assertion failed');
 }
@@ -88,6 +89,16 @@ async function fresh(scenario = 'showcase', width = 1280, height = 800) {
   await page.setViewportSize({ width, height });
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByTestId('session-title').waitFor();
+}
+async function showView(target, view) {
+  await target.getByTestId(`view-tab-${view}`).click();
+  await target.waitForFunction(
+    (wanted) =>
+      document
+        .querySelector(`[data-testid="view-tab-${wanted}"]`)
+        ?.getAttribute('aria-selected') === 'true',
+    view,
+  );
 }
 
 await waitHealth();
@@ -113,9 +124,9 @@ await test('showcase opens with title, sessions, transcript and inspector', asyn
     (await page.getByTestId('session-title').innerText()) === 'Fix streamed parser',
     'session title',
   );
-  await page.getByTestId('terminal-view').waitFor();
-  assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
+  await page.getByTestId('transcript-scroll').waitFor();
   assert(await page.getByTestId('say-math').isVisible(), 'math block visible');
+  assert(await page.getByTestId('terminal-summary-card').isVisible(), 'terminal summary visible');
   assert(
     (await page.getByTestId('status-pill').innerText()).toLowerCase().includes('complete'),
     'status complete',
@@ -126,6 +137,9 @@ await test('showcase opens with title, sessions, transcript and inspector', asyn
     (await page.locator('.topbar-brand').innerText()).toLowerCase().includes('automata'),
     'brand',
   );
+  await showView(page, 'terminals');
+  await page.getByTestId('terminals-view').waitFor();
+  assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
   assert(consoleErrors.length === 0, `console errors: ${consoleErrors.join('; ')}`);
   await page.screenshot({ path: path.join(artifacts, 'desktop-showcase.png') });
 });
@@ -249,7 +263,7 @@ await test('plugin commands run from slash, palette and keybinding with validate
   );
   await page.getByTestId('topbar-palette').click();
   await page.getByTestId('command-palette').waitFor();
-  await page.getByTestId('palette-input').fill('Show Go plugin status');
+  await page.getByTestId('palette-input').fill('Show automata-ui status');
   const paletteCommand = page.getByTestId('palette-item-automata-ui.status');
   await paletteCommand.waitFor();
   await paletteCommand.click();
@@ -324,10 +338,8 @@ await test('hostile plugin document fails closed while host permission controls 
     'protected region diagnostic: ' + (await error.innerText()),
   );
   await page.getByTestId('permission-approve-perm_demo').click();
-  await page.waitForFunction(() =>
-    document
-      .querySelector('[data-testid="permission-perm_demo"]')
-      ?.textContent?.includes('Permission approved'),
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="permission-perm_demo"]') === null,
   );
   assert(
     (await page.getByTestId('status-pill').innerText()).toLowerCase().includes('complete'),
@@ -379,6 +391,7 @@ await test('thought disclosure expands and collapses', async () => {
 
 await test('traceback disclosure toggles', async () => {
   await fresh('showcase');
+  await showView(page, 'terminals');
   await page.getByTestId('traceback-toggle-2').click();
   await page.getByTestId('traceback-2').waitFor();
   assert(
@@ -415,6 +428,7 @@ await test('artifact drawer opens for first and second artifact and closes by bu
 
 await test('owner runs a live terminal command and sees output', async () => {
   await fresh('terminal');
+  await showView(page, 'terminals');
   const before = await page.locator('.terminal-run').count();
   await page.getByTestId('terminal-input-main').fill("print('terminal web probe')");
   await page.getByTestId('terminal-run-main').click();
@@ -424,11 +438,12 @@ await test('owner runs a live terminal command and sees output', async () => {
     { timeout: 8000 },
   );
   await page.waitForFunction(
-    () => document.querySelector('.transcript')?.textContent?.includes('live output'),
+    () =>
+      document.querySelector('[data-testid="terminal-main"]')?.textContent?.includes('live output'),
     null,
     { timeout: 8000 },
   );
-  const text = await page.locator('.terminal-view').innerText();
+  const text = await page.getByTestId('terminals-view').innerText();
   assert(text.includes('primary python'), 'terminal purpose visible');
   assert(text.includes('live output'), 'live terminal output visible');
 });
@@ -474,7 +489,9 @@ await test('inspector tabs switch content', async () => {
   );
   await page.getByTestId('inspector-tab-plugins').click();
   assert(
-    (await page.locator('.inspector-panel').innerText()).toLowerCase().includes('go ui plugins'),
+    (await page.locator('.inspector-panel').innerText())
+      .toLowerCase()
+      .includes('automata ui plugins'),
     'plugins panel',
   );
   const pluginText = await page.getByTestId('plugin-pane').innerText();
@@ -502,7 +519,7 @@ await test('command palette opens, filters, runs and closes with keyboard', asyn
     'palette input focused',
   );
   await page.getByTestId('palette-input').fill('folio');
-  await page.getByTestId('palette-item-style:folio').waitFor();
+  await page.getByTestId('palette-item-style-folio').waitFor();
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.documentElement.dataset.style === 'folio');
   await page.keyboard.press('Control+k');
@@ -515,6 +532,7 @@ await test('command palette opens, filters, runs and closes with keyboard', asyn
     body: JSON.stringify({ type: 'set_style', style: 'loom' }),
   });
   await page.waitForFunction(() => document.documentElement.dataset.style === 'loom');
+  await page.evaluate(() => localStorage.removeItem('automata.style'));
 });
 
 await test('help dialog opens from button, close button and Escape/F1', async () => {
@@ -570,6 +588,7 @@ await test('permission deny scenario records refusal and keeps server honest', a
   await page.waitForFunction(
     () => document.querySelector('[data-testid="permission-perm_demo"]') === null,
   );
+  await showView(page, 'terminals');
   await page.getByTestId('traceback-toggle-0').click();
   assert(
     (await page.getByTestId('traceback-0').innerText()).includes('permission.denied'),
@@ -586,6 +605,7 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
   await page.waitForFunction(
     () => document.querySelector('[data-testid="session-title"]')?.textContent === 'New session',
   );
+  await showView(page, 'conversation');
   await page.getByTestId('composer-input').fill('Compute a cell now');
   await page.getByTestId('composer-submit').click();
   await page.waitForFunction(
@@ -601,6 +621,9 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
   assert(text.includes('Compute a cell now'), 'user block');
   assert(text.includes('computed 42'), 'cell output');
   assert(text.includes('Live check'), 'final answer');
+  await showView(page, 'terminals');
+  const terminalText = await page.getByTestId('terminals-view').innerText();
+  assert(terminalText.includes('computed 42'), 'cell output in terminal view');
   await page.getByTestId('composer-input').fill('Compute again');
   await page.getByTestId('composer-input').press('Enter');
   await page.waitForFunction(() => document.querySelectorAll('.terminal-run').length >= 2, null, {
@@ -715,10 +738,11 @@ await test('mobile 390 overlays: sidebar and inspector open/close with backdrop/
 
 await test('long 96-run terminal scenario stays navigable', async () => {
   await fresh('long', 1280, 800);
+  await showView(page, 'terminals');
   await page.getByTestId('terminal-run-95').waitFor();
   const count = await page.locator('.terminal-run').count();
   assert(count === 96, 'expected 96 terminal runs, got ' + count);
-  await page.getByTestId('transcript-scroll').evaluate((el) => {
+  await page.locator('.view-wrap').evaluate((el) => {
     el.scrollTop = 0;
   });
   assert(
@@ -819,6 +843,20 @@ await test('harness pause queues prompts with edit, clear, take and resume contr
     (await page.locator('.queue-item').innerText()).includes('Queued while paused'),
     'queued text visible',
   );
+  assert(
+    (await page.getByTestId('queue-mode-toggle').innerText()).includes('Next round'),
+    'queue mode defaults to next round',
+  );
+  await page.getByTestId('queue-mode-toggle').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="queue-mode-toggle"]')?.getAttribute('aria-pressed') ===
+      'false',
+  );
+  assert(
+    (await page.getByTestId('queue-mode-toggle').innerText()).includes('Next turn'),
+    'queue mode toggled to next turn',
+  );
   await page.getByTestId('queue-mode-toggle').click();
   await page.waitForFunction(
     () =>
@@ -827,7 +865,7 @@ await test('harness pause queues prompts with edit, clear, take and resume contr
   );
   assert(
     (await page.getByTestId('queue-mode-toggle').innerText()).includes('Next round'),
-    'queue mode toggled',
+    'queue mode toggled back to next round',
   );
   await page.screenshot({ path: path.join(artifacts, 'queue-paused.png') });
   const itemTestId = await page
@@ -885,10 +923,15 @@ await test('rewind, undo rewind and fork use confirmed conversation boundaries',
       ?.textContent?.includes('Conversation rewound to message 0'),
   );
   assert(await page.getByTestId('rewind-undo').isVisible(), 'undo rewind button shown');
+  await showView(page, 'terminals');
   assert((await page.locator('.terminal-run').count()) === 0, 'later terminal runs hidden');
+  await showView(page, 'conversation');
   await page.getByTestId('rewind-undo').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="rewind-undo"]'));
+  await showView(page, 'terminals');
   await page.getByTestId('terminal-run-4').waitFor();
   assert((await page.locator('.terminal-run').count()) === 5, 'rewind undo restores terminal runs');
+  await showView(page, 'conversation');
   await page.getByTestId('rewind-0').click();
   await page.getByTestId('rewind-dialog').waitFor();
   await page.getByTestId('rewind-fork-confirm').click();
@@ -1117,7 +1160,10 @@ await test('offline banner keeps cached state, reconnect and failed action retry
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   await page.getByTestId('connection-banner').waitFor();
   assert(await page.getByTestId('reconnect').isVisible(), 'reconnect visible');
-  assert(await page.getByTestId('terminal-view').isVisible(), 'cached transcript visible offline');
+  assert(
+    await page.getByTestId('transcript-scroll').isVisible(),
+    'cached transcript visible offline',
+  );
   await page.screenshot({ path: path.join(artifacts, 'offline-banner.png') });
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForFunction(() => !document.querySelector('[data-testid="connection-banner"]'));
@@ -1840,30 +1886,29 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
 
 await test('terminal view renders semantic cells, safe text and owner controls', async () => {
   await fresh('terminal');
-  const view = page.getByTestId('terminal-view');
+  await showView(page, 'terminals');
+  const view = page.getByTestId('terminals-view');
   await view.waitFor();
-  for (const id of ['main', 'worker', 'build', 'retired']) {
-    await page.getByTestId('terminal-' + id).waitFor();
+  const terminals = [
+    { id: 'main', state: 'idle', tools: ['automata.terminal.run', 'automata.fs.edit'] },
+    { id: 'worker', state: 'running', tools: ['automata.knowledge.search'] },
+    { id: 'build', state: 'exited', tools: ['automata.terminal.start'] },
+    { id: 'retired', state: 'terminated', tools: ['automata.terminal.run'] },
+  ];
+  for (const terminal of terminals) {
+    await page.getByTestId('terminal-tab-' + terminal.id).click();
+    await page.getByTestId('terminal-' + terminal.id).waitFor();
+    assert(
+      (await page.getByTestId('terminal-state-' + terminal.id).innerText()) === terminal.state,
+      terminal.id + ' ' + terminal.state,
+    );
+    const tools = await page.getByTestId('terminal-tools-' + terminal.id).innerText();
+    for (const tool of terminal.tools) {
+      assert(tools.includes(tool), terminal.id + ' REPL-Tools ' + tools);
+    }
   }
-  assert((await page.getByTestId('terminal-state-main').innerText()) === 'idle', 'main idle');
-  const mainTools = await page.getByTestId('terminal-tools-main').innerText();
-  assert(
-    mainTools.includes('automata.terminal.run') && mainTools.includes('automata.fs.edit'),
-    'main REPL-Tools ' + mainTools,
-  );
-  const workerTools = await page.getByTestId('terminal-tools-worker').innerText();
-  assert(workerTools.includes('automata.knowledge.search'), 'worker REPL-Tools ' + workerTools);
-  const buildTools = await page.getByTestId('terminal-tools-build').innerText();
-  assert(buildTools.includes('automata.terminal.start'), 'build REPL-Tools ' + buildTools);
-  assert(
-    (await page.getByTestId('terminal-state-worker').innerText()) === 'running',
-    'worker running',
-  );
-  assert((await page.getByTestId('terminal-state-build').innerText()) === 'exited', 'build exited');
-  assert(
-    (await page.getByTestId('terminal-state-retired').innerText()) === 'terminated',
-    'retired terminated',
-  );
+  await page.getByTestId('terminal-tab-main').click();
+  await page.getByTestId('terminal-main').waitFor();
   assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
   assert(await page.getByTestId('terminal-table').isVisible(), 'table semantic cell visible');
   assert(await page.getByTestId('terminal-markdown').isVisible(), 'markdown semantic cell visible');
@@ -1878,7 +1923,7 @@ await test('terminal view renders semantic cells, safe text and owner controls',
   assert(!text.includes('javascript:'), 'javascript link stripped');
   assert(!text.includes('http://evil'), 'remote image stripped');
   assert(
-    (await page.locator('.terminal-view script').count()) === 0,
+    (await page.locator('.terminals-workspace script').count()) === 0,
     'no injected script elements',
   );
   assert((await page.locator('article.cell').count()) === 0, 'no REPL cell cards');
@@ -1905,15 +1950,19 @@ await test('terminal view renders semantic cells, safe text and owner controls',
 
 await test('terminal tabs and replay journal browser support review and fork affordances', async () => {
   await fresh('terminal');
+  await showView(page, 'terminals');
   const tabs = page.getByTestId('terminal-tabs');
   await tabs.waitFor();
   for (const id of ['main', 'worker', 'build', 'retired']) {
     const tab = page.getByTestId('terminal-tab-' + id);
     await tab.waitFor();
-    assert((await tab.getAttribute('href')) === '#terminal-' + id, 'terminal tab anchor ' + id);
-    const label = await tab.getAttribute('aria-label');
-    assert(label?.includes(id), 'terminal tab label ' + label);
+    assert((await tab.getAttribute('role')) === 'tab', 'terminal tab role ' + id);
+    assert((await tab.innerText()).includes(id), 'terminal tab label ' + id);
+    await tab.click();
+    await page.getByTestId('terminal-' + id).waitFor();
   }
+  await page.getByTestId('terminal-tab-main').click();
+  await page.getByTestId('terminal-main').waitFor();
   const journal = page.getByTestId('replay-journal');
   await journal.waitFor();
   assert((await page.locator('.replay-run').count()) >= 2, 'replay runs listed');
@@ -1942,6 +1991,7 @@ await test('terminal tabs and replay journal browser support review and fork aff
 
 await test('observer terminal view is read-only, receives live output and refuses mutations after reload', async () => {
   await fresh('terminal');
+  await showView(page, 'terminals');
   const observerPage = await context.newPage();
   observerPage.setDefaultTimeout(8000);
   const observerErrors = [];
@@ -1951,7 +2001,9 @@ await test('observer terminal view is read-only, receives live output and refuse
   observerPage.on('pageerror', (error) => observerErrors.push(error.message));
   try {
     await observerPage.goto(base + '/?observer=1', { waitUntil: 'domcontentloaded' });
-    await observerPage.getByTestId('terminal-view').waitFor();
+    await observerPage.getByTestId('session-title').waitFor();
+    await showView(observerPage, 'terminals');
+    await observerPage.getByTestId('terminals-view').waitFor();
     await observerPage.getByTestId('observer-badge').waitFor();
     assert(
       (await observerPage.getByTestId('observer-badge').innerText())
@@ -2024,6 +2076,8 @@ await test('observer terminal view is read-only, receives live output and refuse
       assert(body.code === 'terminal.read_only', action.type + ' code: ' + JSON.stringify(body));
     }
     await observerPage.reload({ waitUntil: 'domcontentloaded' });
+    await observerPage.getByTestId('session-title').waitFor();
+    await showView(observerPage, 'terminals');
     await observerPage.getByTestId('observer-badge').waitFor();
     assert(
       (await observerPage.getByTestId('terminal-input-main').count()) === 0,

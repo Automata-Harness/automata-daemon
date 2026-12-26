@@ -211,6 +211,16 @@ async function test(name, fn) {
 function assert(cond, msg) {
   if (!cond) throw new Error(msg || 'assertion failed');
 }
+async function showView(target, view) {
+  await target.getByTestId(`view-tab-${view}`).click();
+  await target.waitForFunction(
+    (wanted) =>
+      document
+        .querySelector(`[data-testid="view-tab-${wanted}"]`)
+        ?.getAttribute('aria-selected') === 'true',
+    view,
+  );
+}
 
 let browser;
 try {
@@ -270,14 +280,20 @@ try {
     );
     const text = await page.locator('.transcript').innerText();
     assert(text.includes('Compute through the real daemon'), 'user block');
-    assert(text.includes('fixture ran'), 'kernel stdout projected: ' + text.slice(0, 400));
-    assert(text.includes('42'), 'kernel result projected');
     assert(text.includes('Fixture done'), 'final answer say projected');
+    await showView(page, 'terminals');
+    const terminalText = await page.getByTestId('terminals-view').innerText();
+    assert(
+      terminalText.includes('fixture ran'),
+      'kernel stdout projected: ' + terminalText.slice(0, 400),
+    );
+    assert(terminalText.includes('42'), 'kernel result projected');
     const run = page.getByTestId('terminal-run-0');
     assert((await run.innerText()).toLowerCase().includes('ok'), 'terminal run done');
   });
 
   await test('rerun executes in real sandboxed kernel as new terminal run', async () => {
+    await showView(page, 'terminals');
     await page.getByTestId('terminal-rerun-0').click();
     await page.waitForFunction(() => document.querySelectorAll('.terminal-run').length >= 2, null, {
       timeout: 15000,
@@ -300,6 +316,7 @@ try {
   });
 
   await test('permission ask from real daemon can be approved in Web UI', async () => {
+    await showView(page, 'conversation');
     await page.getByTestId('composer-input').fill('Write a file with permission');
     await page.getByTestId('composer-submit').click();
     await page.getByTestId('permission-approve-perm_1').waitFor({ timeout: 15000 });
