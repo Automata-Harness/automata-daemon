@@ -104,6 +104,7 @@ fn run_in_with_launcher_env(
         .env("XDG_STATE_HOME", state_home.path())
         .env("HOME", &config_home)
         .env("AUTOMATA_PYTHON_PATH", python_path())
+        .env("AUTOMATA_KERNEL_TEST_BASH", "1")
         .env("AUTOMATA_SANDBOX_EXEC", launcher);
     for (name, value) in env {
         command.env(name, value);

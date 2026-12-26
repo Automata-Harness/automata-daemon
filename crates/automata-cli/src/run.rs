@@ -4871,6 +4871,11 @@ fn kernel_spec(
         "AUTOMATA_SESSION_DIR".into(),
         session.display().to_string().into(),
     ));
+    if std::env::var("AUTOMATA_KERNEL_TEST_BASH").as_deref() == Ok("1") {
+        // Test-only compatibility switch for pre-terminal kernel fixtures.
+        spec.env_set
+            .push(("AUTOMATA_KERNEL_TEST_BASH".into(), "1".into()));
+    }
     spec.env_set
         .push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
     spec.stderr_log = session.join(STDERR_LOG);
