@@ -2253,6 +2253,12 @@ fn base_url_of(entry: &automata_config::ProviderEntry, live: &Live) -> String {
 
 /// Run the command and return the process exit code.
 fn run(invocation: &Invocation) -> ExitCode {
+    if let Err(error) = crate::init::ensure_workspace_ready(&invocation.root) {
+        output::err(&format!(
+            "automata run: cannot initialize the workspace: {error}\n"
+        ));
+        return ExitCode::from(2);
+    }
     run_with_trust(invocation, automata_config::default_trust_path().as_deref())
 }
 

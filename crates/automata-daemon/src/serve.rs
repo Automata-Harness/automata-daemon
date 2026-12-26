@@ -292,6 +292,11 @@ pub enum ServeError {
         /// Diagnostic message naming component, file and key.
         message: String,
     },
+    /// The workspace could not be initialized automatically.
+    Workspace {
+        /// Actionable reason.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ServeError {
@@ -317,6 +322,9 @@ impl std::fmt::Display for ServeError {
                     f,
                     "cannot stage the initial configuration generation: {message}"
                 )
+            }
+            ServeError::Workspace { message } => {
+                write!(f, "cannot initialize the workspace: {message}")
             }
             ServeError::Unexpandable { value } => write!(
                 f,
@@ -388,7 +396,8 @@ impl std::error::Error for ServeError {
             | ServeError::Policy { .. }
             | ServeError::Peer { .. }
             | ServeError::Remote { .. }
-            | ServeError::Generation { .. } => None,
+            | ServeError::Generation { .. }
+            | ServeError::Workspace { .. } => None,
         }
     }
 }
@@ -566,6 +575,10 @@ fn start_with_trust(
     web_port: Option<u16>,
 ) -> Result<(), ServeError> {
     detach_if_started()?;
+    // Initialize a fresh workspace automatically: marker, config, vault layout
+    // and a valid seeded project registry. Existing files are preserved.
+    automata_cli::ensure_workspace_ready(root)
+        .map_err(|message| ServeError::Workspace { message })?;
     // One layer set for the whole daemon: the resolver answers the socket path,
     // and the launcher reads the same layers for the `[permissions]` table. A
     // second `discover` call would be a second answer to "which layer is this".

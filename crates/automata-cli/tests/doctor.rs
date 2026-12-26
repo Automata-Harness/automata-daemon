@@ -1424,6 +1424,38 @@ fn init_creates_the_vault_layout_and_is_idempotent() -> Result<(), Box<dyn std::
     Ok(())
 }
 
+#[test]
+fn init_seeds_and_preserves_a_project_registry() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new("init-registry")?;
+    let config_home = root.join("config-home");
+    std::fs::create_dir_all(&config_home)?;
+    let target = root.join("my-repo");
+    std::fs::create_dir_all(target.join("src"))?;
+    std::fs::write(target.join("src").join("lib.rs"), "pub fn open() {}\n")?;
+
+    let output = run_in(&config_home, &["init", "--root", &target.to_string_lossy()])?;
+    assert_eq!(code(&output)?, 0, "{}", stdout(&output));
+    let manifest = target.join(WORKSPACE_MARKER).join("projects.toml");
+    let seeded = std::fs::read_to_string(&manifest)?;
+    assert!(seeded.contains("id = \"my-repo\""), "{seeded}");
+    assert!(seeded.contains("languages = [\"rust\"]"), "{seeded}");
+    let registry = automata_workspace::Registry::load(&target)?;
+    assert_eq!(registry.projects().count(), 1);
+
+    // A second run keeps the existing manifest unchanged.
+    let again = run_in(&config_home, &["init", "--root", &target.to_string_lossy()])?;
+    assert_eq!(code(&again)?, 0, "{}", stdout(&again));
+    assert_eq!(std::fs::read_to_string(&manifest)?, seeded);
+
+    // An existing (even custom) registry is never overwritten.
+    let custom = "version = \"1.0\"\n\n[[project]]\nid = \"custom\"\nname = \"Custom\"\nroot = \".\"\nlanguages = [\"rust\"]\n";
+    std::fs::write(&manifest, custom)?;
+    let third = run_in(&config_home, &["init", "--root", &target.to_string_lossy()])?;
+    assert_eq!(code(&third)?, 0, "{}", stdout(&third));
+    assert_eq!(std::fs::read_to_string(&manifest)?, custom);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The LSP and kernel checks are real: they resolve what a run would use.
 //

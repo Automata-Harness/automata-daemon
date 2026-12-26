@@ -28,10 +28,15 @@
 //! overwrites a note. `Vault::init` creates directories; nothing here opens a
 //! note for writing.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use automata_core::WORKSPACE_MARKER;
 use automata_vault::Vault;
+use automata_workspace::{Language, ProjectId, Registry};
 
 use crate::options;
 use crate::output;
@@ -79,55 +84,233 @@ where
     run(&options.root)
 }
 
-/// Create the workspace and report what is there.
-fn run(root: &Path) -> ExitCode {
+/// What ensuring a workspace created or repaired.
+pub struct WorkspaceReady {
+    /// The marker directory (`.automata`).
+    pub workspace: PathBuf,
+    /// Whether the marker existed before this call.
+    pub existed: bool,
+    /// Config files created by bootstrap.
+    pub config_created: Vec<PathBuf>,
+    /// Config files migrated by bootstrap.
+    pub config_migrated: Vec<PathBuf>,
+    /// The workspace vault root.
+    pub vault: PathBuf,
+    /// Whether a project registry was seeded.
+    pub registry_seeded: bool,
+}
+
+/// Ensure a workspace is usable: marker, config bootstrap, vault layout and a
+/// valid project registry when none exists.
+///
+/// Hosts call this at startup so a fresh directory is initialized without an
+/// explicit `automata init`. It is idempotent, preserves existing config and
+/// registries, and never touches notes or project source files.
+///
+/// # Errors
+///
+/// Returns the first failure as an actionable message.
+pub fn ensure_workspace_ready(root: &Path) -> Result<WorkspaceReady, String> {
     let workspace = root.join(automata_vault::layout::AI_DIR);
     let existed = workspace.is_dir();
+    fs::create_dir_all(&workspace)
+        .map_err(|error| format!("cannot create {}: {error}", workspace.display()))?;
+    let report = automata_config::ensure_startup_for(root)
+        .map_err(|error| format!("config bootstrap failed: {error}"))?;
+    let vault = Vault::init(root).map_err(|error| error.to_string())?;
+    let registry_seeded = seed_projects(root)?;
+    Ok(WorkspaceReady {
+        workspace,
+        existed,
+        config_created: report.created,
+        config_migrated: report.migrated,
+        vault: vault.root().to_path_buf(),
+        registry_seeded,
+    })
+}
 
-    if let Err(error) = std::fs::create_dir_all(&workspace) {
-        output::err(&format!(
-            "automata init: cannot create {}: {error}\n",
-            workspace.display()
-        ));
-        return ExitCode::from(1);
+fn seed_projects(root: &Path) -> Result<bool, String> {
+    let marker = root.join(WORKSPACE_MARKER);
+    let manifest = marker.join("projects.toml");
+    if manifest.exists() {
+        return Ok(false);
     }
+    let fragments = marker.join("projects");
+    let has_fragments = fs::read_dir(&fragments).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "toml") && entry.path().is_file()
+        })
+    });
+    let text = if has_fragments {
+        "version = \"1.0\"\n".to_owned()
+    } else {
+        seed_manifest(root)?
+    };
+    fs::write(&manifest, &text)
+        .map_err(|error| format!("cannot write {}: {error}", manifest.display()))?;
+    if let Err(error) = Registry::load(root) {
+        let _ = fs::remove_file(&manifest);
+        return Err(format!("seeded registry is invalid: {error}"));
+    }
+    Ok(true)
+}
 
-    match automata_config::ensure_startup_for(root) {
-        Ok(report) => {
-            for path in &report.created {
-                output::out(&format!("created {}\n", path.display()));
+fn seed_manifest(root: &Path) -> Result<String, String> {
+    let languages = detect_languages(root);
+    let languages = if languages.is_empty() {
+        vec!["text".to_owned()]
+    } else {
+        languages
+    };
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("workspace")
+        .to_owned();
+    let id = project_id(&name);
+    let mut text = String::from("version = \"1.0\"\n\n[[project]]\n");
+    let _ = writeln!(text, "id = {}", toml_string(&id));
+    let _ = writeln!(text, "name = {}", toml_string(&name));
+    text.push_str("root = \".\"\n");
+    text.push_str("languages = [");
+    for (index, language) in languages.iter().enumerate() {
+        if index > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&toml_string(language));
+    }
+    text.push_str("]\n");
+    Ok(text)
+}
+
+fn toml_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn project_id(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    while slug.ends_with(['-', '_']) {
+        slug.pop();
+    }
+    if !slug.starts_with(|ch: char| ch.is_ascii_lowercase()) {
+        slug.insert_str(0, "project-");
+    }
+    slug.truncate(64);
+    while slug.ends_with(['-', '_']) {
+        slug.pop();
+    }
+    if slug.is_empty() || ProjectId::new(&slug).is_err() {
+        String::from("workspace")
+    } else {
+        slug
+    }
+}
+
+fn detect_languages(root: &Path) -> Vec<String> {
+    let mut languages = BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(directory) = stack.pop() {
+        if visited > 20_000 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            visited += 1;
+            if visited > 20_000 {
+                break;
             }
-            for path in &report.migrated {
-                output::out(&format!("migrated {}\n", path.display()));
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if path.is_dir() {
+                if matches!(
+                    name.as_ref(),
+                    ".git"
+                        | ".automata"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "build"
+                        | "worktrees"
+                        | "__pycache__"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if path.is_file()
+                && let Some(language) = automata_index::discovery::language_of(&path)
+                && Language::new(language.as_str()).is_ok()
+            {
+                languages.insert(language.as_str().to_owned());
             }
         }
-        Err(error) => {
-            output::err(&format!(
-                "automata init: config bootstrap failed: {error}\n"
-            ));
-            return ExitCode::from(1);
-        }
     }
+    languages.into_iter().collect()
+}
 
-    let vault = match Vault::init(root) {
-        Ok(vault) => vault,
+/// Create the workspace and report what is there.
+fn run(root: &Path) -> ExitCode {
+    let ready = match ensure_workspace_ready(root) {
+        Ok(ready) => ready,
         Err(error) => {
             output::err(&format!("automata init: {error}\n"));
             return ExitCode::from(1);
         }
     };
-
+    for path in &ready.config_created {
+        output::out(&format!("created {}\n", path.display()));
+    }
+    for path in &ready.config_migrated {
+        output::out(&format!("migrated {}\n", path.display()));
+    }
+    if ready.registry_seeded {
+        output::out(&format!(
+            "created {}\n",
+            root.join(WORKSPACE_MARKER).join("projects.toml").display()
+        ));
+    }
     output::out(&format!(
         "{} {}\nvault {}\n",
-        if existed { "workspace" } else { "created" },
-        workspace.display(),
-        vault.root().display()
+        if ready.existed {
+            "workspace"
+        } else {
+            "created"
+        },
+        ready.workspace.display(),
+        ready.vault.display()
     ));
     for visibility in automata_vault::Visibility::ALL {
         output::out(&format!(
             "  {:<10} {}\n",
             visibility.folder(),
-            vault.root().join(visibility.folder()).display()
+            ready.vault.join(visibility.folder()).display()
         ));
     }
     output::out(&format!(
