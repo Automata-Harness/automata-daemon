@@ -234,6 +234,7 @@ How to use:
 Good practices:
 - Ask a short, specific question and offer options when the choices are closed.
 - Treat the answer as the operator's instruction when it arrives.
+- Never use ask to get the operator to run a command or touch a path that your permissions deny; a denial is final, so choose an allowed alternative or report the block.
 - Use notify sparingly and name the concrete condition.
 - Call stop with a short reason once the task is complete.
 
@@ -4063,7 +4064,7 @@ fn prompt_identity(
 }
 
 /// The instruction sent to the active model for a new session's topic.
-const TOPIC_SYSTEM_PROMPT: &str = "You name coding sessions. Reply with only a short topic of 2 to 6 words, with no quotes or trailing punctuation.";
+const TOPIC_SYSTEM_PROMPT: &str = "You name coding sessions. Reply with only a short task description in the user's language, 2 to 6 words. Do not add a date, time, repository name, quotes or trailing punctuation.";
 
 /// The deterministic fallback topic used when the model is unavailable or
 /// returns nothing usable.
@@ -4164,51 +4165,18 @@ fn generate_model_topic(
 
 /// Format the default naming template when no template-shaped placeholder was
 /// supplied by the client.
-fn format_default_title(workspace: &Path, topic: &str, now_ms: u64) -> String {
+fn format_default_title(workspace: &Path, topic: &str, _now_ms: u64) -> String {
     let name = workspace
         .file_name()
         .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
         .unwrap_or("workspace");
-    let secs = now_ms / 1000;
-    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
-    let time_of_day = secs % 86_400;
-    let hh = time_of_day / 3600;
-    let mm = (time_of_day % 3600) / 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = i64::try_from(yoe).unwrap_or(i64::MAX) + era * 400 + i64::from(m <= 2);
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let lengths = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let day_of_year = lengths
-        .iter()
-        .take(usize::try_from(m.saturating_sub(1)).unwrap_or(0))
-        .sum::<u64>()
-        + d;
     let clean = if topic.trim().is_empty() {
         "New session"
     } else {
         topic.trim()
     };
-    format!("{name} D{day_of_year:03} @ {hh:02}:{mm:02} - {clean}")
+    format!("{name} - {clean}")
 }
 
 /// Generate the first-prompt session topic in the background and publish a
@@ -12757,6 +12725,15 @@ mod tests {
     // The item's evidence lists that command before this suite, and the gate
     // builds the workspace before it runs the tests.
     use super::*;
+
+    #[test]
+    fn default_title_uses_repo_and_topic_without_a_generated_date() {
+        let title =
+            format_default_title(Path::new("/work/automata"), "Fix parser", 1_700_000_000_000);
+        assert_eq!(title, "automata - Fix parser");
+        assert!(!title.contains(" @ "));
+        assert!(!title.contains(" D"));
+    }
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;

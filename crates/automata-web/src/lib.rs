@@ -3252,7 +3252,6 @@ impl State {
                 ],
             },
             plugins: vec![
-                json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
                 json!({"name": "automata-ui", "state": "active", "description": "Automata UI plugin: custom inspector panels rendered through scene fragments."}),
             ],
             ui_document: None,
@@ -3337,7 +3336,6 @@ impl State {
                 ],
             },
             plugins: vec![
-                json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
             ],
             ui_document: None,
         }
