@@ -692,6 +692,16 @@ impl WebState {
         snapshot
     }
 
+    /// Lean TUI snapshot with an optional read-only observer projection.
+    #[must_use]
+    pub fn snapshot_tui_with_observer(&self, observer: bool) -> Value {
+        let mut snapshot = self.snapshot_tui();
+        if observer {
+            crate::terminal::mark_observer(&mut snapshot);
+        }
+        snapshot
+    }
+
     fn merged_control_for(&self, surface: automata_core::Surface) -> Option<Value> {
         let views = self.plugins.surface_plugins(surface);
         let documents: Vec<Value> = views
@@ -4891,9 +4901,9 @@ async fn tui_state(
         automata_core::Surface::Tui,
         Some(automata_core::Surface::Tui),
     ) {
-        Ok(surface) => json_response(
+        Ok(_surface) => json_response(
             StatusCode::OK,
-            &web.snapshot_for_surface_with_observer(surface, query_observer(&query)),
+            &web.snapshot_tui_with_observer(query_observer(&query)),
         ),
         Err((status, body)) => json_response(status, &body),
     }
