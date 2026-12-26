@@ -948,3 +948,77 @@ fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
+    let cells: usize = std::env::var("AUTOMATA_STRESS_CELLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8);
+    let output: usize = std::env::var("AUTOMATA_STRESS_OUTPUT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4096);
+    let ws = workspace("tui-stress");
+    let state_dir = state_dir_for(&ws);
+    fs::write(
+        ws.join(".automata/workspace.toml"),
+        format!(
+            "version = \"1.0\"\n[workspace]\nname = \"automata-web-stress\"\nstate_dir = \"{}\"\n",
+            state_dir.display()
+        ),
+    )
+    .expect("config");
+    let state = start_daemon(&ws).expect("daemon starts");
+    let rt = runtime();
+    for index in 0..cells {
+        let code = format!("buf = 'x' * {output}\nprint({index}, len(buf))\nbuf");
+        loop {
+            if rt
+                .block_on(state.apply(&json!({"type": "repl", "code": code})))
+                .is_ok()
+            {
+                break;
+            }
+            let _ = wait_state(&state, |snapshot| snapshot["status"] == "complete");
+        }
+    }
+    let done = wait_state(&state, |snapshot| {
+        snapshot["status"] == "complete"
+            && snapshot["transcript"].as_array().map_or(0, |blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "cell")
+                    .count()
+            }) >= cells
+    });
+    let transcript_blocks = done["transcript"].as_array().map_or(0, Vec::len);
+    let mut lean_samples = Vec::new();
+    let mut full_samples = Vec::new();
+    let mut lean_bytes = 0usize;
+    let mut full_bytes = 0usize;
+    for _ in 0..7 {
+        let started = Instant::now();
+        let lean = state.snapshot_tui();
+        lean_samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        lean_bytes = serde_json::to_string(&lean).map_or(0, |text| text.len());
+        let started = Instant::now();
+        let full = state.snapshot();
+        full_samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        full_bytes = serde_json::to_string(&full).map_or(0, |text| text.len());
+    }
+    lean_samples.sort_by(|left, right| left.partial_cmp(right).expect("finite"));
+    full_samples.sort_by(|left, right| left.partial_cmp(right).expect("finite"));
+    let lean_p95 = lean_samples[lean_samples.len() - 1];
+    let full_p95 = full_samples[full_samples.len() - 1];
+    println!(
+        "tui_stress cells={cells} output={output} transcript_blocks={transcript_blocks} lean_bytes={lean_bytes} full_bytes={full_bytes} lean_p95_ms={lean_p95:.2} full_p95_ms={full_p95:.2}"
+    );
+    assert!(lean_bytes < full_bytes, "lean snapshot should be smaller");
+    assert!(
+        lean_p95 < 500.0,
+        "lean snapshot p95 {lean_p95:.2}ms exceeded 500ms"
+    );
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state_dir);
+}
