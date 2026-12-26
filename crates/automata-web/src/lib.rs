@@ -7791,7 +7791,7 @@ def send(value):
 
 def mode():
     try:
-        with open("behavior") as handle:
+        with open(os.path.join(os.environ.get("AUTOMATA_PLUGIN_DIR", "."), "behavior")) as handle:
             return handle.read().strip()
     except OSError:
         return "ok"
