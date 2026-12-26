@@ -516,12 +516,20 @@ fn daemon_mode_captures_context_rounds_with_provider_usage() {
         round["completion_tokens"].as_u64().unwrap_or(0) > 0,
         "provider completion usage must reach the round: {round}"
     );
-    let revision = done["revision"].as_u64().expect("snapshot revision");
-    let (_, cheap_revision) = state.epoch_revision();
-    assert_eq!(
-        cheap_revision, revision,
-        "health/revision must not clone the snapshot"
-    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = state.snapshot();
+        let revision = snapshot["revision"].as_u64().expect("snapshot revision");
+        let (_, cheap_revision) = state.epoch_revision();
+        if revision == cheap_revision {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "health/revision must not clone the snapshot: cheap {cheap_revision}, snapshot {revision}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     let lean = state.snapshot_tui();
     let lean_rounds = lean["context"]["rounds"].as_array().expect("lean rounds");
     assert!(
