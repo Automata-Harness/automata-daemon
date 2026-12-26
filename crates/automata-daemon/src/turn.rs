@@ -3719,25 +3719,142 @@ fn totals_view(totals: automata_budget::Totals) -> TotalsView {
 /// run starts. A model with no `price` record is absent from the table and its
 /// turns are `unknown`, never a zero the config did not state.
 fn price_table(resolved: &Resolved) -> automata_budget::PriceTable {
+    let store = automata_provider::discovery::ModelStore::default_store();
+    let profiles = store
+        .and_then(|store| store.load().ok())
+        .unwrap_or_default();
     resolved
         .config()
         .routing
         .models
         .iter()
         .filter_map(|(name, model)| {
-            model.price.map(|price| {
-                (
-                    name.clone(),
+            let model_id = model.model.as_deref().unwrap_or(name);
+            let provider_price = model
+                .provider
+                .as_deref()
+                .and_then(|provider| {
+                    let base_url = resolved
+                        .config()
+                        .providers
+                        .catalog
+                        .get(provider)
+                        .and_then(|entry| entry.base_url.as_deref());
+                    profiles
+                        .iter()
+                        .find(|profile| {
+                            profile.provider == provider
+                                && profile.model == model_id
+                                && base_url.is_none_or(|base_url| profile.base_url == base_url)
+                        })
+                        .and_then(|profile| profile.pricing.value())
+                        .and_then(provider_price_from_json)
+                });
+            let price = provider_price.or_else(|| {
+                model.price.map(|price| {
                     automata_budget::Price::new(
                         price.input,
                         price.cache_read,
                         price.cache_write,
                         price.output,
-                    ),
-                )
-            })
+                    )
+                })
+            })?;
+            Some((name.clone(), price))
         })
         .collect()
+}
+
+/// Convert one provider pricing object into the ledger's four rates.
+///
+/// OpenRouter-style endpoints report USD per token as decimal strings
+/// (`prompt`, `completion`, `input_cache_read`, `input_cache_write`).
+/// The ledger stores millionths of USD per million tokens, so each rate is
+/// multiplied by `1e12`. A missing prompt or completion rate leaves the model
+/// unpriced; absent cache rates bill as zero because the endpoint does not
+/// charge for that class.
+fn provider_price_from_json(pricing: &Value) -> Option<automata_budget::Price> {
+    let object = pricing.as_object()?;
+    let rate = |names: &[&str]| -> Option<u64> {
+        names
+            .iter()
+            .find_map(|name| object.get(*name))
+            .and_then(usd_per_token_to_micros_per_million)
+    };
+    let input = rate(&["prompt", "input", "input_cost_per_token"])?;
+    let output = rate(&["completion", "output", "output_cost_per_token"])?;
+    let cache_read = rate(&[
+        "input_cache_read",
+        "cache_read",
+        "cache_read_input_token_cost",
+        "prompt_cache_hit",
+    ])
+    .unwrap_or(0);
+    let cache_write = rate(&[
+        "input_cache_write",
+        "cache_write",
+        "cache_creation_input_token_cost",
+        "prompt_cache_miss",
+    ])
+    .unwrap_or(0);
+    Some(automata_budget::Price::new(
+        input,
+        cache_read,
+        cache_write,
+        output,
+    ))
+}
+
+/// Parse a USD-per-token rate into millionths of USD per million tokens.
+///
+/// Accepts decimal strings and numbers, including exponent notation, without
+/// passing through binary floating point for the common decimal form.
+fn usd_per_token_to_micros_per_million(value: &Value) -> Option<u64> {
+    let raw = match value {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let (mantissa, exponent) = match raw.split_once(|ch: char| ch == 'e' || ch == 'E') {
+        Some((mantissa, exponent)) => (
+            mantissa,
+            exponent.parse::<i32>().ok()?,
+        ),
+        None => (raw.as_str(), 0),
+    };
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    if negative {
+        return None;
+    }
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (mantissa, ""),
+    };
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut digits = String::with_capacity(whole.len() + fraction.len());
+    digits.push_str(whole);
+    digits.push_str(fraction);
+    let mantissa_value = digits.parse::<u128>().ok()?;
+    // value = mantissa_value * 10^(exponent - fraction.len())
+    // micros per million = value * 10^12
+    let scale = exponent + 12 - i32::try_from(fraction.len()).ok()?;
+    let micros = if scale >= 0 {
+        let factor = 10u128.checked_pow(u32::try_from(scale).ok()?)?;
+        mantissa_value.checked_mul(factor)?
+    } else {
+        let divisor = 10u128.checked_pow(u32::try_from(-scale).ok()?)?;
+        // Round to nearest micro.
+        (mantissa_value + divisor / 2) / divisor
+    };
+    u64::try_from(micros).ok()
 }
 
 /// The wire shape of the pool, with the credit figures the ledger derived.
@@ -27456,6 +27573,31 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
             explanation.layer
         );
         Ok(())
+    }
+
+    #[test]
+    fn provider_pricing_maps_usd_per_token_strings_to_ledger_micros() {
+        let pricing = serde_json::json!({
+            "prompt": "0.000001",
+            "completion": "0.0000025",
+            "input_cache_read": "0.00000025",
+            "input_cache_write": "0.000003"
+        });
+        let price = provider_price_from_json(&pricing).expect("pricing parses");
+        assert_eq!(price.input, 1_000_000);
+        assert_eq!(price.output, 2_500_000);
+        assert_eq!(price.cache_read, 250_000);
+        assert_eq!(price.cache_write, 3_000_000);
+
+        let exponent = serde_json::json!({"prompt": "1e-6", "completion": "2e-6"});
+        let price = provider_price_from_json(&exponent).expect("exponent pricing parses");
+        assert_eq!(price.input, 1_000_000);
+        assert_eq!(price.output, 2_000_000);
+        assert_eq!(price.cache_read, 0);
+        assert_eq!(price.cache_write, 0);
+
+        assert!(provider_price_from_json(&serde_json::json!({"prompt": "0.1"})).is_none());
+        assert!(provider_price_from_json(&serde_json::json!(null)).is_none());
     }
 
     /// The keys the config sheet asks for, plus the fourth open map.
