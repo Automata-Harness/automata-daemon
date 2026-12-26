@@ -5920,7 +5920,7 @@ impl Backend for Registry {
                 }
                 let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
                 let mode = match params.mode.as_deref() {
-                    Some("next_round") => crate::prompt_queue::QueueMode::NextRound,
+                    Some("next_round") | Some("steer") => crate::prompt_queue::QueueMode::NextRound,
                     Some("queue") | None => crate::prompt_queue::QueueMode::Queue,
                     Some(other) => {
                         return Err(Refusal::invalid_params(format!(
@@ -5954,7 +5954,9 @@ impl Backend for Registry {
                     return Err(Refusal::invalid_params("queue update needs non-empty text"));
                 }
                 let mode = match params.mode.as_deref() {
-                    Some("next_round") => Some(crate::prompt_queue::QueueMode::NextRound),
+                    Some("next_round") | Some("steer") => {
+                        Some(crate::prompt_queue::QueueMode::NextRound)
+                    }
                     Some("queue") => Some(crate::prompt_queue::QueueMode::Queue),
                     Some(other) => {
                         return Err(Refusal::invalid_params(format!(
@@ -9053,12 +9055,18 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     // `session_prompt`, so a prompt whose thread never started leaves no user
     // message behind.
     let display_text = prompt_display_text(&input.text, &input.caption, !input.images.is_empty());
+    let system_kind = match (input.origin, input.goal_turn) {
+        (TurnOrigin::Job, true) => "goal",
+        (TurnOrigin::Job, false) => "wake",
+        (TurnOrigin::Prompt, _) => "",
+    };
     input.events.emit(
         "prompt.submitted",
         serde_json::json!({
             "run": run.to_string(),
             "text": display_text,
             "origin": input.origin.as_str(),
+            "system_kind": system_kind,
         }),
     );
     {
@@ -10750,7 +10758,16 @@ impl automata_agent::Tools for RunTools {
         };
         let mut turns = Vec::new();
         for claim in claims {
-            turns.push(claim.prompt.text.clone());
+            let text = claim.prompt.text.clone();
+            let _ = self.events.emit(
+                "prompt.injected",
+                serde_json::json!({
+                    "run": self.events.run.to_string(),
+                    "text": text,
+                    "origin": "steer",
+                }),
+            );
+            turns.push(text);
             let _ = queue.finish_claim(&claim.claim, crate::prompt_queue::ClaimOutcome::Completed);
         }
         turns

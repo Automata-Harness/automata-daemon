@@ -32,7 +32,7 @@ use automata_proto::method::{
 use automata_ui::projection::{
     QueueDispatchProjection, QueueItemProjection, apply_closing_display, apply_reasoning_block,
     apply_reasoning_delta, fork_transcript, hide_rewound_suffix, invalidate_after_rewind,
-    restore_rewound_suffix,
+    restore_rewound_suffix, stream_key,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -1116,26 +1116,99 @@ impl DaemonRuntime {
                     let message_id = format!("user-{}", event.seq);
                     let text = data.get("text").and_then(Value::as_str).unwrap_or("");
                     let origin = data.get("origin").and_then(Value::as_str).unwrap_or("user");
-                    if let Some(pending) = session.transcript.iter_mut().rev().find(|block| {
-                        block.get("type") == Some(&json!("user"))
-                            && block.get("pending") == Some(&json!(true))
-                            && block.get("text").and_then(Value::as_str) == Some(text)
-                    }) {
-                        pending["id"] = json!(message_id);
-                        pending["origin"] = json!(origin);
-                        if let Some(object) = pending.as_object_mut() {
-                            object.remove("pending");
+                    if origin == "user" {
+                        if let Some(pending) = session.transcript.iter_mut().rev().find(|block| {
+                            block.get("type") == Some(&json!("user"))
+                                && block.get("pending") == Some(&json!(true))
+                                && block.get("text").and_then(Value::as_str) == Some(text)
+                        }) {
+                            pending["id"] = json!(message_id);
+                            pending["origin"] = json!(origin);
+                            if let Some(object) = pending.as_object_mut() {
+                                object.remove("pending");
+                            }
+                        } else {
+                            session.transcript.push(json!({
+                                "type": "user", "id": message_id,
+                                "text": text, "origin": origin
+                            }));
                         }
                     } else {
+                        let kind = data
+                            .get("system_kind")
+                            .and_then(Value::as_str)
+                            .filter(|kind| !kind.is_empty())
+                            .unwrap_or(origin);
+                        let summary = text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(160)
+                            .collect::<String>();
+                        let title = match kind {
+                            "goal" => "Goal continuation",
+                            "wake" => "Harness wake",
+                            "notification" => "Notification",
+                            "wait" => "Wait signal",
+                            other => other,
+                        };
                         session.transcript.push(json!({
-                            "type": "user", "id": message_id,
-                            "text": text, "origin": origin
+                            "type": "system",
+                            "id": format!("system-{}", event.seq),
+                            "system_kind": kind,
+                            "title": title,
+                            "summary": summary,
+                            "text": text,
+                            "collapsed": true,
                         }));
                     }
                     if let Some(checkpoint) = pending_checkpoint {
                         session.workspace_checkpoints.insert(message_id, checkpoint);
                     }
                     session.run_events.push(json!({"label": "Prompt submitted", "detail": format!("seq {}", event.seq)}));
+                }
+                "notify.raised" => {
+                    let message = data.get("message").and_then(Value::as_str).unwrap_or("");
+                    if !message.is_empty() {
+                        let severity = data
+                            .get("severity")
+                            .and_then(Value::as_str)
+                            .unwrap_or("info");
+                        session.transcript.push(json!({
+                            "type": "system",
+                            "id": format!("system-notify-{}", event.seq),
+                            "system_kind": "notification",
+                            "title": severity,
+                            "summary": message.lines().next().unwrap_or("").chars().take(160).collect::<String>(),
+                            "text": message,
+                            "severity": severity,
+                            "collapsed": true,
+                        }));
+                    }
+                }
+                "prompt.injected" => {
+                    session.status = String::from("streaming");
+                    let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+                    let origin = data
+                        .get("origin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("steer");
+                    if !text.is_empty() {
+                        if let Some(position) = session
+                            .queue
+                            .iter()
+                            .position(|item| item.get("text").and_then(Value::as_str) == Some(text))
+                        {
+                            session.queue.remove(position);
+                        }
+                        session.transcript.push(json!({
+                            "type": "user",
+                            "id": format!("user-injected-{}", event.seq),
+                            "text": text,
+                            "origin": origin,
+                        }));
+                    }
                 }
                 "run.started" => {
                     session.status = String::from("streaming");
@@ -1146,9 +1219,12 @@ impl DaemonRuntime {
                 "turn.delta" => {
                     let text = data.get("text").and_then(Value::as_str).unwrap_or("");
                     if !text.is_empty() {
-                        let run = data.get("run").and_then(Value::as_str).map(str::to_owned);
-                        if run != session.current_run {
-                            session.current_run = run;
+                        let key = stream_key(data);
+                        let contiguous = session
+                            .delta_block
+                            .is_some_and(|index| index + 1 == session.transcript.len());
+                        if session.current_run.as_deref() != Some(key.as_str()) || !contiguous {
+                            session.current_run = Some(key);
                             session.delta_block = None;
                         }
                         if let Some(index) = session.delta_block {
@@ -1177,8 +1253,8 @@ impl DaemonRuntime {
                 "reasoning.block" => {
                     apply_reasoning_block(
                         &mut session.transcript,
-                        session.thought_block,
-                        &session.reasoning_run,
+                        &mut session.thought_block,
+                        &mut session.reasoning_run,
                         &event.data,
                     );
                 }
@@ -2423,7 +2499,7 @@ impl DaemonRuntime {
                         ActionError::new("invalid_request", "message no longer exists")
                     })?;
                     let kind = target.get("type").and_then(Value::as_str).unwrap_or("");
-                    if !matches!(kind, "user" | "say" | "closing" | "thought") {
+                    if !matches!(kind, "user" | "system" | "say" | "closing" | "thought") {
                         return Err(ActionError::new(
                             "unsafe_boundary",
                             "fork only at a completed message boundary",
@@ -3388,8 +3464,8 @@ mod tests {
         );
         apply_reasoning_block(
             &mut session.transcript,
-            session.thought_block,
-            &session.reasoning_run,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
             &json!({"run": "run-1", "kind": "redacted_thinking", "displayable": false}),
         );
         assert_eq!(session.transcript.len(), 1);
@@ -3402,10 +3478,41 @@ mod tests {
         // second unavailable block.
         apply_reasoning_block(
             &mut session.transcript,
-            session.thought_block,
-            &session.reasoning_run,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
             &json!({"run": "run-2", "kind": "thinking", "displayable": true}),
         );
         assert_eq!(session.transcript.len(), 1);
+    }
+
+    #[test]
+    fn reasoning_and_answers_split_by_call_in_event_order() {
+        let mut session = DaemonSession::new(
+            String::from("sess_calls"),
+            String::from("Calls"),
+            "fixture-model",
+        );
+        apply_reasoning_delta(
+            &mut session.transcript,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &json!({"run": "run-1", "call": 1, "attempt": 1, "text": "plan one"}),
+        );
+        session.transcript.push(json!({
+            "type": "cell", "id": "cell-0", "n": 0, "code": "work()"
+        }));
+        apply_reasoning_delta(
+            &mut session.transcript,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &json!({"run": "run-1", "call": 2, "attempt": 1, "text": "plan two"}),
+        );
+        assert_eq!(session.transcript.len(), 3);
+        assert_eq!(session.transcript[0]["type"], "thought");
+        assert_eq!(session.transcript[1]["type"], "cell");
+        assert_eq!(session.transcript[2]["type"], "thought");
+        assert_eq!(session.transcript[0]["text"], "plan one");
+        assert_eq!(session.transcript[2]["text"], "plan two");
+        assert_ne!(session.transcript[0]["id"], session.transcript[2]["id"]);
     }
 }

@@ -4609,3 +4609,61 @@ kbd {
   padding: 8px 28px 6px;
   gap: 5px;
 }
+
+.block-system {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 8px 12px;
+}
+.block-system summary {
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+.block-system .system-summary {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+.block-system .system-body {
+  white-space: pre-wrap;
+  margin-top: 8px;
+  color: var(--text);
+}
+
+.slash-menu {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised, var(--surface));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.composer-area { position: relative; }
+.slash-item {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.slash-item:hover, .slash-selected { background: var(--selection, var(--surface)); }
+.slash-name { font-weight: 600; }
+.slash-description, .slash-arguments { color: var(--muted); font-size: 0.9em; }

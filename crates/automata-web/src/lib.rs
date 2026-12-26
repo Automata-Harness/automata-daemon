@@ -5402,12 +5402,13 @@ fn render_share_html(share_id: &str, view: &Value, views: u64, expires_at_ms: i6
         for block in blocks {
             let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
             match kind {
-                "user" | "say" | "closing" | "note" | "thought" => {
+                "user" | "say" | "closing" | "note" | "thought" | "system" => {
                     let label = match kind {
                         "user" => "You",
                         "say" => "Assistant",
                         "closing" => "Closing",
                         "thought" => "Thought",
+                        "system" => "System",
                         _ => "Note",
                     };
                     let title = block.get("title").and_then(Value::as_str).unwrap_or("");

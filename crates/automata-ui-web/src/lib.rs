@@ -292,6 +292,10 @@ struct Block {
     #[serde(default)]
     title: String,
     #[serde(default)]
+    system_kind: String,
+    #[serde(default)]
+    collapsed: bool,
+    #[serde(default)]
     caption: String,
     #[serde(default)]
     seconds: f64,
@@ -473,6 +477,8 @@ struct AppState {
     artifact: Option<(String, String, String, String)>,
     density_compact: bool,
     draft: String,
+    slash_index: usize,
+    slash_dismissed: bool,
     error: Option<String>,
     notice: Option<String>,
     failed_action: Option<Value>,
@@ -515,6 +521,8 @@ impl Default for AppState {
             artifact: None,
             density_compact: false,
             draft: String::new(),
+            slash_index: 0,
+            slash_dismissed: false,
             error: None,
             notice: None,
             failed_action: None,
@@ -534,7 +542,7 @@ impl Default for AppState {
             attachments: Vec::new(),
             attachment_preview: None,
             attachments_open: false,
-            queue_next_round: false,
+            queue_next_round: true,
             background_diff: None,
             replay_review: None,
             workspace_view: String::from("conversation"),
@@ -1281,7 +1289,15 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
             "composer-input" => {
                 if let Ok(input) = target.clone().dyn_into::<HtmlTextAreaElement>() {
                     let value = input.value();
-                    with_app(|app| app.draft = value);
+                    with_app(|app| {
+                        let was_empty = app.draft.is_empty();
+                        app.draft = value;
+                        app.slash_index = 0;
+                        if was_empty || app.draft.is_empty() {
+                            app.slash_dismissed = false;
+                        }
+                    });
+                    refresh_slash_menu(&input_window);
                 }
             }
             "palette-input" => {
@@ -1482,6 +1498,12 @@ fn load_background_diff(window: Window, id: String) {
 }
 
 fn handle_click(window: &Window, action: &str) {
+    if let Some(index) = action.strip_prefix("slash-pick:") {
+        if let Ok(index) = index.parse::<usize>() {
+            handle_slash_pick(window, index);
+        }
+        return;
+    }
     if action == "background-refresh" {
         post_action(json!({"type": "background_list"}));
         return;
@@ -1985,7 +2007,7 @@ fn handle_click(window: &Window, action: &str) {
     }
     match action {
         "new-session" => post_action(json!({"type": "new_session"})),
-        "submit" => submit_composer_draft(),
+        "submit" => submit_composer_draft(window),
         "cancel" => post_action(json!({"type": "cancel"})),
         "refresh" => post_action(json!({"type": "refresh"})),
         "toggle-sidebar" => {
@@ -2169,76 +2191,44 @@ fn handle_click(window: &Window, action: &str) {
     }
 }
 
-fn submit_composer_draft() {
+fn submit_composer_draft(window: &Window) {
     let draft = with_app(|app| app.draft.trim().to_owned());
     if draft.is_empty() {
         return;
     }
-    let plugin_command = with_app(|app| {
-        app.snapshot.as_ref().and_then(|snapshot| {
-            snapshot
-                .plugin_commands
-                .iter()
-                .find(|command| {
-                    command.slash.as_deref() == Some(draft.as_str())
-                        && command.contexts.iter().any(|context| context == "slash")
-                })
-                .map(|command| command.id.clone())
-        })
-    });
-    if let Some(id) = plugin_command {
-        post_action(json!({"type": "plugin_command", "id": id}));
-        return;
-    }
-    if let Some(rest) = draft.strip_prefix("/goal") {
-        let argument = rest.trim();
-        let (goal_action, objective) = match argument {
-            "" | "status" => ("get", None),
-            "pause" => ("pause", None),
-            "resume" => ("resume", None),
-            "clear" => ("clear", None),
-            other => ("set", Some(other)),
-        };
-        let mut request = json!({"type": "goal_action", "action": goal_action});
-        if let Some(objective) = objective {
-            let mut tokens = None;
-            let mut turns = None;
-            let mut words: Vec<&str> = objective.split_whitespace().collect();
-            let mut text_parts: Vec<&str> = Vec::new();
-            let mut index = 0;
-            while index < words.len() {
-                match words[index] {
-                    "--tokens" if index + 1 < words.len() => {
-                        tokens = words[index + 1].parse::<u64>().ok();
-                        index += 2;
-                    }
-                    "--turns" if index + 1 < words.len() => {
-                        turns = words[index + 1].parse::<u32>().ok();
-                        index += 2;
-                    }
-                    other => {
-                        text_parts.push(other);
-                        index += 1;
-                    }
-                }
-            }
-            words.clear();
-            let objective = text_parts.join(" ");
-            if objective.is_empty() {
-                with_app(|app| app.error = Some(String::from("a goal objective is required")));
+    if let Some((token, args)) = automata_ui::slash::split_input(&draft) {
+        if let Some(command) =
+            automata_ui::slash::find_builtin(automata_ui::slash::SlashSurface::Web, token)
+        {
+            if execute_web_slash(window, command.action, args) {
+                set_web_composer_draft(window, String::new());
+                refresh_slash_menu(window);
                 return;
             }
-            request["objective"] = json!(objective);
-            if let Some(tokens) = tokens {
-                request["tokens"] = json!(tokens);
-            }
-            if let Some(turns) = turns {
-                request["turns"] = json!(turns);
-            }
         }
-        with_app(|app| app.draft.clear());
-        post_action(request);
-        return;
+        let plugin = with_app(|app| {
+            app.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .plugin_commands
+                    .iter()
+                    .find(|command| {
+                        command.slash.as_deref() == Some(token)
+                            && command.contexts.iter().any(|context| context == "slash")
+                    })
+                    .map(|command| command.id.clone())
+            })
+        });
+        if let Some(id) = plugin {
+            let context = if args.is_empty() {
+                json!({})
+            } else {
+                json!({"args": args})
+            };
+            post_action(json!({"type": "plugin_command", "id": id, "context": context}));
+            set_web_composer_draft(window, String::new());
+            refresh_slash_menu(window);
+            return;
+        }
     }
     let mode = with_app(|app| {
         if app.queue_next_round {
@@ -2284,6 +2274,16 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
         event.prevent_default();
         with_app(|app| app.search_open = true);
         redraw(window);
+        return;
+    }
+    let composer_target = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+        .is_some_and(|element| {
+            element.get_attribute("data-testid").as_deref() == Some("composer-input")
+        });
+    if composer_target && handle_web_slash_key(window, event) {
+        event.prevent_default();
         return;
     }
     if key == "Escape" {
@@ -2338,7 +2338,7 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
             && !event.shift_key()
         {
             event.prevent_default();
-            submit_composer_draft();
+            submit_composer_draft(window);
             return;
         }
     }
@@ -3775,6 +3775,16 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
             "<label class=\"effort-label\">Effort <select data-testid=\"effort-select\" aria-label=\"Reasoning effort\">{options}</select></label>"
         )
     };
+    let slash_html = with_app(|app| {
+        if app.slash_dismissed {
+            return String::new();
+        }
+        let Some(query) = automata_ui::slash::menu_query(draft) else {
+            return String::new();
+        };
+        let entries = web_slash_entries(app.snapshot.as_ref(), query);
+        slash_menu_html(&entries, app.slash_index)
+    });
     let attachment_ids = draft_attachment_ids(draft);
     let (attachments, total_attachments) = with_app(|app| {
         let known = attachment_ids
@@ -3806,7 +3816,7 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
         tray.push_str("</div>");
     }
     format!(
-        r#"<div class="composer-area"><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent..." rows="1">{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="{}"><span>{}</span></button></div><div class="composer-attachments"><label class="attach-button" for="attachment-file" data-testid="attach-button">{}</label><input id="attachment-file" class="file-input-hidden" type="file" data-testid="attachment-file" aria-label="Attach file" multiple /><button class="mini-button" data-act="attachments-open" data-testid="composer-attachments">Attachments ({})</button></div>{tray}<div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{}</span></div></div>"#,
+        r#"<div class="composer-area"><div id="slash-menu-root" data-testid="slash-menu-root">{slash_html}</div><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent..." rows="1">{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="{}"><span>{}</span></button></div><div class="composer-attachments"><label class="attach-button" for="attachment-file" data-testid="attach-button">{}</label><input id="attachment-file" class="file-input-hidden" type="file" data-testid="attachment-file" aria-label="Attach file" multiple /><button class="mini-button" data-act="attachments-open" data-testid="composer-attachments">Attachments ({})</button></div>{tray}<div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{}</span></div></div>"#,
         escape_html(draft),
         escape_html(&tr(if busy { "queue" } else { "send" })),
         escape_html(&tr(if busy { "queue" } else { "send" })),
@@ -3814,6 +3824,358 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
         total_attachments,
         escape_html(hint),
     )
+}
+
+fn web_slash_entries(
+    snapshot: Option<&Snapshot>,
+    query: &str,
+) -> Vec<automata_ui::slash::SlashEntry> {
+    let mut entries: Vec<automata_ui::slash::SlashEntry> = automata_ui::slash::BUILTINS
+        .iter()
+        .filter(|command| command.available_on(automata_ui::slash::SlashSurface::Web))
+        .map(|command| automata_ui::slash::SlashEntry {
+            name: command.name.to_owned(),
+            aliases: command
+                .aliases
+                .iter()
+                .map(|alias| (*alias).to_owned())
+                .collect(),
+            description: command.description.to_owned(),
+            arguments: command.arguments.map(str::to_owned),
+            action: Some(command.action),
+            plugin_id: None,
+        })
+        .collect();
+    if let Some(snapshot) = snapshot {
+        for command in &snapshot.plugin_commands {
+            let Some(slash) = command
+                .slash
+                .as_deref()
+                .filter(|slash| slash.starts_with('/') && slash.len() > 1)
+            else {
+                continue;
+            };
+            if !command.contexts.iter().any(|context| context == "slash") {
+                continue;
+            }
+            let description = if command.description.is_empty() {
+                command.title.clone()
+            } else {
+                command.description.clone()
+            };
+            entries.push(automata_ui::slash::SlashEntry {
+                name: slash.to_owned(),
+                aliases: Vec::new(),
+                description,
+                arguments: None,
+                action: None,
+                plugin_id: Some(command.id.clone()),
+            });
+        }
+    }
+    automata_ui::slash::filter_entries(&entries, query)
+}
+
+fn slash_menu_html(entries: &[automata_ui::slash::SlashEntry], selected: usize) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut html = String::from(
+        r#"<div class="slash-menu" role="listbox" aria-label="Slash commands" data-testid="slash-menu">"#,
+    );
+    let visible = entries.len().min(8);
+    let selected = selected.min(entries.len().saturating_sub(1));
+    let first = if selected >= visible {
+        selected + 1 - visible
+    } else {
+        0
+    };
+    for (index, entry) in entries.iter().enumerate().skip(first).take(visible) {
+        let active = if index == selected {
+            " slash-selected"
+        } else {
+            ""
+        };
+        let mut label = format!(
+            "<span class=\"slash-name\">{}</span><span class=\"slash-description\">{}</span>",
+            escape_html(&entry.name),
+            escape_html(&entry.description)
+        );
+        if let Some(arguments) = &entry.arguments {
+            label.push_str(&format!(
+                "<span class=\"slash-arguments\">{}</span>",
+                escape_html(arguments)
+            ));
+        }
+        html.push_str(&format!(
+            r#"<button type="button" role="option" aria-selected="{selected}" class="slash-item{active}" data-act="slash-pick:{index}" data-testid="slash-item-{index}">{label}</button>"#,
+            selected = if index == selected { "true" } else { "false" },
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn active_web_slash_entries() -> Vec<automata_ui::slash::SlashEntry> {
+    with_app(|app| {
+        if app.slash_dismissed {
+            return Vec::new();
+        }
+        let Some(query) = automata_ui::slash::menu_query(&app.draft) else {
+            return Vec::new();
+        };
+        web_slash_entries(app.snapshot.as_ref(), query)
+    })
+}
+
+fn refresh_slash_menu(window: &Window) {
+    let html = with_app(|app| {
+        if app.slash_dismissed {
+            return String::new();
+        }
+        let Some(query) = automata_ui::slash::menu_query(&app.draft) else {
+            return String::new();
+        };
+        let entries = web_slash_entries(app.snapshot.as_ref(), query);
+        if entries.is_empty() {
+            return String::new();
+        }
+        let selected = app.slash_index.min(entries.len() - 1);
+        slash_menu_html(&entries, selected)
+    });
+    if let Some(document) = window.document()
+        && let Ok(Some(root)) = document.query_selector("#slash-menu-root")
+    {
+        root.set_inner_html(&html);
+    }
+}
+
+fn set_web_composer_draft(window: &Window, draft: String) {
+    with_app(|app| {
+        app.draft = draft.clone();
+        app.slash_index = 0;
+    });
+    if let Some(document) = window.document()
+        && let Ok(Some(input)) = document.query_selector("[data-testid='composer-input']")
+        && let Some(input) = input.dyn_ref::<HtmlTextAreaElement>()
+    {
+        input.set_value(&draft);
+        let _ = input.focus();
+    }
+}
+
+fn execute_web_goal(args: &str) {
+    let argument = args.trim();
+    let mut request = match argument {
+        "" | "status" => json!({"type": "goal_action", "action": "get"}),
+        "pause" => json!({"type": "goal_action", "action": "pause"}),
+        "resume" => json!({"type": "goal_action", "action": "resume"}),
+        "clear" => json!({"type": "goal_action", "action": "clear"}),
+        "complete" => json!({"type": "goal_action", "action": "complete", "evidence": ""}),
+        other if other.starts_with("complete ") => json!({
+            "type": "goal_action",
+            "action": "complete",
+            "evidence": other.trim_start_matches("complete ").trim(),
+        }),
+        other => {
+            let mut tokens = None;
+            let mut turns = None;
+            let mut text_parts: Vec<&str> = Vec::new();
+            let words: Vec<&str> = other.split_whitespace().collect();
+            let mut index = 0;
+            while index < words.len() {
+                match words[index] {
+                    "--tokens" if index + 1 < words.len() => {
+                        tokens = words[index + 1].parse::<u64>().ok();
+                        index += 2;
+                    }
+                    "--turns" if index + 1 < words.len() => {
+                        turns = words[index + 1].parse::<u32>().ok();
+                        index += 2;
+                    }
+                    word => {
+                        text_parts.push(word);
+                        index += 1;
+                    }
+                }
+            }
+            let objective = text_parts.join(" ");
+            if objective.is_empty() {
+                with_app(|app| app.error = Some(String::from("a goal objective is required")));
+                return;
+            }
+            let mut request = json!({
+                "type": "goal_action",
+                "action": "set",
+                "objective": objective,
+            });
+            if let Some(tokens) = tokens {
+                request["tokens"] = json!(tokens);
+            }
+            if let Some(turns) = turns {
+                request["turns"] = json!(turns);
+            }
+            request
+        }
+    };
+    if request.get("action").and_then(Value::as_str) == Some("complete")
+        && !request
+            .get("evidence")
+            .and_then(Value::as_str)
+            .is_some_and(|evidence| !evidence.trim().is_empty())
+    {
+        with_app(|app| app.notice = Some(String::from("goal complete needs evidence")));
+        return;
+    }
+    request["type"] = json!("goal_action");
+    post_action(request);
+}
+
+fn execute_web_slash(window: &Window, action: &str, args: &str) -> bool {
+    match action {
+        "new_session" => {
+            post_action(json!({"type": "new_session"}));
+            true
+        }
+        "search" => {
+            with_app(|app| app.search_open = true);
+            redraw(window);
+            true
+        }
+        "help" => {
+            with_app(|app| app.help_open = true);
+            redraw(window);
+            true
+        }
+        "harness_pause" => {
+            post_action(json!({"type": "harness_pause"}));
+            true
+        }
+        "harness_resume" => {
+            post_action(json!({"type": "harness_resume"}));
+            true
+        }
+        "stop" => {
+            post_action(json!({"type": "cancel"}));
+            true
+        }
+        "queue_clear" => {
+            post_action(json!({"type": "queue_clear"}));
+            true
+        }
+        "undo_rewind" => {
+            post_action(json!({"type": "rewind_undo"}));
+            true
+        }
+        "goal" => {
+            execute_web_goal(args);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn run_web_slash_entry(
+    window: &Window,
+    entry: &automata_ui::slash::SlashEntry,
+    args: &str,
+) -> bool {
+    if let Some(id) = &entry.plugin_id {
+        let context = if args.is_empty() {
+            json!({})
+        } else {
+            json!({"args": args})
+        };
+        post_action(json!({"type": "plugin_command", "id": id, "context": context}));
+        set_web_composer_draft(window, String::new());
+        return true;
+    }
+    if let Some(action) = entry.action
+        && execute_web_slash(window, action, args)
+    {
+        set_web_composer_draft(window, String::new());
+        return true;
+    }
+    false
+}
+
+fn handle_slash_pick(window: &Window, index: usize) {
+    let entry = active_web_slash_entries().into_iter().nth(index);
+    let Some(entry) = entry else {
+        return;
+    };
+    if entry.arguments.is_some() {
+        set_web_composer_draft(window, format!("{} ", entry.name));
+        with_app(|app| app.slash_dismissed = true);
+        refresh_slash_menu(window);
+        return;
+    }
+    let _ = run_web_slash_entry(window, &entry, "");
+    refresh_slash_menu(window);
+}
+
+fn handle_web_slash_key(window: &Window, event: &KeyboardEvent) -> bool {
+    let entries = active_web_slash_entries();
+    if entries.is_empty() {
+        if event.key() == "Escape"
+            && automata_ui::slash::menu_query(&with_app(|app| app.draft.clone())).is_some()
+        {
+            with_app(|app| app.slash_dismissed = true);
+            refresh_slash_menu(window);
+            return true;
+        }
+        return false;
+    }
+    match event.key().as_str() {
+        "ArrowDown" => {
+            with_app(|app| {
+                let last = entries.len().saturating_sub(1);
+                app.slash_index = (app.slash_index + 1).min(last);
+            });
+            refresh_slash_menu(window);
+            true
+        }
+        "ArrowUp" => {
+            with_app(|app| {
+                app.slash_index = app.slash_index.saturating_sub(1);
+            });
+            refresh_slash_menu(window);
+            true
+        }
+        "Escape" => {
+            with_app(|app| app.slash_dismissed = true);
+            refresh_slash_menu(window);
+            true
+        }
+        "Tab" => {
+            let entry = entries
+                .get(with_app(|app| app.slash_index).min(entries.len() - 1))
+                .cloned();
+            if let Some(entry) = entry {
+                set_web_composer_draft(window, format!("{} ", entry.name));
+                with_app(|app| app.slash_dismissed = true);
+                refresh_slash_menu(window);
+            }
+            true
+        }
+        "Enter" => {
+            let entry = entries
+                .get(with_app(|app| app.slash_index).min(entries.len() - 1))
+                .cloned();
+            let Some(entry) = entry else {
+                return false;
+            };
+            if entry.arguments.is_some() {
+                set_web_composer_draft(window, format!("{} ", entry.name));
+                with_app(|app| app.slash_dismissed = true);
+            } else {
+                let _ = run_web_slash_entry(window, &entry, "");
+            }
+            refresh_slash_menu(window);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn render_rename_dialog(id: &str, title: &str) -> String {
@@ -3906,6 +4268,35 @@ fn render_block(block: &Block, index: usize) -> String {
                 expanded = expanded,
                 preview = escape_html(block.text.lines().next().unwrap_or("")),
                 secs = block.seconds,
+            )
+        }
+        "system" => {
+            let kind = if block.system_kind.is_empty() {
+                String::from("system")
+            } else {
+                block.system_kind.clone()
+            };
+            let title = if block.title.is_empty() {
+                escape_html(&kind)
+            } else {
+                format!(
+                    "{} &middot; {}",
+                    escape_html(&kind),
+                    escape_html(&block.title)
+                )
+            };
+            let summary = if block.summary.is_empty() {
+                escape_html(block.text.lines().next().unwrap_or(""))
+            } else {
+                escape_html(&block.summary)
+            };
+            let _ = block.collapsed;
+            format!(
+                r#"<details class="block block-system" data-testid="block-system" data-system-kind="{}"><summary><span class="block-label">System: {}</span><span class="system-summary">{}</span></summary><div class="system-body">{}</div></details>"#,
+                escape_html(&kind),
+                title,
+                summary,
+                escape_html(&block.text),
             )
         }
         "say" => render_say(block),
