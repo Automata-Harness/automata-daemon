@@ -4650,7 +4650,9 @@ kbd {
   background: var(--surface-raised, var(--surface));
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
 }
-.composer-area { position: relative; }
+.composer-area {
+  position: relative;
+}
 .slash-item {
   display: flex;
   gap: 8px;
@@ -4664,6 +4666,15 @@ kbd {
   border-radius: 6px;
   cursor: pointer;
 }
-.slash-item:hover, .slash-selected { background: var(--selection, var(--surface)); }
-.slash-name { font-weight: 600; }
-.slash-description, .slash-arguments { color: var(--muted); font-size: 0.9em; }
+.slash-item:hover,
+.slash-selected {
+  background: var(--selection, var(--surface));
+}
+.slash-name {
+  font-weight: 600;
+}
+.slash-description,
+.slash-arguments {
+  color: var(--muted);
+  font-size: 0.9em;
+}
