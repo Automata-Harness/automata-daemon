@@ -2818,6 +2818,11 @@ kbd {
   white-space: pre;
 }
 .show-latex { color: var(--accent); text-align: center; }
+.show-media { margin: 0; display: grid; gap: 8px; }
+.show-media img, .show-media video { max-width: 100%; max-height: 420px; border: 1px solid var(--border); border-radius: var(--radius-chrome); background: var(--bg); }
+.show-media figcaption { color: var(--text); font-size: 13px; }
+.show-media-meta, .show-media-poster-alt, .show-media-error { color: var(--muted); font-size: 11px; }
+.show-media-error { color: var(--danger); }
 .show-diff { border: 1px solid var(--border); border-radius: var(--radius-chrome); overflow: hidden; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
 .show-diff-hunk-head { padding: 5px 10px; background: var(--surface-raised); color: var(--muted); font-size: 11px; }
 .show-diff-line { display: flex; gap: 8px; padding: 2px 10px; white-space: pre-wrap; word-break: break-word; }

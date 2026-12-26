@@ -434,7 +434,7 @@ impl DaemonUi {
             "provider": {"name": provider, "auth": "unknown", "status": "configured"},
             "plugins": [
                 {"name": "automata-web", "state": "active", "description": "Rust web backend connected to a real automatad daemon."},
-                {"name": "go-ui-panels", "state": "active", "description": "Go UI plugin scene available through automata-plugins."}
+                {"name": "automata-ui", "state": "active", "description": "Automata UI plugin scene available through automata-plugins."}
             ],
             "error": self.error,
             "kernel": self.kernel,

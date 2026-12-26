@@ -216,7 +216,7 @@ await test('plugin control document patches appear in the shared snapshot', asyn
     headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
     body: JSON.stringify({
       type: 'plugin_control',
-      plugin: 'ui-panels',
+      plugin: 'automata-ui',
       action: { type: 'apply', style: 'folio', theme: 'ayu-light' },
     }),
   });
@@ -230,7 +230,7 @@ await test('plugin control document patches appear in the shared snapshot', asyn
     headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
     body: JSON.stringify({
       type: 'plugin_control',
-      plugin: 'ui-panels',
+      plugin: 'automata-ui',
       action: { type: 'apply', style: 'loom', theme: 'ayu-dark' },
     }),
   });
@@ -244,13 +244,13 @@ await test('plugin commands run from slash, palette and keybinding with validate
   await input.press('Enter');
   await page.getByTestId('notice-toast').waitFor();
   assert(
-    (await page.getByTestId('notice-toast').innerText()).includes('Go ui-panels plugin active'),
+    (await page.getByTestId('notice-toast').innerText()).includes('automata-ui plugin active'),
     'slash command notify effect: ' + (await page.getByTestId('notice-toast').innerText()),
   );
   await page.getByTestId('topbar-palette').click();
   await page.getByTestId('command-palette').waitFor();
   await page.getByTestId('palette-input').fill('Show Go plugin status');
-  const paletteCommand = page.getByTestId('palette-item-ui-panels.status');
+  const paletteCommand = page.getByTestId('palette-item-automata-ui.status');
   await paletteCommand.waitFor();
   await paletteCommand.click();
   await page.getByTestId('notice-toast').waitFor();
@@ -263,7 +263,7 @@ await test('plugin commands run from slash, palette and keybinding with validate
     () =>
       document
         .querySelector('[data-testid="notice-toast"]')
-        ?.textContent?.includes('Go ui-panels plugin active') === true,
+        ?.textContent?.includes('automata-ui plugin active') === true,
   );
 });
 
@@ -479,7 +479,7 @@ await test('inspector tabs switch content', async () => {
   );
   const pluginText = await page.getByTestId('plugin-pane').innerText();
   assert(
-    pluginText.includes('Go UI plugin') && pluginText.includes('Plugin card block'),
+    pluginText.includes('Automata UI') && pluginText.includes('Plugin card block'),
     'Go plugin pane consumed: ' + pluginText,
   );
   await page.getByTestId('inspector-tab-context').click();

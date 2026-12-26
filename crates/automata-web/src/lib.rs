@@ -987,11 +987,11 @@ impl WebState {
             .cloned()
     }
 
-    /// The loaded Go UI plugin host, when `plugins/ui-panels` is built.
+    /// The loaded Automata UI plugin host, when `plugins/automata-ui` is built.
     #[must_use]
     pub fn plugin_host(&self) -> Option<Arc<Mutex<automata_plugins::PluginHost>>> {
         self.plugins
-            .host_named("ui-panels")
+            .host_named("automata-ui")
             .or_else(|| self.plugins.first_host())
     }
 
@@ -1013,7 +1013,7 @@ impl WebState {
     /// Live goal sidebar control cached by the goal JSON so a poll without a
     /// goal change does not call the Go plugin process again.
     fn goal_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
-        self.plugin_host_named_on("goal", surface)?;
+        self.plugin_host_named_on("automata-goal", surface)?;
         let goal = snapshot.get("goal").cloned().unwrap_or(Value::Null);
         let session = snapshot
             .get("session")
@@ -1035,7 +1035,7 @@ impl WebState {
         let doc = self
             .plugins
             .ui_control_transient(
-                "goal",
+                "automata-goal",
                 surface,
                 json!({
                     "type": "describe",
@@ -1052,7 +1052,7 @@ impl WebState {
     }
 
     fn todo_control(&self, snapshot: &Value, surface: automata_core::Surface) -> Option<Value> {
-        self.plugin_host_named_on("todo", surface)?;
+        self.plugin_host_named_on("automata-todo", surface)?;
         let workspace = snapshot
             .get("workspace")
             .and_then(|value| value.get("path"))
@@ -1094,7 +1094,7 @@ impl WebState {
         });
         let document = self
             .plugins
-            .ui_control_transient("todo", surface, request)
+            .ui_control_transient("automata-todo", surface, request)
             .ok()?;
         *cache = Some((key, document.clone()));
         Some(document)
@@ -1116,7 +1116,7 @@ impl WebState {
             match effect {
                 automata_plugins::HostEffect::ApplyStyle { style } => {
                     let _ = self.plugins.ui_control(
-                        "ui-panels",
+                        "automata-ui",
                         surface,
                         json!({"type": "apply", "style": style}),
                     );
@@ -1126,7 +1126,7 @@ impl WebState {
                 }
                 automata_plugins::HostEffect::ApplyTheme { theme } => {
                     let _ = self.plugins.ui_control(
-                        "ui-panels",
+                        "automata-ui",
                         surface,
                         json!({"type": "apply", "theme": theme}),
                     );
@@ -1137,7 +1137,7 @@ impl WebState {
                 automata_plugins::HostEffect::Notify { text } => {
                     if self.daemon.is_none() {
                         lock(&self.inner).plugins.push(
-                            json!({"name": "ui-panels", "state": "notice", "description": text}),
+                            json!({"name": "automata-ui", "state": "notice", "description": text}),
                         );
                     }
                 }
@@ -3253,7 +3253,7 @@ impl State {
             },
             plugins: vec![
                 json!({"name": "automata.pty", "state": "active", "description": "Typed display facts for markdown, math, diagrams and charts."}),
-                json!({"name": "go-ui-panels", "state": "active", "description": "Go UI plugin: custom inspector panels rendered through scene fragments."}),
+                json!({"name": "automata-ui", "state": "active", "description": "Automata UI plugin: custom inspector panels rendered through scene fragments."}),
             ],
             ui_document: None,
         }
@@ -3405,7 +3405,7 @@ impl State {
             }),
             json!({
                 "type": "show", "id": "show-markdown", "show_kind": "markdown",
-                "value": "## Verification\n\n**14 passed**, 2 skipped. parser.py now commits only closed and valid blocks.\n\n- chunk boundaries preserved\n- trailing UTF-8 tail retained",
+                "value": "## Verification\n\n**14 passed**, 2 skipped. Inline $x^2 + y^2 = z^2$ and display $$\\int_0^1 x^2 \\, dx = \\frac{1}{3}$$.\n\n- chunk boundaries preserved\n- trailing UTF-8 tail retained",
                 "fallback": "## Verification\n\n14 passed, 2 skipped.",
                 "targets": ["user", "context"], "context": {"label": "verification", "keep": true}
             }),
@@ -3421,8 +3421,27 @@ impl State {
             }),
             json!({
                 "type": "show", "id": "show-latex", "show_kind": "latex",
-                "value": "commit(b) <=> b.closed && b.inputValid",
-                "fallback": "commit(b) <=> b.closed && b.inputValid", "targets": ["user"]
+                "value": r"\frac{1}{3} + \sqrt{x^2}",
+                "fallback": "frac{1}{3} + sqrt(x^2)", "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-image", "show_kind": "image",
+                "value": {
+                    "path": "assets/chart.png", "alt": "Parser activity chart",
+                    "caption": "Chunk flow through the assembler",
+                    "width": 640, "height": 360
+                },
+                "fallback": "Parser activity chart", "targets": ["user"]
+            }),
+            json!({
+                "type": "show", "id": "show-video", "show_kind": "video",
+                "value": {
+                    "path": "media/demo.mp4", "mime": "video/mp4",
+                    "duration_ms": 1500,
+                    "poster": {"path": "media/poster.png"},
+                    "caption": "Parser walkthrough"
+                },
+                "fallback": "Parser walkthrough video", "targets": ["user"]
             }),
         ];
         state.context["rounds"] = json!([
@@ -4187,6 +4206,8 @@ pub fn router(web: WebState) -> Router {
         .route("/app_bg.wasm", get(wasm))
         .route("/api/health", get(health))
         .route("/api/state", get(state))
+        .route("/api/attachment/{id}", get(media_attachment))
+        .route("/api/media", get(media_path))
         .route("/api/tui/state", get(tui_state))
         .route("/api/tui/context", get(tui_context))
         .route("/api/events", get(events))
@@ -4602,6 +4623,190 @@ fn query_observer(query: &HashMap<String, String>) -> bool {
     query
         .get("observer")
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+fn base64_decode_bytes(data: &str) -> Result<Vec<u8>, ()> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let filtered: Vec<u8> = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if filtered.len() % 4 != 0 || filtered.len() > 64 * 1024 * 1024 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(filtered.len() / 4 * 3);
+    for (index, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
+        let last = index + 1 == filtered.len() / 4;
+        let a = value(chunk[0]).ok_or(())?;
+        let b = value(chunk[1]).ok_or(())?;
+        let c = if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' {
+                return Err(());
+            }
+            0
+        } else {
+            value(chunk[2]).ok_or(())?
+        };
+        let d = if chunk[3] == b'=' {
+            if !last {
+                return Err(());
+            }
+            0
+        } else {
+            value(chunk[3]).ok_or(())?
+        };
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            out.push((b << 4) | (c >> 2));
+        }
+        if chunk[3] != b'=' {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn media_http_response(bytes: Vec<u8>, mime: &str) -> Response {
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    let content_type = HeaderValue::from_str(mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=60"),
+    );
+    response
+}
+
+async fn media_attachment(
+    AxumState(web): AxumState<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "invalid attachment id", "code": "invalid_request"}),
+        );
+    }
+    let value = match web.apply_sync_for(
+        &json!({"type": "attachment_get", "id": id}),
+        automata_core::Surface::Web,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            let status = if error.code == "attachment_not_found" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return json_response(status, &json!({"error": error.message, "code": error.code}));
+        }
+    };
+    let meta = value.get("attachment").cloned().unwrap_or(Value::Null);
+    let mime = meta.get("mime").and_then(Value::as_str).unwrap_or("");
+    if !mime.starts_with("image/") && !mime.starts_with("video/") {
+        return json_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &json!({"error": "attachment is not image or video media", "code": "unsupported_media"}),
+        );
+    }
+    let Some(data) = value.get("data").and_then(Value::as_str) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({"error": "attachment bytes not available", "code": "attachment_not_found"}),
+        );
+    };
+    match base64_decode_bytes(data) {
+        Ok(bytes) if bytes.len() <= 25 * 1024 * 1024 => media_http_response(bytes, mime),
+        Ok(_) => json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({"error": "attachment exceeds the 25 MiB limit", "code": "attachment_too_large"}),
+        ),
+        Err(()) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &json!({"error": "attachment data is not valid base64", "code": "invalid_attachment"}),
+        ),
+    }
+}
+
+async fn media_path(
+    AxumState(web): AxumState<WebState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(path) = query.get("path").map(String::as_str) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "path query parameter is required", "code": "invalid_request"}),
+        );
+    };
+    let mime = if let Ok(image) = automata_ui::show_media::parse_image(&json!({"path": path})) {
+        image.mime
+    } else if let Ok(video) = automata_ui::show_media::parse_video(&json!({"path": path})) {
+        video.mime
+    } else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "unsupported media path or MIME", "code": "unsupported_media"}),
+        );
+    };
+    let workspace = lock(&web.inner).workspace_path.clone();
+    let Ok(root) = std::fs::canonicalize(&workspace) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({"error": "workspace is unavailable", "code": "not_found"}),
+        );
+    };
+    let Ok(candidate) = std::fs::canonicalize(root.join(path)) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({"error": "media path not found", "code": "not_found"}),
+        );
+    };
+    if !candidate.starts_with(&root) || !candidate.is_file() {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"error": "media path escapes the workspace", "code": "path_refused"}),
+        );
+    }
+    let Ok(metadata) = std::fs::metadata(&candidate) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({"error": "media path unavailable", "code": "not_found"}),
+        );
+    };
+    if metadata.len() > 25 * 1024 * 1024 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({"error": "media file exceeds the 25 MiB limit", "code": "attachment_too_large"}),
+        );
+    }
+    match std::fs::read(&candidate) {
+        Ok(bytes) => media_http_response(bytes, &mime),
+        Err(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"error": "media read failed", "code": "media_io"}),
+        ),
+    }
 }
 
 async fn state(
@@ -7565,13 +7770,13 @@ for line in sys.stdin:
     }
 
     fn build_todo_plugin(workspace: &std::path::Path) {
-        for (name, binary_name) in [
-            ("ui-panels", "automata-plugin-ui-panels"),
-            ("todo", "automata-plugin-todo"),
-            ("goal", "automata-plugin-goal"),
+        for (source_name, plugin_id, binary_name) in [
+            ("ui-panels", "automata-ui", "automata-plugin-ui-panels"),
+            ("todo", "automata-todo", "automata-plugin-todo"),
+            ("goal", "automata-goal", "automata-plugin-goal"),
         ] {
-            let source = plugin_source(name);
-            let dir = workspace.join(".automata").join("plugins").join(name);
+            let source = plugin_source(source_name);
+            let dir = workspace.join(".automata").join("plugins").join(plugin_id);
             std::fs::create_dir_all(&dir).expect("plugin fixture directory");
             std::fs::copy(source.join("plugin.toml"), dir.join("plugin.toml"))
                 .expect("copy plugin manifest");
@@ -7581,7 +7786,7 @@ for line in sys.stdin:
                 .current_dir(&source)
                 .status()
                 .expect("go build must run for the plugin test");
-            assert!(status.success(), "go build {name} plugin failed");
+            assert!(status.success(), "go build {plugin_id} plugin failed");
         }
     }
 
@@ -7592,7 +7797,7 @@ for line in sys.stdin:
         let web = WebState::new_with_workspace(workspace.path(), 0);
         let snapshot = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "goal.command",
+                "type": "plugin_action", "id": "automata-goal.command",
                 "context": {"args": "set --tokens 500 --turns 8 ship the goal plugin"},
             }))
             .expect("goal.command action");
@@ -7607,7 +7812,7 @@ for line in sys.stdin:
             .iter()
             .find(|panel| panel["id"] == "goal")
             .expect("goal panel present");
-        assert_eq!(panel["plugin"], "goal");
+        assert_eq!(panel["plugin"], "automata-goal");
         assert!(
             panel["items"]
                 .as_array()
@@ -7615,21 +7820,21 @@ for line in sys.stdin:
         );
         let paused = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "goal.command",
+                "type": "plugin_action", "id": "automata-goal.command",
                 "context": {"args": "pause"},
             }))
             .expect("goal pause");
         assert_eq!(paused["goal"]["status"], "paused");
         let resumed = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "goal.command",
+                "type": "plugin_action", "id": "automata-goal.command",
                 "context": {"args": "resume"},
             }))
             .expect("goal resume");
         assert_eq!(resumed["goal"]["status"], "active");
         let completed = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "goal.command",
+                "type": "plugin_action", "id": "automata-goal.command",
                 "context": {"args": "complete cargo test green"},
             }))
             .expect("goal complete");
@@ -7637,7 +7842,7 @@ for line in sys.stdin:
         assert_eq!(completed["goal"]["evidence"], "cargo test green");
         let cleared = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "goal.command",
+                "type": "plugin_action", "id": "automata-goal.command",
                 "context": {"args": "clear"},
             }))
             .expect("goal clear");
@@ -7689,7 +7894,7 @@ for line in sys.stdin:
         .expect("write todo fixture");
         let snapshot = web.snapshot();
         let control = &snapshot["plugin_control"];
-        assert_eq!(control["label"], "Go UI plugin");
+        assert_eq!(control["label"], "Automata UI");
         let sidebar = control["sidebar"].as_array().expect("sidebar array");
         assert!(sidebar.iter().any(|panel| panel["id"] == "plugin.activity"));
         let todo = sidebar
@@ -7697,7 +7902,7 @@ for line in sys.stdin:
             .find(|panel| panel["id"] == "todo")
             .expect("todo panel present");
         assert_eq!(todo["title"], "Todos");
-        assert_eq!(todo["plugin"], "todo");
+        assert_eq!(todo["plugin"], "automata-todo");
         let items = todo["items"].as_array().expect("todo items");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["id"], "t1");
@@ -7708,16 +7913,17 @@ for line in sys.stdin:
         assert!(
             bindings
                 .iter()
-                .any(|binding| binding["id"] == "todo.open" && binding["keys"] == json!(["alt+o"]))
+                .any(|binding| binding["id"] == "automata-todo.open"
+                    && binding["keys"] == json!(["alt+o"]))
         );
         assert!(
             bindings
                 .iter()
-                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
         let opened = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "todo.open",
+                "type": "plugin_action", "id": "automata-todo.open",
                 "context": {"tab": "conversation"},
             }))
             .expect("todo.open action");
@@ -7727,10 +7933,10 @@ for line in sys.stdin:
         );
         let cycled = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "ui-panels.cycle-theme",
+                "type": "plugin_action", "id": "automata-ui.cycle-theme",
                 "context": {"tab": "conversation"},
             }))
-            .expect("ui-panels action");
+            .expect("automata-ui action");
         assert!(
             cycled["plugin_effects"]
                 .as_array()
@@ -7751,10 +7957,10 @@ for line in sys.stdin:
             .expect("plugin commands projected");
         let status = commands
             .iter()
-            .find(|command| command["id"] == "ui-panels.status")
-            .expect("ui-panels status command");
-        assert_eq!(status["plugin"], "ui-panels");
-        assert_eq!(status["title"], "Show Go plugin status");
+            .find(|command| command["id"] == "automata-ui.status")
+            .expect("automata-ui status command");
+        assert_eq!(status["plugin"], "automata-ui");
+        assert_eq!(status["title"], "Show automata-ui status");
         assert_eq!(status["palette"], true);
         assert_eq!(status["slash"], "/status");
         assert_eq!(status["keys"], json!(["alt+y"]));
@@ -7767,14 +7973,14 @@ for line in sys.stdin:
             .apply_sync_for(
                 &json!({
                     "type": "plugin_command",
-                    "id": "ui-panels.status",
+                    "id": "automata-ui.status",
                     "context": {"token": "sk-context-secret"},
                 }),
                 automata_core::Surface::Web,
             )
             .expect("plugin command action");
-        assert_eq!(result["plugin_command"]["id"], "ui-panels.status");
-        assert_eq!(result["plugin_command"]["plugin"], "ui-panels");
+        assert_eq!(result["plugin_command"]["id"], "automata-ui.status");
+        assert_eq!(result["plugin_command"]["plugin"], "automata-ui");
         assert!(
             result["plugin_effects"]
                 .as_array()
@@ -7782,18 +7988,18 @@ for line in sys.stdin:
                     effect["type"] == "notify"
                         && effect["text"]
                             .as_str()
-                            .is_some_and(|text| text.contains("ui-panels"))
+                            .is_some_and(|text| text.contains("automata-ui"))
                 })),
             "validated notify effect returned: {}",
             result["plugin_effects"]
         );
         let audit_json =
             serde_json::to_string(&result["plugin_projections"]["audit"]).expect("audit json");
-        assert!(audit_json.contains("ui-panels.status"));
+        assert!(audit_json.contains("automata-ui.status"));
         assert!(!audit_json.contains("sk-context-secret"));
         let refused = web
             .apply_sync_for(
-                &json!({"type": "plugin_command", "id": "ui-panels.missing"}),
+                &json!({"type": "plugin_command", "id": "automata-ui.missing"}),
                 automata_core::Surface::Web,
             )
             .expect_err("unknown command must be refused");
@@ -7869,7 +8075,7 @@ for line in sys.stdin:
                     },
                     "action": {
                         "type": "plugin_command",
-                        "id": "ui-panels.status",
+                        "id": "automata-ui.status",
                         "context": {"tab": "conversation"}
                     }
                 }
@@ -8178,7 +8384,7 @@ for line in sys.stdin:
         std::fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
         std::fs::write(
             &config,
-            "schema_version = 1\n\n[extensions.plugins.ui-panels]\ntargets = [\"tui\"]\n\n[extensions.plugins.todo]\ntargets = [\"web\"]\n\n[extensions.plugins.goal]\nenabled = false\n",
+            "schema_version = 1\n\n[extensions.plugins.automata-ui]\ntargets = [\"tui\"]\n\n[extensions.plugins.automata-todo]\ntargets = [\"web\"]\n\n[extensions.plugins.automata-goal]\nenabled = false\n",
         )
         .expect("write config");
         let web = WebState::new_with_workspace(workspace.path(), 0);
@@ -8190,12 +8396,12 @@ for line in sys.stdin:
         assert!(
             web_bindings
                 .iter()
-                .any(|binding| binding["id"] == "todo.open")
+                .any(|binding| binding["id"] == "automata-todo.open")
         );
         assert!(
             !web_bindings
                 .iter()
-                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
 
         let tui_snapshot = web.snapshot_for_surface(automata_core::Surface::Tui);
@@ -8206,12 +8412,12 @@ for line in sys.stdin:
         assert!(
             tui_bindings
                 .iter()
-                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
         assert!(
             !tui_bindings
                 .iter()
-                .any(|binding| binding["id"] == "todo.open")
+                .any(|binding| binding["id"] == "automata-todo.open")
         );
 
         let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
@@ -8220,7 +8426,7 @@ for line in sys.stdin:
 
         let refused = web
             .apply_sync(&json!({
-                "type": "plugin_action", "id": "ui-panels.cycle-theme",
+                "type": "plugin_action", "id": "automata-ui.cycle-theme",
                 "context": {"tab": "conversation"},
             }))
             .expect_err("web surface must not run a tui-only plugin action");
@@ -8228,7 +8434,7 @@ for line in sys.stdin:
         let allowed = web
             .apply_sync_for(
                 &json!({
-                    "type": "plugin_action", "id": "ui-panels.cycle-theme",
+                    "type": "plugin_action", "id": "automata-ui.cycle-theme",
                     "context": {"tab": "conversation"},
                 }),
                 automata_core::Surface::Tui,
@@ -8251,11 +8457,11 @@ for line in sys.stdin:
             .path()
             .join(".automata")
             .join("plugins")
-            .join("ui-panels")
+            .join("automata-ui")
             .join("plugin.toml");
         std::fs::write(
             &manifest,
-            r#"name = "ui-panels"
+            r#"name = "automata-ui"
 version = "0.1.0"
 description = "Runtime tools with Web-only UI."
 entry = "automata-plugin-ui-panels"
@@ -8292,12 +8498,12 @@ capabilities = ["ui:block"]
         assert!(
             web_bindings
                 .iter()
-                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
         let tui_snapshot = web.snapshot_for_surface(automata_core::Surface::Tui);
         assert!(
             tui_snapshot.get("plugin_pane").is_none(),
-            "tui receives no web-only ui-panels pane"
+            "tui receives no web-only automata-ui pane"
         );
         let tui_bindings = tui_snapshot["plugin_control"]["keybindings"]
             .as_array()
@@ -8305,7 +8511,7 @@ capabilities = ["ui:block"]
         assert!(
             !tui_bindings
                 .iter()
-                .any(|binding| binding["id"] == "ui-panels.cycle-theme")
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
         let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
         assert!(gui_snapshot.get("plugin_pane").is_none());
@@ -8313,12 +8519,12 @@ capabilities = ["ui:block"]
             .apply_sync_for(
                 &json!({
                     "type": "plugin_action",
-                    "id": "ui-panels.cycle-theme",
+                    "id": "automata-ui.cycle-theme",
                     "context": {"tab": "conversation"},
                 }),
                 automata_core::Surface::Web,
             )
-            .expect("web surface runs ui-panels action");
+            .expect("web surface runs automata-ui action");
         assert!(
             web_effect["plugin_effects"]
                 .as_array()
@@ -8330,16 +8536,16 @@ capabilities = ["ui:block"]
             .apply_sync_for(
                 &json!({
                     "type": "plugin_action",
-                    "id": "ui-panels.cycle-theme",
+                    "id": "automata-ui.cycle-theme",
                     "context": {"tab": "conversation"},
                 }),
                 automata_core::Surface::Tui,
             )
-            .expect_err("tui surface has no ui-panels UI contribution");
+            .expect_err("tui surface has no automata-ui UI contribution");
         assert_eq!(refused.code, "unsupported_plugin_action");
         let command = web
             .apply_sync_for(
-                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                &json!({"type": "plugin_command", "id": "automata-ui.status"}),
                 automata_core::Surface::Web,
             )
             .expect("web plugin command runs on web");
@@ -8350,12 +8556,12 @@ capabilities = ["ui:block"]
         );
         let refused_command = web
             .apply_sync_for(
-                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                &json!({"type": "plugin_command", "id": "automata-ui.status"}),
                 automata_core::Surface::Web,
             )
             .and_then(|_| {
                 web.apply_sync_for(
-                    &json!({"type": "plugin_command", "id": "ui-panels.not-registered"}),
+                    &json!({"type": "plugin_command", "id": "automata-ui.not-registered"}),
                     automata_core::Surface::Web,
                 )
             })
@@ -8381,7 +8587,7 @@ capabilities = ["ui:block"]
         assert!(
             projections["plugins"]
                 .as_array()
-                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "ui-panels"))
+                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "automata-ui"))
         );
         assert!(
             serde_json::to_string(projections)
@@ -8405,7 +8611,7 @@ capabilities = ["ui:block"]
             .apply_sync_for(
                 &json!({
                     "type": "plugin_action",
-                    "id": "ui-panels.cycle-theme",
+                    "id": "automata-ui.cycle-theme",
                     "context": {"tab": "conversation"},
                 }),
                 automata_core::Surface::Web,
@@ -9817,5 +10023,78 @@ capabilities = ["ui:block"]
             Some(0)
         );
         Ok(())
+    }
+
+    #[test]
+    fn legacy_plugin_config_and_actions_resolve_to_canonical_names() {
+        let workspace = automata_testkit::TempDir::new("web-legacy-plugins").expect("fixture dir");
+        build_todo_plugin(workspace.path());
+        let config = workspace.path().join(".automata").join("config.toml");
+        std::fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+        std::fs::write(
+            &config,
+            "schema_version = 1\n\n[extensions.plugins.ui-panels]\ntargets = [\"tui\"]\n\n[extensions.plugins.todo]\ntargets = [\"web\"]\n\n[extensions.plugins.goal]\nenabled = false\n",
+        )
+        .expect("write legacy config");
+        let web = WebState::new_with_workspace(workspace.path(), 0);
+        let tui = web.snapshot_for_surface(automata_core::Surface::Tui);
+        let tui_bindings = tui["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("tui bindings");
+        assert!(
+            tui_bindings
+                .iter()
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
+        );
+        assert!(
+            !tui_bindings
+                .iter()
+                .any(|binding| binding["id"] == "automata-todo.open")
+        );
+        let web_snapshot = web.snapshot();
+        let web_bindings = web_snapshot["plugin_control"]["keybindings"]
+            .as_array()
+            .expect("web bindings");
+        assert!(
+            web_bindings
+                .iter()
+                .any(|binding| binding["id"] == "automata-todo.open")
+        );
+        assert!(
+            !web_bindings
+                .iter()
+                .any(|binding| binding["id"] == "automata-ui.cycle-theme")
+        );
+        let ui_action = web
+            .apply_sync_for(
+                &json!({"type": "plugin_action", "id": "ui-panels.cycle-theme"}),
+                automata_core::Surface::Tui,
+            )
+            .expect("legacy automata-ui action alias resolves");
+        assert!(
+            ui_action["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects
+                    .iter()
+                    .any(|effect| effect["type"] == "apply_theme"))
+        );
+        let todo_action = web
+            .apply_sync_for(
+                &json!({"type": "plugin_action", "id": "todo.open"}),
+                automata_core::Surface::Web,
+            )
+            .expect("legacy automata-todo action alias resolves");
+        assert!(
+            todo_action["plugin_effects"]
+                .as_array()
+                .is_some_and(|effects| effects.iter().any(|effect| effect["type"] == "open_pane"))
+        );
+        let command = web
+            .apply_sync_for(
+                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+                automata_core::Surface::Tui,
+            )
+            .expect("legacy automata-ui command alias resolves");
+        assert_eq!(command["plugin_command"]["plugin"], "automata-ui");
     }
 }

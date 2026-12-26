@@ -4275,6 +4275,116 @@ fn render_show_json_value(value: &Value, indent: usize) -> String {
     }
 }
 
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn media_source_url(source: &automata_ui::show_media::MediaSource) -> String {
+    match source {
+        automata_ui::show_media::MediaSource::Attachment(id) => {
+            format!("/api/attachment/{}", percent_encode_component(id))
+        }
+        automata_ui::show_media::MediaSource::Path(path) => {
+            format!("/api/media?path={}", percent_encode_component(path))
+        }
+    }
+}
+
+fn render_show_image(block: &Block) -> (String, String) {
+    match automata_ui::show_media::parse_image(&block.value) {
+        Ok(image) => {
+            let src = media_source_url(&image.source);
+            let alt_source = if image.alt.is_empty() {
+                String::from("image")
+            } else {
+                image.alt.clone()
+            };
+            let alt = escape_html(&alt_source);
+            let mut detail = image.mime.clone();
+            let mut size = String::new();
+            if let (Some(width), Some(height)) = (image.width, image.height) {
+                size = format!(" width=\"{width}\" height=\"{height}\"");
+                detail.push_str(&format!(" | {width}x{height}"));
+            }
+            let caption = if image.caption.is_empty() {
+                String::new()
+            } else {
+                format!("<figcaption>{}</figcaption>", escape_html(&image.caption))
+            };
+            let body = format!(
+                "<figure class=\"show-media show-image\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"{}/>{}<div class=\"show-media-meta\">{}</div></figure>",
+                escape_html(&src),
+                alt,
+                size,
+                caption,
+                escape_html(&detail)
+            );
+            (detail, body)
+        }
+        Err(error) => (
+            String::from("invalid"),
+            format!(
+                "<pre class=\"show-plain\">{}</pre><div class=\"show-media-error\" role=\"note\">Unavailable: {}</div>",
+                escape_html(&block.fallback),
+                escape_html(&error)
+            ),
+        ),
+    }
+}
+
+fn render_show_video(block: &Block) -> (String, String) {
+    match automata_ui::show_media::parse_video(&block.value) {
+        Ok(video) => {
+            let src = media_source_url(&video.source);
+            let poster = video
+                .poster
+                .as_ref()
+                .map(|source| format!(" poster=\"{}\"", escape_html(&media_source_url(source))))
+                .unwrap_or_default();
+            let poster_alt = if video.poster_alt.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"show-media-poster-alt\">{}</div>",
+                    escape_html(&video.poster_alt)
+                )
+            };
+            let caption = if video.caption.is_empty() {
+                String::new()
+            } else {
+                format!("<figcaption>{}</figcaption>", escape_html(&video.caption))
+            };
+            let mut detail = video.mime.clone();
+            if let Some(duration) = video.duration_ms {
+                detail.push_str(&format!(" | {duration} ms"));
+            }
+            let body = format!(
+                "<figure class=\"show-media show-video\"><video controls preload=\"metadata\"{poster}><source src=\"{}\" type=\"{}\" />Video unavailable</video>{poster_alt}{caption}<div class=\"show-media-meta\">{}</div></figure>",
+                escape_html(&src),
+                escape_html(&video.mime),
+                escape_html(&detail)
+            );
+            (detail, body)
+        }
+        Err(error) => (
+            String::from("invalid"),
+            format!(
+                "<pre class=\"show-plain\">{}</pre><div class=\"show-media-error\" role=\"note\">Unavailable: {}</div>",
+                escape_html(&block.fallback),
+                escape_html(&error)
+            ),
+        ),
+    }
+}
+
 fn render_show(block: &Block) -> String {
     let kind = if block.show_kind.is_empty() {
         "plain"
@@ -4340,11 +4450,14 @@ fn render_show(block: &Block) -> String {
         }
         "latex" => {
             let source = block.value.as_str().unwrap_or(&block.fallback);
+            let rendered = automata_ui::math::render_latex(source);
             (
                 String::from("display"),
-                format!("<pre class=\"show-latex\">{}</pre>", escape_html(source)),
+                format!("<pre class=\"show-latex\">{}</pre>", escape_html(&rendered)),
             )
         }
+        "image" => render_show_image(block),
+        "video" => render_show_video(block),
         "plain" => {
             let source = block.value.as_str().unwrap_or(&block.fallback);
             (
@@ -6329,7 +6442,7 @@ fn render_plugins_panel(snapshot: &Snapshot) -> String {
         })
         .unwrap_or_default();
     format!(
-        "<div class=\"plugins-panel\"><div class=\"panel-section-label\">Go UI plugins</div>{pane}{plugins}</div>"
+        "<div class=\"plugins-panel\"><div class=\"panel-section-label\">Automata UI plugins</div>{pane}{plugins}</div>"
     )
 }
 
@@ -6671,7 +6784,8 @@ fn live_announcement_text(snapshot: &Snapshot) -> String {
 }
 
 fn markdown_to_html(text: &str) -> String {
-    let text = sanitize_markdown_safe(text);
+    let sanitized = sanitize_markdown_safe(text);
+    let text = automata_ui::math::render_math_in_text(&sanitized);
     let mut html = String::new();
     let mut in_list = false;
     for line in text.lines() {
@@ -7871,5 +7985,93 @@ mod tests {
         assert!(topbar.contains("value=\"foundry\" selected"), "{topbar}");
         assert!(topbar.contains("Custom Soft"), "{topbar}");
         assert!(topbar.contains("Nocturne"), "{topbar}");
+    }
+
+    #[test]
+    fn show_latex_markdown_math_and_media_render_safely() {
+        let latex: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-tex", "show_kind": "latex",
+            "value": "\\frac{1}{2} + \\sqrt{x^2}", "fallback": "", "targets": ["user"]
+        }))
+        .expect("latex block");
+        let latex_html = super::render_block(&latex, 0);
+        assert!(
+            latex_html.contains("1/2 + \u{221a}(x\u{00b2})"),
+            "{latex_html}"
+        );
+        assert!(!latex_html.contains("\\frac"), "{latex_html}");
+
+        let markdown: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-math-md", "show_kind": "markdown",
+            "value": "Inline $x^2$ and $$\\frac{1}{3}$$", "fallback": "",
+            "targets": ["user"]
+        }))
+        .expect("markdown math");
+        let markdown_html = super::render_block(&markdown, 0);
+        assert!(markdown_html.contains("x\u{00b2}"), "{markdown_html}");
+        assert!(markdown_html.contains("1/3"), "{markdown_html}");
+        assert!(!markdown_html.contains("\\frac"), "{markdown_html}");
+
+        let image: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-img", "show_kind": "image",
+            "value": {
+                "path": "assets/chart.png", "alt": "Parser chart",
+                "caption": "Flow", "width": 320, "height": 180
+            },
+            "fallback": "image fallback", "targets": ["user"]
+        }))
+        .expect("image block");
+        let image_html = super::render_block(&image, 0);
+        for needle in [
+            "show-img",
+            "show-image",
+            "src=\"/api/media?path=assets%2Fchart.png\"",
+            "alt=\"Parser chart\"",
+            "width=\"320\"",
+            "height=\"180\"",
+            "<figcaption>Flow</figcaption>",
+            "image/png | 320x180",
+        ] {
+            assert!(
+                image_html.contains(needle),
+                "image missing {needle}: {image_html}"
+            );
+        }
+
+        let video: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-vid", "show_kind": "video",
+            "value": {
+                "attachment": "att-video", "mime": "video/mp4",
+                "duration_ms": 1500,
+                "poster": {"path": "media/poster.png"},
+                "caption": "Walkthrough"
+            },
+            "fallback": "video fallback", "targets": ["user"]
+        }))
+        .expect("video block");
+        let video_html = super::render_block(&video, 0);
+        for needle in [
+            "show-video",
+            "<video controls preload=\"metadata\" poster=\"/api/media?path=media%2Fposter.png\">",
+            "<source src=\"/api/attachment/att-video\" type=\"video/mp4\" />",
+            "video/mp4 | 1500 ms",
+            "<figcaption>Walkthrough</figcaption>",
+        ] {
+            assert!(
+                video_html.contains(needle),
+                "video missing {needle}: {video_html}"
+            );
+        }
+
+        let unsafe_image: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-bad", "show_kind": "image",
+            "value": {"path": "../secret.png"},
+            "fallback": "Unsafe fallback", "targets": ["user"]
+        }))
+        .expect("unsafe image");
+        let unsafe_html = super::render_block(&unsafe_image, 0);
+        assert!(unsafe_html.contains("Unsafe fallback"), "{unsafe_html}");
+        assert!(unsafe_html.contains("Unavailable:"), "{unsafe_html}");
+        assert!(!unsafe_html.contains("<img"), "{unsafe_html}");
     }
 }
