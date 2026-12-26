@@ -1781,7 +1781,9 @@ mod tests {
             String::from("llama"),
         ];
         let invocation = super::parse_action(&args, true)?;
-        let layers = super::action_layers(&invocation);
+        let isolated =
+            || automata_config::Layers::new().with_workspace(root.path().join(WORKSPACE_MARKER));
+        let layers = isolated();
         let resolved = automata_config::resolve(&layers)?;
         let workspace = super::action_workspace(&invocation, &layers, &resolved)?;
         for refused in [
@@ -1799,7 +1801,7 @@ mod tests {
             root.path().join(WORKSPACE_MARKER).join("permissions.toml"),
             "[permissions]\nallow = [\"net.http:https://example.test:443/v1\", \"model.call:*\"]\n",
         )?;
-        let layers = super::action_layers(&invocation);
+        let layers = isolated();
         let resolved = automata_config::resolve(&layers)?;
         let workspace = super::action_workspace(&invocation, &layers, &resolved)?;
         super::authorize_discovery_net(&workspace, "https://example.test/v1", "probe")

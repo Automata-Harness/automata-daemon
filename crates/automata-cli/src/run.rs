@@ -6009,13 +6009,13 @@ mod tests {
             Err(error) => panic!("the defaults must resolve: {error}"),
         };
         let result = admit_entry(
-            "openrouter",
-            resolved.config().providers.catalog.get("openrouter"),
+            "absent-provider",
+            resolved.config().providers.catalog.get("absent-provider"),
             &resolved.config().routing.approved,
         );
         let message = result.err().map_or_default(|refusal| refusal.to_string());
         assert!(message.contains("providers.catalog"), "{message}");
-        assert!(message.contains("openrouter"), "{message}");
+        assert!(message.contains("absent-provider"), "{message}");
     }
 
     #[test]
@@ -6721,32 +6721,33 @@ mod tests {
         let root = automata_testkit::TempDir::new("cli-cell-source")?;
         let probe = "probe-created-by-the-test.txt";
         std::fs::write(root.join(probe), b"a file the test created")?;
-        let mut spec = SpawnSpec::new("python3").cwd(root.path());
-        spec.args = vec!["-P".into(), "-m".into(), "automata_runtime".into()];
-        spec.env_set
-            .push(("PYTHONPATH".into(), python_directory().into_os_string()));
-        spec.env_set
-            .push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
-        spec.stderr_log = root.join("kernel.stderr.log");
-        let store = ArtifactStore::open_in(root.path(), "out")?;
-        let mut kernel =
-            Kernel::spawn(&spec, store, None, Deadline::after(Duration::from_secs(20)))?;
-        let outcome = kernel.execute(
-            &cell_source("list the files"),
-            Deadline::after(Duration::from_secs(20)),
-        )?;
-        drop(kernel);
-        let CellResult::Inline(answer) = outcome.result else {
-            return Err(format!("the cell answered {:?}", outcome.result).into());
-        };
+        let kernel = capability_kernel(root.path())?;
+        let bridge = capability_host(root.path())?;
+        let tools = ReplTools::new(kernel, bridge, CAPABILITY_TIMEOUT, None);
+        let call = automata_provider::ToolCall::new(
+            "call_1",
+            REPL,
+            serde_json::json!({ "code": cell_source("list the files") }).to_string(),
+        );
+        let cancel = automata_agent::Cancel::new();
+        let request = ToolRequest::new(
+            &call,
+            &cancel,
+            automata_agent::Millis::from_millis(
+                u64::try_from(CAPABILITY_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ),
+        );
+        let output = tools.call(&request)?;
+        let answer = output.content;
         assert!(
             answer.contains(probe),
             "the cell did not list the file the test created: {answer}"
         );
         assert!(
-            answer.ends_with(", 3)"),
+            answer.contains(", 3)"),
             "the cell did not count the task's three words: {answer}"
         );
+        assert!(tools.shutdown());
         Ok(())
     }
 
