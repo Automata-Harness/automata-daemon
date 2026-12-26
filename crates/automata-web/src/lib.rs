@@ -616,7 +616,7 @@ impl WebState {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| String::from("{workspace} D{day} @ {time} - {topic}"))
+            .unwrap_or_else(|| String::from("{workspace} - {topic}"))
     }
 
     fn intercept_output(&self, point: &str, input: Value) -> Result<Value, ActionError> {
@@ -3335,8 +3335,7 @@ impl State {
                     "max".to_owned(),
                 ],
             },
-            plugins: vec![
-            ],
+            plugins: vec![],
             ui_document: None,
         }
     }
@@ -3958,46 +3957,12 @@ fn generated_title(workspace: &str, topic: &str) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("workspace");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let days = (now / 86_400) as i64;
-    let time_of_day = now % 86_400;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let lengths = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let day_of_year = lengths.iter().take((m - 1) as usize).sum::<u64>() + d;
-    format!(
-        "{name} D{day_of_year:03} @ {:02}:{:02} - {}",
-        time_of_day / 3600,
-        (time_of_day % 3600) / 60,
-        if topic.trim().is_empty() {
-            "New session"
-        } else {
-            topic.trim()
-        }
-    )
+    let clean = if topic.trim().is_empty() {
+        "New session"
+    } else {
+        topic.trim()
+    };
+    format!("{name} - {clean}")
 }
 
 fn fixture_models() -> Vec<Value> {

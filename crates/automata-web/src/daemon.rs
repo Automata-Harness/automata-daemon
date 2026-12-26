@@ -47,7 +47,7 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
-const DEFAULT_NAMING_TEMPLATE: &str = "{workspace} D{day} @ {time} - {topic}";
+const DEFAULT_NAMING_TEMPLATE: &str = "{workspace} - {topic}";
 
 fn generated_session_title_with_template(workspace: &str, topic: &str, template: &str) -> String {
     let name = std::path::Path::new(workspace)
