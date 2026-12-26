@@ -6107,9 +6107,8 @@ impl WebState {
             .iter()
             .map(|error| json!({"state": "rejected", "error": error.to_string()}))
             .collect();
-        let mcp_catalog = automata_repl_mcp::Config::load(
-            &automata_repl_mcp::Discovery::for_workspace(&root),
-        );
+        let mcp_catalog =
+            automata_repl_mcp::Config::load(&automata_repl_mcp::Discovery::for_workspace(&root));
         let mcp: Vec<Value> = mcp_catalog
             .list()
             .iter()

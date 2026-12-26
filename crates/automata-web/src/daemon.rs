@@ -1409,13 +1409,10 @@ impl DaemonRuntime {
                             .iter()
                             .rposition(|block| block.get("type") == Some(&json!("section")))
                             .filter(|&index| {
-                                session.transcript[index].get("implicit")
-                                    == Some(&json!(true))
+                                session.transcript[index].get("implicit") == Some(&json!(true))
                                     && session.transcript[index + 1..]
                                         .iter()
-                                        .all(|block| {
-                                            block.get("type") == Some(&json!("thought"))
-                                        })
+                                        .all(|block| block.get("type") == Some(&json!("thought")))
                             });
                         if let Some(index) = retitle {
                             session.transcript[index]["title"] = json!(title);
