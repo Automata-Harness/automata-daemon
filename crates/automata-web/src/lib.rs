@@ -7278,6 +7278,17 @@ mod tests {
             .unwrap();
         assert_eq!(style["style"], "folio");
         assert_eq!(style["theme"], "paper");
+        for (style, theme) in [
+            ("atrium", "catppuccin-latte"),
+            ("foundry", "ember"),
+            ("nocturne", "rose-pine"),
+        ] {
+            let styled = web
+                .apply_sync(&json!({"type": "set_style", "style": style}))
+                .unwrap();
+            assert_eq!(styled["style"], style);
+            assert_eq!(styled["theme"], theme);
+        }
         let effort = web
             .apply_sync(&json!({"type": "set_effort", "level": "high"}))
             .unwrap();

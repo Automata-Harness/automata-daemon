@@ -5356,6 +5356,10 @@ fn render_debug_view(snapshot: &Snapshot) -> String {
     });
     let pretty = serde_json::to_string_pretty(&raw).unwrap_or_default();
     let capped = sanitize_display_text(&pretty, 32_768);
+    let body = format!(
+        r#"<pre class="debug-raw" data-testid="debug-raw">{}</pre>"#,
+        escape_html(&capped)
+    );
     format!(
         r#"<section class="workspace-view debug-view" data-testid="debug-view">{}{}</section>"#,
         render_workspace_head(
@@ -5363,10 +5367,7 @@ fn render_debug_view(snapshot: &Snapshot) -> String {
             "Low-level session snapshot fields for diagnostics; not a task view.",
             "<span class=\"view-count\">read-only</span>",
         ),
-        format!(
-            r#"<pre class="debug-raw" data-testid="debug-raw">{}</pre>"#,
-            escape_html(&capped)
-        ),
+        body,
     )
 }
 
