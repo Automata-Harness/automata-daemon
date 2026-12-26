@@ -156,6 +156,10 @@ struct DaemonSession {
     cells: usize,
     context: Value,
     instructions: Vec<Value>,
+    /// Child agent runs as the delegate display fact states them.
+    subagents: Vec<Value>,
+    /// Per-terminal symbol rows reported by REPL cells, keyed by terminal id.
+    symbols: BTreeMap<String, Vec<Value>>,
     transcript: Vec<Value>,
     /// Transcript blocks hidden by conversation rewinds, kept for audit and
     /// Debug Raw inspection. They never participate in active context.
@@ -238,6 +242,8 @@ impl DaemonSession {
             cells: 0,
             context: unmeasured_context(),
             instructions: Vec::new(),
+            subagents: Vec::new(),
+            symbols: BTreeMap::new(),
             transcript: Vec::new(),
             hidden_transcript: Vec::new(),
             call_to_cell: HashMap::new(),
@@ -425,8 +431,14 @@ impl DaemonUi {
             "context": context,
             "repl": repl,
             "instructions": instructions,
-            "symbols": [],
-            "subagents": [],
+            "symbols": active.map_or_else(Vec::new, |session| {
+                session
+                    .symbols
+                    .values()
+                    .flat_map(|rows| rows.iter().cloned())
+                    .collect()
+            }),
+            "subagents": active.map_or_else(Vec::new, |session| session.subagents.clone()),
             "run": {"model": model, "turns": 0u64, "events": run_events},
             "effort": {"level": self.effort.level.clone(), "model": self.effort.model.clone(), "offered": self.effort.offered.clone()},
             "models": self.models,
@@ -1204,6 +1216,129 @@ impl DaemonRuntime {
                     if display_kind == "graph_view" {
                         session.graph = data.get("data").cloned().unwrap_or(Value::Null);
                     }
+                    if display_kind == "delegate" {
+                        let agents = data
+                            .get("data")
+                            .and_then(|data| data.get("agents"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        session.subagents = agents
+                            .into_iter()
+                            .map(|agent| {
+                                let role = agent
+                                    .get("role")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("implementer");
+                                let state = agent
+                                    .get("state")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("queued");
+                                let id = agent
+                                    .get("id")
+                                    .or_else(|| agent.get("transcript"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let summary =
+                                    agent.get("summary").and_then(Value::as_str).unwrap_or("");
+                                let error =
+                                    agent.get("error").and_then(Value::as_str).unwrap_or("");
+                                let elapsed = agent
+                                    .get("elapsed")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        agent
+                                            .get("elapsed_ms")
+                                            .and_then(Value::as_u64)
+                                            .filter(|ms| *ms > 0)
+                                            .map(|ms| {
+                                                let tenths = ms.saturating_add(50) / 100;
+                                                format!("{}.{}s", tenths / 10, tenths % 10)
+                                            })
+                                    })
+                                    .unwrap_or_default();
+                                let mut trace = Vec::new();
+                                if !summary.is_empty() {
+                                    trace.push(summary.to_owned());
+                                }
+                                if !error.is_empty() {
+                                    trace.push(error.to_owned());
+                                }
+                                json!({
+                                    "kind": "delegate",
+                                    "id": id,
+                                    "name": id,
+                                    "role": role,
+                                    "status": state,
+                                    "state": state,
+                                    "task": agent.get("task").cloned().unwrap_or(Value::Null),
+                                    "model": agent.get("model").cloned().unwrap_or(Value::Null),
+                                    "effort": "",
+                                    "tokens": agent.get("tokens").cloned().unwrap_or(Value::Null),
+                                    "elapsed": elapsed,
+                                    "cost": agent.get("cost").cloned().unwrap_or(Value::Null),
+                                    "lane": agent.get("lane").cloned().unwrap_or(Value::Null),
+                                    "result": summary,
+                                    "error": error,
+                                    "finding": "",
+                                    "last_event": if !error.is_empty() { error } else { summary },
+                                    "trace": trace,
+                                })
+                            })
+                            .collect();
+                    }
+                    if display_kind == "symbols"
+                        && let Some(fact) = data.get("data").and_then(Value::as_object)
+                    {
+                        let terminal = fact
+                            .get("terminal")
+                            .and_then(Value::as_str)
+                            .unwrap_or("main")
+                            .to_owned();
+                        let removed: Vec<String> = fact
+                            .get("removed")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let incoming: Vec<Value> = fact
+                            .get("symbols")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let current_cell = session.cells.saturating_sub(1) as u64;
+                        let rows = session.symbols.entry(terminal.clone()).or_default();
+                        rows.retain(|row| {
+                            let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+                            !removed.iter().any(|gone| gone == name)
+                                && !incoming.iter().any(|new| {
+                                    new.get("name").and_then(Value::as_str) == Some(name)
+                                })
+                        });
+                        for mut row in incoming {
+                            if let Some(object) = row.as_object_mut() {
+                                object.insert(
+                                    String::from("terminal_id"),
+                                    Value::String(terminal.clone()),
+                                );
+                                object
+                                    .entry(String::from("cell_n"))
+                                    .or_insert_with(|| json!(current_cell));
+                            }
+                            rows.push(row);
+                        }
+                        rows.sort_by(|left, right| {
+                            left.get("name")
+                                .and_then(Value::as_str)
+                                .cmp(&right.get("name").and_then(Value::as_str))
+                        });
+                    }
                     if display_kind == "show"
                         && let Some(fact) = data.get("data").and_then(Value::as_object)
                     {
@@ -1226,6 +1361,7 @@ impl DaemonRuntime {
                     let call = data.get("call").and_then(Value::as_u64).unwrap_or(0);
                     let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(0);
                     let messages = data.get("messages").cloned().unwrap_or_else(|| json!([]));
+                    let outline = data.get("outline").cloned().unwrap_or_else(|| json!([]));
                     push_context_round(
                         &mut session.context,
                         json!({
@@ -1234,6 +1370,7 @@ impl DaemonRuntime {
                             "prompt_tokens": 0,
                             "completion_tokens": 0,
                             "messages": messages,
+                            "outline": outline,
                         }),
                     );
                 }

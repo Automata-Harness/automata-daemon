@@ -1504,6 +1504,22 @@ impl SessionSkills {
     }
 }
 
+/// One child agent run started by the session agents.spawn capability.
+#[derive(Debug, Clone)]
+struct AgentChildState {
+    task: String,
+    role: String,
+    model: String,
+    state: String,
+    done: bool,
+    cancelled: bool,
+    summary: String,
+    error: Option<String>,
+    tokens: String,
+    elapsed_ms: u64,
+    pid: Option<i32>,
+}
+
 /// One session the daemon knows about.
 struct SessionRow {
     title: Option<String>,
@@ -1530,6 +1546,8 @@ struct SessionRow {
     /// delegate loop owns the trigger and none is open), so the table is empty
     /// until one does.
     subagents: automata_kernel::subagents::SubagentTable,
+    /// Live child agent processes spawned through the agents capability.
+    children: BTreeMap<SessionId, Arc<Mutex<AgentChildState>>>,
     /// Context parts cells added with `show(..., to=Target.CONTEXT)`, kept per
     /// session so a part outlives the turn that showed it and feeds every
     /// later compiled request.
@@ -3032,6 +3050,7 @@ impl Registry {
                     conversation: Arc::new(Mutex::new(Conversation::new())),
                     skills: Arc::new(Mutex::new(SessionSkills::default())),
                     subagents: automata_kernel::subagents::SubagentTable::new(),
+                    children: BTreeMap::new(),
                     injected: Arc::new(Mutex::new(Vec::new())),
                     effort: None,
                     model: None,
@@ -4432,6 +4451,7 @@ impl Backend for Registry {
             conversation: Arc::new(Mutex::new(Conversation::new())),
             skills: Arc::new(Mutex::new(SessionSkills::default())),
             subagents: automata_kernel::subagents::SubagentTable::new(),
+            children: BTreeMap::new(),
             injected: Arc::new(Mutex::new(Vec::new())),
             effort: None,
             model: None,
@@ -4745,6 +4765,12 @@ impl Backend for Registry {
         let round_queue = self.queue_for(params.session).ok();
         let control = self.control_for(params.session);
         control.reset_stop();
+        let provider_name = provider_lease
+            .as_ref()
+            .map(|lease| lease.metadata().name.clone());
+        let provider_url = provider_lease
+            .as_ref()
+            .map(|lease| lease.metadata().base_url.clone());
         let input = RunInput {
             provider,
             provider_lease,
@@ -4768,6 +4794,8 @@ impl Backend for Registry {
             skills,
             injected,
             model: model_name,
+            provider_name,
+            provider_url,
             reasoning,
             reserve: self.reserve,
             limits: self.limits,
@@ -5349,6 +5377,9 @@ impl Backend for Registry {
             .spawn(move || {
                 events.emit("run.started", serde_json::json!({"run": run.to_string()}));
                 let tooling = RunTooling {
+                    provider: None,
+                    provider_url: None,
+                    model: String::new(),
                     cell_timeout,
                     clock: RunClock {
                         started,
@@ -8409,6 +8440,10 @@ struct RunInput {
     /// Context parts cells showed to the model, shared across turns.
     injected: Shared<Vec<ContextPart>>,
     model: String,
+    /// The provider name that served this run, for child agent processes.
+    provider_name: Option<String>,
+    /// The provider base URL that served this run, for child network grants.
+    provider_url: Option<String>,
     /// The session's chosen reasoning effort, read at `session.prompt`.
     /// Carried on the input so a wake turn of the same run is asked at the
     /// same level.
@@ -8456,6 +8491,12 @@ struct RunInput {
 
 /// What a run's tools need besides the launcher and the events.
 struct RunTooling {
+    /// The provider name serving this run, for child agents.
+    provider: Option<String>,
+    /// The provider base URL serving this run, for child network grants.
+    provider_url: Option<String>,
+    /// The model this run uses, for child agents.
+    model: String,
     /// How long one cell may take.
     cell_timeout: Duration,
     /// The run's wall clock, on the daemon's clock seam.
@@ -9038,6 +9079,9 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
         &input.runs,
         &input.kernel,
         &RunTooling {
+            provider: input.provider_name.clone(),
+            provider_url: input.provider_url.clone(),
+            model: input.model.clone(),
             cell_timeout: input.cell_timeout,
             clock: RunClock {
                 started: input.started,
@@ -9757,6 +9801,10 @@ fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
+fn estimate_tokens_for_chars(chars: usize) -> usize {
+    chars.div_ceil(4)
+}
+
 /// The run's sink: each text frame becomes a coalesced `turn.delta`, and the
 /// record of a failed run is caught before `Agent::run` returns.
 ///
@@ -9799,7 +9847,13 @@ impl automata_agent::Sink for RunSink<'_> {
         *lock(&self.at) = Attempt { call, attempt };
     }
 
-    fn request(&self, call: u32, attempt: u32, request: &automata_provider::CompletionRequest) {
+    fn request(
+        &self,
+        call: u32,
+        attempt: u32,
+        request: &automata_provider::CompletionRequest,
+        outline: &[automata_context::ContextBlock],
+    ) {
         let messages: Vec<Value> = request
             .messages
             .iter()
@@ -9831,6 +9885,22 @@ impl automata_agent::Sink for RunSink<'_> {
                 item
             })
             .collect();
+        let outline: Vec<Value> = outline
+            .iter()
+            .map(|block| {
+                serde_json::json!({
+                    "id": block.id,
+                    "label": block.label,
+                    "kind": block.kind,
+                    "role": block.role,
+                    "message": block.message,
+                    "start_line": block.start_line,
+                    "end_line": block.end_line,
+                    "tokens_est": estimate_tokens_for_chars(block.chars),
+                    "preview": block.preview,
+                })
+            })
+            .collect();
         self.events.emit(
             "context.round",
             serde_json::json!({
@@ -9839,6 +9909,7 @@ impl automata_agent::Sink for RunSink<'_> {
                 "attempt": attempt,
                 "model": request.model,
                 "messages": messages,
+                "outline": outline,
             }),
         );
     }
@@ -10351,6 +10422,28 @@ impl RunTools {
             run: tooling.run,
             jobs: Arc::clone(&tooling.jobs),
         }) as Arc<dyn JobTracker>);
+        let role_name = {
+            let sessions = lock(&events.sessions);
+            sessions
+                .get(&events.session)
+                .and_then(|row| row.agent.clone())
+                .unwrap_or_else(|| String::from("implementer"))
+        };
+        declare_agent_capabilities(&mut bridge, &workspace, &events, tooling)?;
+        if role_name == "plan" {
+            bridge.restrict_capabilities(|name| {
+                matches!(name, "operator.ask" | "operator.notify" | "operator.stop")
+                    || name.starts_with("fs.read")
+                    || name == "fs.list"
+                    || name == "fs.stat"
+                    || name.starts_with("search.")
+                    || name.starts_with("lsp.")
+                    || name.starts_with("vault.")
+                    || name.starts_with("knowledge.")
+                    || name.starts_with("capability.")
+                    || name == "error.catalog"
+            });
+        }
         let module_prompts = active_module_prompts(&bridge, workspace.root());
         let definitions = run_tool_definitions();
         // The kernel this run starts with holds no name, and that is a fact:
@@ -11218,6 +11311,661 @@ fn capability_bridge_with(
 }
 
 /// The `operator.ask` declaration.
+#[derive(Clone)]
+struct AgentCapabilityContext {
+    events: RunEvents,
+    workspace: automata_tools::fs::Workspace,
+    model: String,
+    provider: Option<String>,
+    provider_url: Option<String>,
+}
+
+fn provider_net_pattern(base_url: &str) -> Option<String> {
+    let (scheme, rest) = base_url.split_once("://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let authority = if authority.contains(':') {
+        authority.to_owned()
+    } else if scheme.eq_ignore_ascii_case("https") {
+        format!("{authority}:443")
+    } else {
+        format!("{authority}:80")
+    };
+    if path.is_empty() {
+        Some(format!("{scheme}://{authority}/"))
+    } else {
+        Some(format!("{scheme}://{authority}/{path}"))
+    }
+}
+
+fn agent_cli_program() -> std::path::PathBuf {
+    if let Some(explicit) = std::env::var_os("AUTOMATA_CLI").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(explicit);
+    }
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        let sibling = directory.join("automata");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            let candidate = directory.join("automata");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("automata")
+}
+
+fn agent_child_state(
+    sessions: &Shared<BTreeMap<SessionId, SessionRow>>,
+    parent: SessionId,
+    child: SessionId,
+) -> Option<(Arc<Mutex<AgentChildState>>, Value)> {
+    let sessions = lock(sessions);
+    let state = sessions.get(&parent)?.children.get(&child)?.clone();
+    let snapshot = {
+        let state = lock(&state);
+        serde_json::json!({
+            "id": child.to_string(),
+            "task": state.task,
+            "role": state.role,
+            "model": state.model,
+            "state": state.state,
+            "done": state.done,
+            "summary": state.summary,
+            "error": state.error,
+            "tokens": state.tokens,
+            "elapsed_ms": state.elapsed_ms,
+        })
+    };
+    Some((state, snapshot))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark_agent_child(
+    ctx: &AgentCapabilityContext,
+    child: SessionId,
+    state_word: &str,
+    done: bool,
+    summary: &str,
+    error: Option<&str>,
+    tokens: &str,
+    elapsed_ms: u64,
+) {
+    {
+        let mut sessions = lock(&ctx.events.sessions);
+        let Some(row) = sessions.get_mut(&ctx.events.session) else {
+            return;
+        };
+        if let Some(state) = row.children.get(&child) {
+            let mut state = lock(state);
+            state_word.clone_into(&mut state.state);
+            state.done = done;
+            if !summary.is_empty() {
+                summary.clone_into(&mut state.summary);
+            }
+            if let Some(error) = error {
+                state.error = Some(error.to_owned());
+            }
+            tokens.clone_into(&mut state.tokens);
+            state.elapsed_ms = elapsed_ms;
+            if error.is_some() || state_word == "failed" || state_word == "cancelled" {
+                state.cancelled = state_word == "cancelled";
+            }
+        }
+        if done {
+            let table_state = if state_word == "done" {
+                automata_kernel::subagents::State::Done
+            } else {
+                automata_kernel::subagents::State::Failed
+            };
+            if state_word == "done" {
+                row.subagents.complete(child, tokens, "unknown");
+            } else {
+                row.subagents.transition(child, table_state);
+            }
+            row.subagents.settle(child, summary, error);
+        } else {
+            row.subagents
+                .transition(child, automata_kernel::subagents::State::Acting);
+        }
+    }
+    let _ = ctx.events.subagents();
+}
+
+fn finish_agent_child(
+    ctx: &AgentCapabilityContext,
+    child: SessionId,
+    ok: bool,
+    summary: &str,
+    error: Option<String>,
+    tokens: &str,
+    elapsed_ms: u64,
+) {
+    let bounded = summary.chars().take(4000).collect::<String>();
+    let bounded_error = error.map(|value| value.chars().take(2000).collect::<String>());
+    mark_agent_child(
+        ctx,
+        child,
+        if ok { "done" } else { "failed" },
+        true,
+        &bounded,
+        bounded_error.as_deref(),
+        tokens,
+        elapsed_ms,
+    );
+}
+
+fn elapsed_millis_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn run_agent_child(
+    ctx: &AgentCapabilityContext,
+    child: SessionId,
+    program: &std::path::Path,
+    args: &[String],
+) {
+    let started = std::time::Instant::now();
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let running = command.spawn();
+    let process = match running {
+        Ok(process) => process,
+        Err(error) => {
+            finish_agent_child(
+                ctx,
+                child,
+                false,
+                &format!("child could not start: {error}"),
+                Some(format!("child spawn failed: {error}")),
+                "0",
+                elapsed_millis_since(started),
+            );
+            return;
+        }
+    };
+    let pid = i32::try_from(process.id()).ok();
+    {
+        let sessions = lock(&ctx.events.sessions);
+        if let Some(row) = sessions.get(&ctx.events.session)
+            && let Some(state) = row.children.get(&child)
+        {
+            lock(state).pid = pid;
+        }
+    }
+    let output = process.wait_with_output();
+    let elapsed_ms = elapsed_millis_since(started);
+    match output {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let parsed = serde_json::from_str::<Value>(stdout.trim()).ok();
+            let ok = output.status.success()
+                && parsed
+                    .as_ref()
+                    .and_then(|value| value.get("ok"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+            let summary = parsed
+                .as_ref()
+                .and_then(|value| value.get("text"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    parsed
+                        .as_ref()
+                        .and_then(|value| value.get("error"))
+                        .filter(|error| !error.is_null())
+                        .map(ToString::to_string)
+                        .filter(|text| !text.is_empty())
+                })
+                .unwrap_or_else(|| {
+                    if ok {
+                        String::from("completed")
+                    } else if !stderr.trim().is_empty() {
+                        stderr.trim().chars().take(2000).collect()
+                    } else {
+                        format!("child exited {}", output.status.code().unwrap_or(-1))
+                    }
+                });
+            let tokens = parsed
+                .as_ref()
+                .and_then(|value| value.get("usage"))
+                .map_or_else(
+                    || String::from("0"),
+                    |usage| {
+                        let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+                        let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+                        (input + output).to_string()
+                    },
+                );
+            finish_agent_child(
+                ctx,
+                child,
+                ok,
+                &summary,
+                if ok {
+                    None
+                } else {
+                    Some(format!(
+                        "child failed: {}",
+                        stdout.trim().chars().take(500).collect::<String>()
+                    ))
+                },
+                &tokens,
+                elapsed_ms,
+            );
+        }
+        Err(error) => {
+            finish_agent_child(
+                ctx,
+                child,
+                false,
+                &format!("child wait failed: {error}"),
+                Some(format!("child wait failed: {error}")),
+                "0",
+                elapsed_ms,
+            );
+        }
+    }
+}
+
+fn agents_spawn_schema() -> Result<CapabilitySchema, String> {
+    let schema = CapabilitySchema::new(
+        "agents.spawn",
+        Determinism::Nondeterministic,
+        "Delegate a task to a child agent run.",
+    )
+    .map_err(|error| format!("the agents.spawn declaration: {error}"))?
+    .described(
+        "Spawn a child automata agent with its own session and isolated context. The call returns immediately with the child id and session id; poll or block with agents.wait or agents.status. The child runs the headless automata run loop and its summary is surfaced in the Subagents view.",
+    )
+    .parameter("task", ValueKind::String, "The child task or brief.")
+    .map_err(|error| format!("the agents.spawn declaration: {error}"))?
+    .optional_parameter("role", ValueKind::String, "Role: implementer, reviewer, researcher or plan. Default implementer.")
+    .map_err(|error| format!("the agents.spawn declaration: {error}"))?
+    .optional_parameter("model", ValueKind::String, "Model id for the child; defaults to the parent model.")
+    .map_err(|error| format!("the agents.spawn declaration: {error}"))?
+    .returns("dict", "id, session, role, model and state of the spawned child.");
+    Ok(schema)
+}
+
+fn agents_target_schema(name: &str, summary: &str) -> Result<CapabilitySchema, String> {
+    let schema = CapabilitySchema::new(name, Determinism::Nondeterministic, summary)
+        .map_err(|error| format!("the {name} declaration: {error}"))?
+        .described(summary)
+        .parameter(
+            "id",
+            ValueKind::String,
+            "The child id returned by agents.spawn.",
+        )
+        .map_err(|error| format!("the {name} declaration: {error}"))?
+        .optional_parameter(
+            "timeout_ms",
+            ValueKind::Integer,
+            "Optional wait bound in milliseconds.",
+        )
+        .map_err(|error| format!("the {name} declaration: {error}"))?
+        .returns("dict", "The child session state, summary and tokens.");
+    Ok(schema)
+}
+
+fn agents_list_schema() -> Result<CapabilitySchema, String> {
+    let schema = CapabilitySchema::new(
+        "agents.list",
+        Determinism::Nondeterministic,
+        "List the session child agent runs.",
+    )
+    .map_err(|error| format!("the agents.list declaration: {error}"))?
+    .described("List every child agent spawned in this session with its state and summary.")
+    .returns("dict", "agents array.");
+    Ok(schema)
+}
+
+fn declare_agent_capabilities(
+    bridge: &mut Bridge,
+    workspace: &Workspace,
+    events: &RunEvents,
+    tooling: &RunTooling,
+) -> Result<(), String> {
+    let ctx = AgentCapabilityContext {
+        events: events.clone(),
+        workspace: workspace.clone(),
+        model: tooling.model.clone(),
+        provider: tooling.provider.clone(),
+        provider_url: tooling.provider_url.clone(),
+    };
+    bridge
+        .declare(agents_spawn_schema()?, agents_spawn_handler(ctx.clone()))
+        .map_err(|error| format!("agents.spawn: {error}"))?;
+    bridge
+        .declare(
+            agents_target_schema(
+                "agents.wait",
+                "Wait for a child agent to finish and return its summary.",
+            )?,
+            agents_wait_handler(ctx.clone()),
+        )
+        .map_err(|error| format!("agents.wait: {error}"))?;
+    bridge
+        .declare(
+            agents_target_schema(
+                "agents.status",
+                "Read one child agent state without waiting.",
+            )?,
+            agents_status_handler(ctx.clone()),
+        )
+        .map_err(|error| format!("agents.status: {error}"))?;
+    bridge
+        .declare(agents_list_schema()?, agents_list_handler(ctx.clone()))
+        .map_err(|error| format!("agents.list: {error}"))?;
+    bridge
+        .declare(
+            agents_target_schema("agents.cancel", "Cancel a running child agent.")?,
+            agents_cancel_handler(ctx),
+        )
+        .map_err(|error| format!("agents.cancel: {error}"))?;
+    bridge
+        .declare_namespace_prompt(
+            "agents",
+            "ai.agents delegates work to child agents. agents.spawn(task, role='implementer', model=None) returns {id, state}; agents.wait(id, timeout_ms) blocks for the bounded summary; agents.status(id), agents.list() and agents.cancel(id) inspect or stop children. Use a reviewer or plan role for read-only review work.",
+        )
+        .map_err(|error| format!("agents namespace prompt: {error}"))?;
+    Ok(())
+}
+
+fn agents_spawn_handler(ctx: AgentCapabilityContext) -> NativeHandler {
+    Box::new(
+        move |arguments: &Value, _call: &automata_kernel::capability::CallContext| {
+            let task = arguments
+                .get("task")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|task| !task.is_empty())
+                .ok_or_else(|| {
+                    ask_envelope(
+                        BridgeErrorCode::ToolInvalidArgument,
+                        "task must be a non-empty string",
+                    )
+                })?;
+            if task.len() > 16_384 || task.starts_with('-') {
+                return Err(ask_envelope(
+                    BridgeErrorCode::ToolInvalidArgument,
+                    "task must be at most 16384 bytes and must not start with a dash",
+                ));
+            }
+            if let Err(refusal) = ctx
+                .workspace
+                .authorize_action(Action::AgentSpawn, "subagent")
+            {
+                return Err(refusal.envelope());
+            }
+            let role = arguments
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("implementer")
+                .trim()
+                .to_ascii_lowercase();
+            let role = match role.as_str() {
+                "implementer" | "build" => "implementer",
+                "reviewer" => "reviewer",
+                "researcher" => "researcher",
+                "plan" | "planner" => "plan",
+                _ => {
+                    return Err(ask_envelope(
+                        BridgeErrorCode::ToolInvalidArgument,
+                        "role must be implementer, reviewer, researcher or plan",
+                    ));
+                }
+            };
+            let model = arguments
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map_or_else(|| ctx.model.clone(), str::to_owned);
+            let child = SessionId::generate();
+            let child_string = child.to_string();
+            let short = format!(
+                "sub{}",
+                &child_string[child_string.len().saturating_sub(9)..]
+            );
+            let task_owned = task.to_owned();
+            let role_owned = role.to_owned();
+            let model_owned = model.clone();
+            let parent_session = ctx.events.session;
+            {
+                let mut sessions = lock(&ctx.events.sessions);
+                let Some(row) = sessions.get_mut(&parent_session) else {
+                    return Err(ask_envelope(
+                        BridgeErrorCode::ToolFailed,
+                        "parent session is no longer open",
+                    ));
+                };
+                row.subagents.spawn(
+                    child,
+                    automata_kernel::subagents::Row::new(role_owned.clone()),
+                );
+                row.subagents.set_task(child, &task_owned);
+                if !model_owned.is_empty() {
+                    row.subagents.describe(child, &model_owned);
+                }
+                row.subagents
+                    .transition(child, automata_kernel::subagents::State::Acting);
+                row.children.insert(
+                    child,
+                    Arc::new(Mutex::new(AgentChildState {
+                        task: task_owned.clone(),
+                        role: role_owned.clone(),
+                        model: model_owned.clone(),
+                        state: String::from("acting"),
+                        done: false,
+                        cancelled: false,
+                        summary: String::new(),
+                        error: None,
+                        tokens: String::from("0"),
+                        elapsed_ms: 0,
+                        pid: None,
+                    })),
+                );
+            }
+            let _ = ctx.events.subagents();
+            let program = agent_cli_program();
+            let root = ctx.workspace.root().display().to_string();
+            let mut args = vec![
+                String::from("run"),
+                task_owned.clone(),
+                String::from("--root"),
+                root,
+                String::from("--output"),
+                String::from("json"),
+                String::from("--session"),
+                short.clone(),
+                String::from("--turns"),
+                String::from("12"),
+                String::from("--max-time"),
+                String::from("300000"),
+            ];
+            if let Some(provider) = &ctx.provider
+                && !provider.is_empty()
+            {
+                args.push(String::from("--provider"));
+                args.push(provider.clone());
+            }
+            if !model_owned.is_empty() {
+                args.push(String::from("--model"));
+                args.push(model_owned.clone());
+            }
+            let profile = if matches!(role, "reviewer" | "researcher" | "plan") {
+                "read-only"
+            } else {
+                "workspace-write"
+            };
+            args.push(String::from("--permission-profile"));
+            args.push(String::from(profile));
+            args.push(String::from("--approver"));
+            args.push(String::from("allow"));
+            args.push(String::from("--allow"));
+            args.push(String::from("model.call:*"));
+            if let Some(url) = &ctx.provider_url
+                && let Some(pattern) = provider_net_pattern(url)
+            {
+                args.push(String::from("--allow"));
+                args.push(format!("net.http:{pattern}"));
+            }
+            let thread_ctx = ctx.clone();
+            let failure_ctx = ctx.clone();
+            if let Err(error) = thread::Builder::new()
+                .name(format!("agent-child-{short}"))
+                .spawn(move || run_agent_child(&thread_ctx, child, &program, &args))
+            {
+                finish_agent_child(
+                    &failure_ctx,
+                    child,
+                    false,
+                    &format!("child thread could not start: {error}"),
+                    Some(format!("child thread failed: {error}")),
+                    "0",
+                    0,
+                );
+            }
+            Ok(serde_json::json!({
+                "id": child_string,
+                "session": child_string,
+                "role": role_owned,
+                "model": model_owned,
+                "state": "acting",
+            }))
+        },
+    )
+}
+
+fn child_id(token: &Value) -> Result<SessionId, ErrorEnvelope> {
+    let text = token.get("id").and_then(Value::as_str).ok_or_else(|| {
+        ask_envelope(
+            BridgeErrorCode::ToolInvalidArgument,
+            "id must be a child session id",
+        )
+    })?;
+    SessionId::parse(text).map_err(|error| {
+        ask_envelope(
+            BridgeErrorCode::ToolInvalidArgument,
+            format!("unknown child id: {error}"),
+        )
+    })
+}
+
+fn agents_wait_handler(ctx: AgentCapabilityContext) -> NativeHandler {
+    Box::new(
+        move |arguments: &Value, _call: &automata_kernel::capability::CallContext| {
+            let child = child_id(arguments)?;
+            let timeout = arguments
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000)
+                .min(600_000);
+            let started = std::time::Instant::now();
+            loop {
+                let Some((state, snapshot)) =
+                    agent_child_state(&ctx.events.sessions, ctx.events.session, child)
+                else {
+                    return Err(ask_envelope(
+                        BridgeErrorCode::ToolInvalidArgument,
+                        "unknown child id",
+                    ));
+                };
+                let done = lock(&state).done;
+                if done || started.elapsed().as_millis() >= u128::from(timeout) {
+                    return Ok(snapshot);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        },
+    )
+}
+
+fn agents_status_handler(ctx: AgentCapabilityContext) -> NativeHandler {
+    Box::new(
+        move |arguments: &Value, _call: &automata_kernel::capability::CallContext| {
+            let child = child_id(arguments)?;
+            agent_child_state(&ctx.events.sessions, ctx.events.session, child)
+                .map(|(_, snapshot)| snapshot)
+                .ok_or_else(|| {
+                    ask_envelope(BridgeErrorCode::ToolInvalidArgument, "unknown child id")
+                })
+        },
+    )
+}
+
+fn agents_list_handler(ctx: AgentCapabilityContext) -> NativeHandler {
+    Box::new(
+        move |_arguments: &Value, _call: &automata_kernel::capability::CallContext| {
+            let sessions = lock(&ctx.events.sessions);
+            let Some(row) = sessions.get(&ctx.events.session) else {
+                return Ok(serde_json::json!({"agents": []}));
+            };
+            let mut agents = Vec::new();
+            for (child, state) in &row.children {
+                let state = lock(state);
+                agents.push(serde_json::json!({
+                    "id": child.to_string(),
+                    "task": state.task,
+                    "role": state.role,
+                    "model": state.model,
+                    "state": state.state,
+                    "summary": state.summary,
+                    "error": state.error,
+                    "tokens": state.tokens,
+                    "elapsed_ms": state.elapsed_ms,
+                }));
+            }
+            Ok(serde_json::json!({"agents": agents}))
+        },
+    )
+}
+
+fn agents_cancel_handler(ctx: AgentCapabilityContext) -> NativeHandler {
+    Box::new(
+        move |arguments: &Value, _call: &automata_kernel::capability::CallContext| {
+            let child = child_id(arguments)?;
+            let pid = {
+                let sessions = lock(&ctx.events.sessions);
+                let Some(row) = sessions.get(&ctx.events.session) else {
+                    return Err(ask_envelope(
+                        BridgeErrorCode::ToolFailed,
+                        "parent session is no longer open",
+                    ));
+                };
+                let Some(state) = row.children.get(&child) else {
+                    return Err(ask_envelope(
+                        BridgeErrorCode::ToolInvalidArgument,
+                        "unknown child id",
+                    ));
+                };
+                let mut state = lock(state);
+                state.cancelled = true;
+                state.state = String::from("cancelled");
+                state.pid
+            };
+            if let Some(pid) = pid {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+            Ok(serde_json::json!({"id": child.to_string(), "state": "cancelled"}))
+        },
+    )
+}
+
 fn ask_schema() -> Result<CapabilitySchema, String> {
     let schema = CapabilitySchema::new(
         "operator.ask",
@@ -12115,6 +12863,7 @@ mod tests {
                 conversation: Arc::new(Mutex::new(Conversation::new())),
                 skills: Arc::new(Mutex::new(SessionSkills::default())),
                 subagents: automata_kernel::subagents::SubagentTable::new(),
+                children: BTreeMap::new(),
                 injected: Arc::new(Mutex::new(Vec::new())),
                 effort: None,
                 model: None,
@@ -12231,6 +12980,7 @@ mod tests {
                 conversation: Arc::new(Mutex::new(Conversation::new())),
                 skills: Arc::new(Mutex::new(SessionSkills::default())),
                 subagents: automata_kernel::subagents::SubagentTable::new(),
+                children: BTreeMap::new(),
                 injected: Arc::new(Mutex::new(Vec::new())),
                 effort: None,
                 model: None,
@@ -16094,6 +16844,7 @@ refused";
                     conversation: Arc::new(Mutex::new(Conversation::new())),
                     skills: Arc::new(Mutex::new(SessionSkills::default())),
                     subagents: automata_kernel::subagents::SubagentTable::new(),
+                    children: BTreeMap::new(),
                     injected: Arc::new(Mutex::new(Vec::new())),
                     effort: None,
                     model: None,
@@ -16161,6 +16912,8 @@ refused";
             skills: Arc::new(Mutex::new(SessionSkills::default())),
             injected: Arc::new(Mutex::new(Vec::new())),
             model: MODEL.to_owned(),
+            provider_name: None,
+            provider_url: None,
             reasoning: None,
             reserve: 1,
             limits: Limits::default(),
@@ -17240,6 +17993,7 @@ job.wait()"#;
                 conversation: Arc::new(Mutex::new(Conversation::new())),
                 skills: Arc::new(Mutex::new(SessionSkills::default())),
                 subagents: automata_kernel::subagents::SubagentTable::new(),
+                children: BTreeMap::new(),
                 injected: Arc::new(Mutex::new(Vec::new())),
                 effort: None,
                 model: None,
@@ -23863,6 +24617,7 @@ wire.write_frame(ui._write_fd, {
                 conversation: Arc::new(Mutex::new(Conversation::new())),
                 skills: Arc::new(Mutex::new(SessionSkills::default())),
                 subagents: automata_kernel::subagents::SubagentTable::new(),
+                children: BTreeMap::new(),
                 injected: Arc::new(Mutex::new(Vec::new())),
                 effort: None,
                 model: None,
