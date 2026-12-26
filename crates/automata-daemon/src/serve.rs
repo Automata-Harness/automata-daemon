@@ -1727,7 +1727,9 @@ mod tests {
     /// binding a socket: the admission question is the registry's, not the
     /// transport's.
     fn served_with_provider(root: &Path) -> Result<Registry, Box<dyn Error>> {
-        let layers = Layers::discover(root, None);
+        // One workspace layer and no host global layer: the fixture's provider
+        // catalogue is the one the daemon sees, whatever `~/.automata` holds.
+        let layers = Layers::new().with_workspace(root.join(WORKSPACE_MARKER));
         let resolved = resolve(&layers)?;
         let state_dir = automata_config::state_dir(&resolved)?;
         let config_cache = Arc::new(Mutex::new(Some(resolved.clone())));

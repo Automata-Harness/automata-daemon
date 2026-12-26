@@ -846,7 +846,7 @@ impl PythonKernelLauncher {
             overlay_root: None,
             state_dir: None,
             #[cfg(test)]
-            env: Vec::new(),
+            env: vec![("AUTOMATA_KERNEL_TEST_BASH".to_owned(), "1".to_owned())],
             timeout: Duration::from_secs(30),
         }
     }
@@ -23385,8 +23385,12 @@ handle.tail()"#,
              implementer = [\"flash\"]\n\
              reviewer = [\"opus\"]\n\
              [routing.models.flash]\n\
+             provider = \"mock\"\n\
+             model = \"flash\"\n\
              context = 200000\n\
              [routing.models.opus]\n\
+             provider = \"mock\"\n\
+             model = \"opus\"\n\
              context = 100000\n",
         )?;
         let layers = Layers::new().with_workspace(root.join(WORKSPACE_MARKER));
@@ -23468,9 +23472,16 @@ handle.tail()"#,
         assert_eq!(card.prompt_version, 6);
         assert_eq!(card.prompt_hash.len(), 16);
         assert!(card.instructions.contains("You are an implementer"));
-        assert!(card.instructions.contains("persistent kernel"));
+        assert!(
+            card.instructions
+                .contains("Python terminals are persistent REPL sessions"),
+            "{}",
+            card.instructions
+        );
         assert_eq!(
-            card.instructions.matches("persistent kernel").count(),
+            card.instructions
+                .matches("Python terminals are persistent REPL sessions")
+                .count(),
             1,
             "the shared harness instructions are composed exactly once"
         );
