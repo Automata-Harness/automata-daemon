@@ -536,7 +536,7 @@ fn parse(text: &str) -> Result<Inner, String> {
             .cloned()
             .and_then(|value| serde_json::from_value::<QueueDispatchView>(value).ok());
         let mode = match item.get("mode").and_then(Value::as_str) {
-            Some("next_round") | Some("steer") => QueueMode::NextRound,
+            Some("next_round" | "steer") => QueueMode::NextRound,
             _ => QueueMode::Queue,
         };
         let attachments = item

@@ -5888,7 +5888,7 @@ impl Backend for Registry {
                 }
                 let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
                 let mode = match params.mode.as_deref() {
-                    Some("next_round") | Some("steer") => crate::prompt_queue::QueueMode::NextRound,
+                    Some("next_round" | "steer") => crate::prompt_queue::QueueMode::NextRound,
                     Some("queue") | None => crate::prompt_queue::QueueMode::Queue,
                     Some(other) => {
                         return Err(Refusal::invalid_params(format!(
@@ -5922,9 +5922,7 @@ impl Backend for Registry {
                     return Err(Refusal::invalid_params("queue update needs non-empty text"));
                 }
                 let mode = match params.mode.as_deref() {
-                    Some("next_round") | Some("steer") => {
-                        Some(crate::prompt_queue::QueueMode::NextRound)
-                    }
+                    Some("next_round" | "steer") => Some(crate::prompt_queue::QueueMode::NextRound),
                     Some("queue") => Some(crate::prompt_queue::QueueMode::Queue),
                     Some(other) => {
                         return Err(Refusal::invalid_params(format!(
