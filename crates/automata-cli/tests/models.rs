@@ -509,6 +509,18 @@ fn configure_local(
         "\n[routing.models.m]\nprovider = \"{provider}\"\nmodel = \"m\"\ncontext = 128000\ncost = \"low\"\nlanguages = [\"rust\"]\nvision = false\nmax_size = 4\nefforts = [\"low\", \"default\", \"high\"]"
     );
     std::fs::write(path, text)?;
+    std::fs::write(
+        root.join(WORKSPACE_MARKER).join("permissions.toml"),
+        format!(
+            "[permissions]\nallow = [\"net.http:http://127.0.0.1:{}/**\", \"model.call:*\"]\n",
+            base_url
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .and_then(|authority| authority.rsplit_once(':').map(|(_, port)| port))
+                .unwrap_or("*"),
+        ),
+    )?;
     Ok(())
 }
 
