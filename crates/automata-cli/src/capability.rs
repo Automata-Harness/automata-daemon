@@ -4060,7 +4060,7 @@ mod tests {
             assert!(reserved.contains(name), "{name} is not reserved");
         }
         // The runtime names were already reserved and are not the bridge's.
-        assert!(reserved.contains("bash"));
+        assert!(reserved.contains("automata"));
         Ok(())
     }
 
