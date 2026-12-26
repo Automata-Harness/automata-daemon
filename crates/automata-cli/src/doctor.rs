@@ -465,7 +465,7 @@ fn check_daemon(root: &Path, resolved: &Result<Resolved, ConfigError>) -> Findin
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Finding::warn(
             "daemon",
             format!(
-                "no daemon socket at {}; start it with automatad serve --root {}, then rerun automata doctor",
+                "no daemon socket at {}; start it with `automatad serve --root {}`, then rerun automata doctor",
                 socket.display(),
                 root.display()
             ),
