@@ -352,9 +352,11 @@ fn provider_config(port: u16, ask_permissions: bool, state_dir: &std::path::Path
          {permissions}",
         state = state_dir.display(),
         permissions = if ask_permissions {
-            "[permissions]\nmode = \"ask\"\n"
+            format!(
+                "[permissions]\nmode = \"ask\"\nallow = [\"net.http:http://127.0.0.1:{port}/**\", \"model.call:*\"]\n"
+            )
         } else {
-            ""
+            String::from("[permissions]\nmode = \"allow\"\n")
         }
     )
 }
@@ -393,7 +395,7 @@ fn daemon_mode_streams_a_direct_answer_as_a_markdown_say_block() {
     let ws = workspace("direct");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         provider_config(port, false, &state_dir),
     )
     .expect("config");
@@ -423,7 +425,7 @@ fn daemon_mode_projects_role_instructions() {
     let ws = workspace("instructions");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         format!(
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
             state_dir.display()
@@ -470,7 +472,7 @@ fn daemon_mode_captures_context_rounds_with_provider_usage() {
     let ws = workspace("context-rounds");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         provider_config(port, false, &state_dir),
     )
     .expect("config");
@@ -565,7 +567,7 @@ fn daemon_mode_runs_real_repl_kernel_and_replay() {
     let ws = workspace("repl");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         format!(
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
             state_dir.display()
@@ -620,7 +622,7 @@ fn daemon_mode_prompt_runs_provider_fixture_cell_and_final_answer() {
     let ws = workspace("prompt");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         provider_config(port, false, &state_dir),
     )
     .expect("config");
@@ -669,7 +671,7 @@ fn daemon_mode_permission_ask_is_projected_and_answered() {
     let ws = workspace("permission");
     let state_dir = state_dir_for(&ws);
     let config = provider_config(port, true, &state_dir).replace("21 * 2", "ok");
-    fs::write(ws.join(".automata/workspace.toml"), config).expect("config");
+    fs::write(ws.join(".automata/config.toml"), config).expect("config");
     // Use a dedicated fixture with a permission-requiring cell.
     drop(handle);
     stop.store(true, Ordering::Relaxed);
@@ -697,7 +699,7 @@ fn daemon_mode_permission_ask_is_projected_and_answered() {
     let ws = workspace("permission2");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         provider_config(perm_port, true, &state_dir),
     )
     .expect("config");
@@ -799,7 +801,7 @@ fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
     let ws = workspace("tab-order");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         format!(
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
             state_dir.display()
@@ -962,7 +964,7 @@ fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
     let ws = workspace("tui-stress");
     let state_dir = state_dir_for(&ws);
     fs::write(
-        ws.join(".automata/workspace.toml"),
+        ws.join(".automata/config.toml"),
         format!(
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-stress\"\nstate_dir = \"{}\"\n",
             state_dir.display()
