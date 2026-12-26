@@ -3730,26 +3730,23 @@ fn price_table(resolved: &Resolved) -> automata_budget::PriceTable {
         .iter()
         .filter_map(|(name, model)| {
             let model_id = model.model.as_deref().unwrap_or(name);
-            let provider_price = model
-                .provider
-                .as_deref()
-                .and_then(|provider| {
-                    let base_url = resolved
-                        .config()
-                        .providers
-                        .catalog
-                        .get(provider)
-                        .and_then(|entry| entry.base_url.as_deref());
-                    profiles
-                        .iter()
-                        .find(|profile| {
-                            profile.provider == provider
-                                && profile.model == model_id
-                                && base_url.is_none_or(|base_url| profile.base_url == base_url)
-                        })
-                        .and_then(|profile| profile.pricing.value())
-                        .and_then(provider_price_from_json)
-                });
+            let provider_price = model.provider.as_deref().and_then(|provider| {
+                let base_url = resolved
+                    .config()
+                    .providers
+                    .catalog
+                    .get(provider)
+                    .and_then(|entry| entry.base_url.as_deref());
+                profiles
+                    .iter()
+                    .find(|profile| {
+                        profile.provider == provider
+                            && profile.model == model_id
+                            && base_url.is_none_or(|base_url| profile.base_url == base_url)
+                    })
+                    .and_then(|profile| profile.pricing.value())
+                    .and_then(provider_price_from_json)
+            });
             let price = provider_price.or_else(|| {
                 model.price.map(|price| {
                     automata_budget::Price::new(
@@ -3819,10 +3816,7 @@ fn usd_per_token_to_micros_per_million(value: &Value) -> Option<u64> {
         return None;
     }
     let (mantissa, exponent) = match raw.split_once(|ch: char| ch == 'e' || ch == 'E') {
-        Some((mantissa, exponent)) => (
-            mantissa,
-            exponent.parse::<i32>().ok()?,
-        ),
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (raw.as_str(), 0),
     };
     let (negative, mantissa) = match mantissa.strip_prefix('-') {
@@ -7701,12 +7695,7 @@ impl RunEvents {
     }
 
     /// Publish one complete reasoning block and close its timing span.
-    fn reasoning_block(
-        &self,
-        at: Attempt,
-        kind: &str,
-        displayable: bool,
-    ) -> u64 {
+    fn reasoning_block(&self, at: Attempt, kind: &str, displayable: bool) -> u64 {
         self.flush_delta();
         let now = self.clock.now();
         let elapsed = {
