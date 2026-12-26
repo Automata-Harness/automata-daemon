@@ -348,6 +348,31 @@ pub fn project_terminals(
     read_only: bool,
     revision: u64,
 ) -> (Vec<Value>, Vec<Value>) {
+    project_terminals_inner(transcript, chat_session_id, read_only, revision, true)
+}
+
+/// Project only the terminal view rows, skipping the legacy delta envelope.
+///
+/// The lean TUI snapshot reads `terminals` directly; building deltas cloned
+/// every terminal event a second time only to discard them after serialisation.
+#[must_use]
+pub fn project_terminals_light(
+    transcript: &[Value],
+    chat_session_id: &str,
+    read_only: bool,
+    revision: u64,
+) -> Vec<Value> {
+    project_terminals_inner(transcript, chat_session_id, read_only, revision, false).0
+}
+
+fn project_terminals_inner(
+    transcript: &[Value],
+    chat_session_id: &str,
+    read_only: bool,
+    revision: u64,
+    include_deltas: bool,
+) -> (Vec<Value>, Vec<Value>) {
+    let _ = revision;
     let mut builders: BTreeMap<String, TerminalBuilder> = BTreeMap::new();
     builders.insert(
         String::from("main"),
@@ -483,7 +508,7 @@ pub fn project_terminals(
     let mut sequence = 0u64;
     for builder in builders.into_values() {
         let terminal = builder.finish();
-        if let Some(events) = terminal.get("events").and_then(Value::as_array) {
+        if include_deltas && let Some(events) = terminal.get("events").and_then(Value::as_array) {
             for event in events {
                 sequence += 1;
                 let terminal_id = event
@@ -544,6 +569,28 @@ pub fn attach_terminal_projection(
     revision: u64,
 ) {
     let (terminals, deltas) = project_terminals(transcript, chat_session_id, read_only, revision);
+    attach_terminal_values(
+        snapshot,
+        terminals,
+        deltas,
+        chat_session_id,
+        read_only,
+        revision,
+    );
+}
+
+/// Attach an already-computed terminal projection to a snapshot.
+///
+/// This lets callers project from the original transcript slice instead of
+/// cloning the transcript solely to hand it to `attach_terminal_projection`.
+pub fn attach_terminal_values(
+    snapshot: &mut Value,
+    terminals: Vec<Value>,
+    deltas: Vec<Value>,
+    chat_session_id: &str,
+    read_only: bool,
+    revision: u64,
+) {
     let envelope = terminal_snapshot(
         chat_session_id,
         chat_session_id,

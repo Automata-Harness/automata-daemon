@@ -210,11 +210,44 @@ pub const DEFAULT_ACTION_WINDOW: std::time::Duration = std::time::Duration::from
 /// Default loopback port for the daemon-hosted web surface.
 pub const DEFAULT_PORT: u16 = 8787;
 
+/// Compact revision notification shared by the TUI event stream.
+///
+/// TUI clients only need to know that a new snapshot revision exists; they then
+/// fetch `/api/tui/state` once at their own cadence. Keeping this separate from
+/// the full web snapshots means a long transcript is not built, cloned and
+/// serialised for every daemon event merely to wake a TUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChangeSignal {
+    epoch: u64,
+    revision: u64,
+}
+
+impl ChangeSignal {
+    pub(crate) fn from_parts(epoch: u64, revision: u64) -> Self {
+        Self { epoch, revision }
+    }
+
+    fn from_snapshot(snapshot: &Value) -> Self {
+        Self {
+            epoch: snapshot.get("epoch").and_then(Value::as_u64).unwrap_or(0),
+            revision: snapshot
+                .get("revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({"epoch": self.epoch, "revision": self.revision})
+    }
+}
+
 /// One web backend state shared by all handlers and stream tasks.
 #[derive(Clone)]
 pub struct WebState {
     inner: Arc<Mutex<State>>,
     updates: broadcast::Sender<Value>,
+    signals: broadcast::Sender<ChangeSignal>,
     step_ms: u64,
     daemon: Option<Arc<DaemonRuntime>>,
     plugins: Arc<automata_plugins::PluginRuntime>,
@@ -281,7 +314,7 @@ impl Drop for PresenceGuard {
             .is_some();
         if removed {
             let snapshot = self.web.snapshot_for_surface(automata_core::Surface::Web);
-            let _ = self.web.updates.send(snapshot);
+            self.web.publish(&snapshot);
         }
     }
 }
@@ -348,6 +381,7 @@ impl WebState {
         plugins: Arc<automata_plugins::PluginRuntime>,
     ) -> Self {
         let (updates, _) = broadcast::channel(128);
+        let (signals, _) = broadcast::channel(1024);
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
         ));
@@ -359,6 +393,7 @@ impl WebState {
         Self {
             inner: Arc::new(Mutex::new(State::showcase())),
             updates,
+            signals,
             step_ms,
             daemon: None,
             plugins,
@@ -408,7 +443,14 @@ impl WebState {
         trust_record: Option<PathBuf>,
     ) -> Result<Self, String> {
         let (updates, _) = broadcast::channel(128);
-        let runtime = DaemonRuntime::start(workspace, binary, trust_record, updates.clone())?;
+        let (signals, _) = broadcast::channel(1024);
+        let runtime = DaemonRuntime::start(
+            workspace,
+            binary,
+            trust_record,
+            updates.clone(),
+            signals.clone(),
+        )?;
         let workspace = runtime.workspace().to_path_buf();
         let plugins = Arc::new(automata_plugins::PluginRuntime::load(&workspace));
         let automations = Arc::new(Mutex::new(
@@ -422,6 +464,7 @@ impl WebState {
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
+            signals,
             step_ms: 0,
             daemon: Some(runtime),
             plugins,
@@ -464,18 +507,20 @@ impl WebState {
         plugins: Arc<automata_plugins::PluginRuntime>,
     ) -> Result<Self, String> {
         let (updates, _) = broadcast::channel(128);
+        let (signals, _) = broadcast::channel(1024);
         let notifications = Arc::new(Mutex::new(notifications::NotificationCenter::open(
             &workspace,
         )));
         let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
         let delegation = Arc::new(Mutex::new(open_delegation_manager(&workspace)));
-        let runtime = DaemonRuntime::attach(workspace, socket, updates.clone())?;
+        let runtime = DaemonRuntime::attach(workspace, socket, updates.clone(), signals.clone())?;
         let automations = Arc::new(Mutex::new(
             automata_plugins::automation::AutomationEngine::open_or_recover(plugins.state_root()),
         ));
         Ok(Self {
             inner: Arc::new(Mutex::new(State::empty())),
             updates,
+            signals,
             step_ms: 0,
             daemon: Some(runtime),
             plugins,
@@ -530,6 +575,21 @@ impl WebState {
                 "pid": daemon.pid(),
             })
         })
+    }
+
+    /// Share one changed snapshot with full-stream subscribers and wake the
+    /// compact TUI signal stream without cloning the snapshot when no full
+    /// subscriber exists.
+    fn publish(&self, snapshot: &Value) {
+        if self.updates.receiver_count() > 0 {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        let _ = self.signals.send(ChangeSignal::from_snapshot(snapshot));
+    }
+
+    fn change_signal(&self) -> ChangeSignal {
+        let (epoch, revision) = self.epoch_revision();
+        ChangeSignal::from_parts(epoch, revision)
     }
 
     /// Current snapshot as JSON for the default web surface.
@@ -1214,7 +1274,7 @@ impl WebState {
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
         self.attach_session_memory(&mut snapshot);
-        let _ = self.updates.send(snapshot.clone());
+        self.publish(&snapshot);
         snapshot
     }
 
@@ -1240,7 +1300,7 @@ impl WebState {
         self.attach_plugin_registry(&mut snapshot);
         self.attach_admin(&mut snapshot);
         self.attach_session_memory(&mut snapshot);
-        let _ = self.updates.send(snapshot.clone());
+        self.publish(&snapshot);
         Ok(snapshot)
     }
 
@@ -4172,6 +4232,7 @@ pub fn router(web: WebState) -> Router {
         .route("/api/attachment/{id}", get(media_attachment))
         .route("/api/media", get(media_path))
         .route("/api/tui/state", get(tui_state))
+        .route("/api/tui/events", get(tui_events))
         .route("/api/tui/context", get(tui_context))
         .route("/api/events", get(events))
         .route("/share/{token}", get(share_public))
@@ -4802,6 +4863,59 @@ async fn tui_state(
         ),
         Err((status, body)) => json_response(status, &body),
     }
+}
+
+/// Compact revision stream used by the TUI's `StateFeed`.
+///
+/// Unlike `/api/events`, this never serialises a snapshot. A full snapshot is
+/// fetched separately with `/api/tui/state` only when the client observes a
+/// revision it does not already hold.
+async fn tui_events(AxumState(web): AxumState<WebState>, headers: HeaderMap) -> Response {
+    let surface = match request_surface(
+        &headers,
+        automata_core::Surface::Tui,
+        Some(automata_core::Surface::Tui),
+    ) {
+        Ok(surface) => surface,
+        Err((status, body)) => return json_response(status, &body),
+    };
+    let presence = web.connect_client(surface);
+    let initial = web.change_signal();
+    let receiver = web.signals.subscribe();
+    let stream = stream::unfold(
+        (Some(initial), receiver, web, presence),
+        |(initial, mut receiver, web, presence)| async move {
+            if let Some(signal) = initial {
+                let data = signal.to_json().to_string();
+                return Some((
+                    Ok::<Event, Infallible>(Event::default().data(data)),
+                    (None, receiver, web, presence),
+                ));
+            }
+            match receiver.recv().await {
+                Ok(signal) => {
+                    let data = signal.to_json().to_string();
+                    Some((
+                        Ok::<Event, Infallible>(Event::default().data(data)),
+                        (None, receiver, web, presence),
+                    ))
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let mut value = web.change_signal().to_json();
+                    value["type"] = json!("lagged");
+                    let data = value.to_string();
+                    Some((
+                        Ok::<Event, Infallible>(Event::default().data(data)),
+                        (None, receiver, web, presence),
+                    ))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 async fn tui_context(
@@ -5562,7 +5676,7 @@ impl WebState {
             snapshot["notification_report"] = json!(report);
         }
         if self.daemon.is_some() {
-            let _ = self.updates.send(snapshot.clone());
+            self.publish(&snapshot);
         }
         Ok(snapshot)
     }
@@ -5901,7 +6015,7 @@ impl WebState {
             "preview": change.preview,
         });
         if self.daemon.is_some() {
-            let _ = self.updates.send(snapshot.clone());
+            self.publish(&snapshot);
         }
         Ok(snapshot)
     }
@@ -5945,7 +6059,7 @@ impl WebState {
             snapshot[key] = value;
         }
         if self.daemon.is_some() {
-            let _ = self.updates.send(snapshot.clone());
+            self.publish(&snapshot);
         }
         Ok(snapshot)
     }
@@ -6304,7 +6418,7 @@ impl WebState {
             snapshot[key] = value;
         }
         if self.daemon.is_some() {
-            let _ = self.updates.send(snapshot.clone());
+            self.publish(&snapshot);
         }
         Ok(snapshot)
     }
@@ -6582,7 +6696,7 @@ impl WebState {
             snapshot[key] = value;
         }
         if self.daemon.is_some() {
-            let _ = self.updates.send(snapshot.clone());
+            self.publish(&snapshot);
         }
         Ok(snapshot)
     }
@@ -6813,7 +6927,7 @@ impl WebState {
             snapshot[key] = value;
         }
         if self.daemon.is_some() {
-            let _ = self.updates.send(snapshot.clone());
+            self.publish(&snapshot);
         }
         Ok(snapshot)
     }
@@ -10060,5 +10174,31 @@ capabilities = ["ui:block"]
             )
             .expect("legacy automata-ui command alias resolves");
         assert_eq!(command["plugin_command"]["plugin"], "automata-ui");
+    }
+
+    #[test]
+    fn tui_change_feed_emits_a_compact_revision_signal() {
+        let web = WebState::new(0);
+        let mut signals = web.signals.subscribe();
+        assert_eq!(web.updates.receiver_count(), 0);
+        let _ = web
+            .apply_sync(&json!({"type": "set_effort", "level": "high"}))
+            .expect("effort action");
+        let (epoch, revision) = web.epoch_revision();
+        let mut saw_signal = false;
+        while let Ok(signal) = signals.try_recv() {
+            assert_eq!(
+                signal.to_json(),
+                json!({"epoch": epoch, "revision": signal.revision})
+            );
+            if signal.revision == revision {
+                saw_signal = true;
+            }
+        }
+        assert!(
+            saw_signal,
+            "the compact signal names the committed revision"
+        );
+        assert_eq!(web.updates.receiver_count(), 0);
     }
 }

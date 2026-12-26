@@ -104,6 +104,7 @@ pub struct DaemonRuntime {
     command: Mutex<SocketClient>,
     state: Arc<Mutex<DaemonUi>>,
     updates: broadcast::Sender<Value>,
+    signals: broadcast::Sender<crate::ChangeSignal>,
     child: Mutex<Option<Child>>,
     pid: Option<u32>,
 }
@@ -333,9 +334,6 @@ impl DaemonUi {
                 session_summary(session, session.id == self.active, &self.workspace_path)
             })
             .collect();
-        let transcript = active
-            .map(|session| session.transcript.clone())
-            .unwrap_or_default();
         let status = active.map_or("idle", |session| session.status.as_str());
         let title = active.map_or("New session", |session| session.title.as_str());
         let model = active.map_or(self.effort.model.as_str(), |session| session.model.as_str());
@@ -381,11 +379,16 @@ impl DaemonUi {
         let repl_cells: Vec<Value> = if lean {
             Vec::new()
         } else {
-            transcript
-                .iter()
-                .filter(|block| block.get("type") == Some(&json!("cell")))
-                .cloned()
-                .collect()
+            active
+                .map(|session| {
+                    session
+                        .transcript
+                        .iter()
+                        .filter(|block| block.get("type") == Some(&json!("cell")))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         let instructions = active.map_or_else(Vec::new, |session| {
             if lean {
@@ -406,6 +409,23 @@ impl DaemonUi {
             .unwrap_or("workspace")
             .to_owned();
         let active_id = active.map_or("", |session| session.id.as_str()).to_owned();
+        // Project terminals once from the live transcript slice. Building a
+        // detached transcript clone first made every REPL/terminal snapshot pay
+        // for two full history copies before serialisation.
+        let transcript_slice = active.map_or(&[][..], |session| session.transcript.as_slice());
+        let (terminal_projection, terminal_deltas) = if lean {
+            (
+                crate::terminal::project_terminals_light(
+                    transcript_slice,
+                    &active_id,
+                    false,
+                    self.revision,
+                ),
+                Vec::new(),
+            )
+        } else {
+            crate::terminal::project_terminals(transcript_slice, &active_id, false, self.revision)
+        };
         let mut snapshot = json!({
             "epoch": self.epoch,
             "revision": self.revision,
@@ -423,8 +443,12 @@ impl DaemonUi {
             },
             "sessions": sessions,
             "open_sessions": open_sessions,
-            "transcript": transcript.clone(),
-            "hidden_transcript": active.map_or_else(Vec::new, |session| session.hidden_transcript.clone()),
+            "transcript": active.map_or_else(Vec::new, |session| session.transcript.clone()),
+            "hidden_transcript": if lean {
+                Vec::new()
+            } else {
+                active.map_or_else(Vec::new, |session| session.hidden_transcript.clone())
+            },
             "queue": active.map_or_else(Vec::new, |session| session.queue.clone()),
             "queue_paused": active.and_then(|session| session.queue_paused.clone()),
             "paused": active.is_some_and(|session| session.paused),
@@ -453,13 +477,25 @@ impl DaemonUi {
             "provider_models": self.provider_models,
             "provider_connected": self.provider_connected,
         });
-        crate::terminal::attach_terminal_projection(
-            &mut snapshot,
-            &transcript,
-            &active_id,
-            false,
-            self.revision,
-        );
+        if lean {
+            // The TUI reads `terminals`, never the legacy web snapshot/delta
+            // envelope. Omitting the duplicate envelope keeps a running REPL
+            // cell's output from being serialised twice on every fetch.
+            snapshot["terminals"] = json!(terminal_projection);
+            snapshot["read_only"] = json!(false);
+            if let Some(object) = snapshot.as_object_mut() {
+                object.remove("hidden_transcript");
+            }
+        } else {
+            crate::terminal::attach_terminal_values(
+                &mut snapshot,
+                terminal_projection,
+                terminal_deltas,
+                &active_id,
+                false,
+                self.revision,
+            );
+        }
         snapshot
     }
 }
@@ -652,13 +688,14 @@ impl DaemonRuntime {
         binary: Option<PathBuf>,
         trust_record: Option<PathBuf>,
         updates: broadcast::Sender<Value>,
+        signals: broadcast::Sender<crate::ChangeSignal>,
     ) -> Result<Arc<Self>, String> {
         fs::create_dir_all(&workspace)
             .map_err(|error| format!("cannot create workspace: {error}"))?;
         let socket = workspace.join("automata.sock");
         let (client, child) =
             attach_or_spawn(&workspace, &socket, binary, trust_record.as_deref())?;
-        Self::bootstrap(workspace, socket, client, child, updates)
+        Self::bootstrap(workspace, socket, client, child, updates, signals)
     }
 
     /// Attach to an already-listening daemon without launching or owning it.
@@ -670,9 +707,10 @@ impl DaemonRuntime {
         workspace: PathBuf,
         socket: PathBuf,
         updates: broadcast::Sender<Value>,
+        signals: broadcast::Sender<crate::ChangeSignal>,
     ) -> Result<Arc<Self>, String> {
         let client = connect_socket(&socket, true)?;
-        Self::bootstrap(workspace, socket, client, None, updates)
+        Self::bootstrap(workspace, socket, client, None, updates, signals)
     }
 
     fn bootstrap(
@@ -681,6 +719,7 @@ impl DaemonRuntime {
         mut client: SocketClient,
         child: Option<Child>,
         updates: broadcast::Sender<Value>,
+        signals: broadcast::Sender<crate::ChangeSignal>,
     ) -> Result<Arc<Self>, String> {
         let listed: SessionListResult = client
             .call(Method::SessionList, &SessionList {})
@@ -781,6 +820,7 @@ impl DaemonRuntime {
             command: Mutex::new(client),
             state: Arc::new(Mutex::new(ui)),
             updates,
+            signals,
             child: Mutex::new(child),
             pid,
         });
@@ -831,8 +871,17 @@ impl DaemonRuntime {
                         }
                     };
                     if changed {
-                        let snapshot = lock(&runtime.state).snapshot();
-                        let _ = runtime.updates.send(snapshot);
+                        let (signal, snapshot) = {
+                            let ui = lock(&runtime.state);
+                            let signal = crate::ChangeSignal::from_parts(ui.epoch, ui.revision);
+                            let snapshot =
+                                (runtime.updates.receiver_count() > 0).then(|| ui.snapshot());
+                            (signal, snapshot)
+                        };
+                        if let Some(snapshot) = snapshot {
+                            let _ = runtime.updates.send(snapshot);
+                        }
+                        let _ = runtime.signals.send(signal);
                     }
                     drop(runtime);
                 }
@@ -909,12 +958,18 @@ impl DaemonRuntime {
     }
 
     fn commit(&self) -> Value {
-        let snapshot = {
+        let (signal, snapshot) = {
             let mut ui = lock(&self.state);
             ui.revision = ui.revision.saturating_add(1);
-            ui.snapshot()
+            (
+                crate::ChangeSignal::from_parts(ui.epoch, ui.revision),
+                ui.snapshot(),
+            )
         };
-        let _ = self.updates.send(snapshot.clone());
+        if self.updates.receiver_count() > 0 {
+            let _ = self.updates.send(snapshot.clone());
+        }
+        let _ = self.signals.send(signal);
         snapshot
     }
 
@@ -1694,11 +1749,16 @@ impl DaemonRuntime {
             let _ =
                 self.daemon_queue_action(&session_key, "dispatch", None, None, None, Some(stop));
         }
-        let snapshot = {
+        let (signal, snapshot) = {
             let ui = lock(&self.state);
-            ui.snapshot()
+            let signal = crate::ChangeSignal::from_parts(ui.epoch, ui.revision);
+            let snapshot = (self.updates.receiver_count() > 0).then(|| ui.snapshot());
+            (signal, snapshot)
         };
-        let _ = self.updates.send(snapshot);
+        if let Some(snapshot) = snapshot {
+            let _ = self.updates.send(snapshot);
+        }
+        let _ = self.signals.send(signal);
     }
 
     /// Route one queue operation to the daemon-owned durable queue and mirror
@@ -3233,6 +3293,9 @@ mod tests {
         assert!(full["context"]["rounds"][0].get("messages").is_some());
         assert!(lean["repl"].get("cells").is_none());
         assert!(lean["instructions"][0].get("text").is_none());
+        assert!(lean.get("terminal_snapshot").is_none());
+        assert!(lean.get("terminal_deltas").is_none());
+        assert!(lean.get("hidden_transcript").is_none());
         assert_eq!(lean["context"]["rounds"][0]["turn"], 1);
         let full_bytes = serde_json::to_string(&full).expect("full snapshot").len();
         let lean_bytes = serde_json::to_string(&lean).expect("lean snapshot").len();
