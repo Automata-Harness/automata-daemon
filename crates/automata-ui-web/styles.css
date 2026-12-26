@@ -2921,6 +2921,11 @@ kbd {
 .workspace-tab.active .workspace-tab-count {
   color: var(--accent);
 }
+@media (pointer: coarse), (max-width: 760px) {
+  .workspace-tab {
+    min-height: 44px;
+  }
+}
 .view-wrap {
   flex: 1;
   min-height: 0;
