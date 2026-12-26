@@ -725,6 +725,17 @@ impl PythonKernelLauncher {
                     format!("the sandbox profile for session {session}: {error}"),
                 )
             })?;
+        // The kernel spawns each Python terminal through the same launcher
+        // under a stricter terminal profile. Landlock must let it execute the
+        // launcher itself before the child applies its own ruleset.
+        profile = profile
+            .grant_if_present(&launcher, Access::ReadExecute)
+            .map_err(|error| {
+                LaunchError::new(
+                    ErrorCode::KernelNotRunning,
+                    format!("the sandbox launcher grant for session {session}: {error}"),
+                )
+            })?;
         // The audit record is outside the workspace on purpose, so the profile
         // must grant its directory explicitly; without the grant the runtime's
         // open of `AUTOMATA_AUDIT_LOG` fails under landlock and the session refuses
@@ -797,8 +808,68 @@ impl PythonKernelLauncher {
             "AUTOMATA_SESSION_DIR".into(),
             environment.session_state.display().to_string().into(),
         ));
+        // A Python terminal runs under its own sandbox profile: no workspace
+        // grant, no network route and a seccomp process lock. The kernel only
+        // needs the launcher path and the profile argv; the worker itself
+        // installs the seccomp deny-list before it serves a run.
+        if let Some(runtime_root) = self.runtime.clone().or_else(|| pythonpath.first().cloned()) {
+            let scratch = environment.session_state.join("terminals");
+            let profile_result = std::fs::create_dir_all(&scratch)
+                .map_err(|error| format!("terminal scratch: {error}"))
+                .and_then(|()| {
+                    let rpc = scratch.join("rpc.sock");
+                    if !rpc.exists() {
+                        std::fs::write(&rpc, b"")
+                            .map_err(|error| format!("terminal rpc placeholder: {error}"))?;
+                    }
+                    let read_roots: Vec<PathBuf> = pythonpath.clone();
+                    let mut rw_roots: Vec<PathBuf> = Vec::new();
+                    if let Some(audit) = environment.audit
+                        && let Some(directory) = audit.parent()
+                    {
+                        rw_roots.push(directory.to_path_buf());
+                    }
+                    let read_refs: Vec<&Path> = read_roots.iter().map(PathBuf::as_path).collect();
+                    let rw_refs: Vec<&Path> = rw_roots.iter().map(PathBuf::as_path).collect();
+                    automata_sandbox::TerminalSandboxProfile::build_child_with_roots(
+                        &runtime_root,
+                        &read_refs,
+                        &rw_refs,
+                        &scratch,
+                        &rpc,
+                        automata_sandbox::TerminalHostCapabilities::probe(),
+                        automata_sandbox::TerminalResourceLimits::default(),
+                    )
+                    .map_err(|error| error.to_string())
+                });
+            match profile_result {
+                Ok(terminal_profile) => {
+                    let args: Vec<String> = terminal_profile
+                        .launcher_args()
+                        .into_iter()
+                        .map(|arg| arg.to_string_lossy().into_owned())
+                        .collect();
+                    spec.env_set.push((
+                        "AUTOMATA_TERMINAL_LAUNCHER".into(),
+                        launcher.clone().into_os_string(),
+                    ));
+                    spec.env_set.push((
+                        "AUTOMATA_TERMINAL_PROFILE".into(),
+                        serde_json::to_string(&args).unwrap_or_default().into(),
+                    ));
+                    spec.env_set
+                        .push(("AUTOMATA_TERMINAL_SCRATCH".into(), scratch.into_os_string()));
+                }
+                Err(error) => {
+                    spec.env_set
+                        .push(("AUTOMATA_TERMINAL_UNAVAILABLE".into(), error.into()));
+                }
+            }
+        }
         spec.env_set
             .push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+        spec.env_set
+            .push(("AUTOMATA_REPL_WORKER".into(), "1".into()));
         // The one variable the runtime appends every audited event through.
         // The path is absolute and outside the workspace, and the profile above
         // granted its directory; a value here that the runtime refuses is a
