@@ -211,6 +211,42 @@ fn ensure_section(session: &mut DaemonSession, seq: u64) {
     }
 }
 
+/// Apply one model-opened section event.
+///
+/// A model opens its section after its first thought: retitle the implicit
+/// section when that thought is all it holds, so the label names the work it
+/// starts instead of a second empty header appearing after it.
+fn apply_section_event(session: &mut DaemonSession, seq: u64, title: &str, summary: &str) {
+    if title.is_empty() {
+        return;
+    }
+    let retitle = session
+        .transcript
+        .iter()
+        .rposition(|block| block.get("type") == Some(&json!("section")))
+        .filter(|&index| {
+            session.transcript[index].get("implicit") == Some(&json!(true))
+                && session.transcript[index + 1..]
+                    .iter()
+                    .all(|block| block.get("type") == Some(&json!("thought")))
+        });
+    if let Some(index) = retitle {
+        session.transcript[index]["title"] = json!(title);
+        session.transcript[index]["summary"] = json!(summary);
+        if let Some(object) = session.transcript[index].as_object_mut() {
+            object.remove("implicit");
+        }
+    } else {
+        session.transcript.push(json!({
+            "type": "section",
+            "id": format!("section-{seq}"),
+            "title": title,
+            "summary": summary,
+        }));
+    }
+    session.section_open = true;
+}
+
 fn unmeasured_context() -> Value {
     json!({"used": null, "window": 0, "percent": null, "measured": false, "sections": []})
 }
@@ -1400,36 +1436,7 @@ impl DaemonRuntime {
                 "section" => {
                     let title = data.get("title").and_then(Value::as_str).unwrap_or("");
                     let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
-                    if !title.is_empty() {
-                        // A model opens its section after its first thought:
-                        // retitle the implicit section when that thought is
-                        // all it holds, so the label names the work it starts.
-                        let retitle = session
-                            .transcript
-                            .iter()
-                            .rposition(|block| block.get("type") == Some(&json!("section")))
-                            .filter(|&index| {
-                                session.transcript[index].get("implicit") == Some(&json!(true))
-                                    && session.transcript[index + 1..]
-                                        .iter()
-                                        .all(|block| block.get("type") == Some(&json!("thought")))
-                            });
-                        if let Some(index) = retitle {
-                            session.transcript[index]["title"] = json!(title);
-                            session.transcript[index]["summary"] = json!(summary);
-                            if let Some(object) = session.transcript[index].as_object_mut() {
-                                object.remove("implicit");
-                            }
-                        } else {
-                            session.transcript.push(json!({
-                                "type": "section",
-                                "id": format!("section-{}", event.seq),
-                                "title": title,
-                                "summary": summary,
-                            }));
-                        }
-                        session.section_open = true;
-                    }
+                    apply_section_event(session, event.seq, title, summary);
                 }
                 "say" => {
                     ensure_section(session, event.seq);
@@ -3356,7 +3363,8 @@ fn attach_or_spawn(
 mod tests {
     use super::{
         DaemonSession, DaemonUi, apply_closing_display, apply_reasoning_block,
-        apply_reasoning_delta, ask_reply_from_action, context_from_view, fork_session_projection,
+        apply_reasoning_delta, apply_reasoning_finished, apply_section_event,
+        ask_reply_from_action, context_from_view, ensure_section, fork_session_projection,
         hide_rewound_suffix, invalidate_after_rewind, restore_rewound_suffix,
     };
     use automata_proto::method::ContextView;
@@ -3548,6 +3556,41 @@ mod tests {
             session.delta_block.is_none(),
             "reasoning must not create answer text"
         );
+    }
+
+    #[test]
+    fn implicit_section_is_retitled_by_the_first_model_section() {
+        let mut session = DaemonSession::new(
+            String::from("sess_section"),
+            String::from("Sections"),
+            "fixture-model",
+        );
+        ensure_section(&mut session, 1);
+        apply_reasoning_delta(
+            &mut session.transcript,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &json!({"run": "r1", "call": 1, "attempt": 1, "text": "plan", "elapsed_ms": 250}),
+        );
+        assert_eq!(session.transcript[0]["type"], "section");
+        assert_eq!(session.transcript[0]["title"], "Activity");
+        assert_eq!(session.transcript[1]["seconds"], 0.25);
+
+        apply_reasoning_finished(
+            &mut session.transcript,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &json!({"run": "r1", "call": 1, "attempt": 1, "seconds": 1.5}),
+        );
+        apply_section_event(&mut session, 2, "Fix parser tests", "repair the split");
+        assert_eq!(session.transcript.len(), 2);
+        assert_eq!(session.transcript[0]["title"], "Fix parser tests");
+        assert!(session.transcript[0].get("implicit").is_none());
+        assert_eq!(session.transcript[1]["seconds"], 1.5);
+
+        apply_section_event(&mut session, 3, "Next step", "");
+        assert_eq!(session.transcript.len(), 3);
+        assert_eq!(session.transcript[2]["title"], "Next step");
     }
 
     #[test]
