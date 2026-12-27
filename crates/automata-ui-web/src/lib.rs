@@ -466,7 +466,8 @@ struct PluginInfo {
 struct AppState {
     snapshot: Option<Snapshot>,
     expanded_thoughts: HashSet<String>,
-    expanded_tracebacks: HashSet<usize>,
+    expanded_cells: HashSet<String>,
+    collapsed_cells: HashSet<String>,
     inspector_tab: String,
     sidebar_open: bool,
     inspector_open: bool,
@@ -505,12 +506,20 @@ struct AppState {
     terminal_selected: Option<String>,
 }
 
+impl AppState {
+    fn clear_cell_state(&mut self) {
+        self.expanded_cells.clear();
+        self.collapsed_cells.clear();
+    }
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self {
             snapshot: None,
             expanded_thoughts: HashSet::new(),
-            expanded_tracebacks: HashSet::new(),
+            expanded_cells: HashSet::new(),
+            collapsed_cells: HashSet::new(),
             inspector_tab: String::from("context"),
             sidebar_open: true,
             inspector_open: true,
@@ -559,6 +568,126 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
     APP.with(|cell| f(&mut cell.borrow_mut()))
 }
 
+fn block_cell_key(block: &Block) -> String {
+    if !block.id.is_empty() {
+        format!("id:{}", block.id)
+    } else {
+        format!("cell:{}", block.n)
+    }
+}
+
+fn run_cell_key(terminal_id: &str, run_id: &str) -> String {
+    format!("run:{terminal_id}:{run_id}")
+}
+
+fn cell_is_expanded_in_app(app: &AppState, key: &str, default_open: bool) -> bool {
+    if app.expanded_cells.contains(key) {
+        true
+    } else if app.collapsed_cells.contains(key) {
+        false
+    } else {
+        default_open
+    }
+}
+
+fn cell_is_expanded(key: &str, default_open: bool) -> bool {
+    with_app(|app| cell_is_expanded_in_app(app, key, default_open))
+}
+
+fn toggle_cell_in_app(app: &mut AppState, key: &str, default_open: bool) {
+    if cell_is_expanded_in_app(app, key, default_open) {
+        app.expanded_cells.remove(key);
+        app.collapsed_cells.insert(key.to_owned());
+    } else {
+        app.collapsed_cells.remove(key);
+        app.expanded_cells.insert(key.to_owned());
+    }
+}
+
+fn snapshot_cell_states(snapshot: &Snapshot) -> Vec<(String, bool)> {
+    let mut states = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |key: String, default_open: bool| {
+        if seen.insert(key.clone()) {
+            states.push((key, default_open));
+        }
+    };
+    for block in &snapshot.transcript {
+        if block.kind == "cell" {
+            push(block_cell_key(block), block.state == "error");
+        }
+    }
+    for terminal in &snapshot.terminals {
+        let terminal_id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+        let mut order: Vec<String> = Vec::new();
+        let mut run_states: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for event in terminal
+            .get("events")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
+            let payload = event.get("payload").unwrap_or(&Value::Null);
+            let run_id = payload
+                .get("run_id")
+                .and_then(Value::as_str)
+                .or_else(|| event.get("run_id").and_then(Value::as_str));
+            if let Some(run_id) = run_id {
+                if !run_states.contains_key(run_id) {
+                    order.push(run_id.to_owned());
+                    run_states.insert(run_id.to_owned(), String::from("running"));
+                }
+                if kind == "run_finished" {
+                    let state = payload
+                        .get("run_state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ok");
+                    run_states.insert(run_id.to_owned(), state.to_owned());
+                } else if kind == "run_started" {
+                    let state = payload
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("running");
+                    run_states.insert(run_id.to_owned(), state.to_owned());
+                }
+            }
+        }
+        for run_id in order {
+            let state = run_states.get(&run_id).map_or("running", String::as_str);
+            push(run_cell_key(terminal_id, &run_id), state == "error");
+        }
+    }
+    states
+}
+
+fn snapshot_cell_default(key: &str, snapshot: &Snapshot) -> Option<bool> {
+    snapshot_cell_states(snapshot)
+        .into_iter()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, default_open)| default_open)
+}
+
+fn toggle_all_cells_in_app(app: &mut AppState, snapshot: &Snapshot) {
+    let states = snapshot_cell_states(snapshot);
+    if states.is_empty() {
+        return;
+    }
+    let all_open = states
+        .iter()
+        .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open));
+    for (key, _) in states {
+        if all_open {
+            app.expanded_cells.remove(&key);
+            app.collapsed_cells.insert(key);
+        } else {
+            app.collapsed_cells.remove(&key);
+            app.expanded_cells.insert(key);
+        }
+    }
+}
+
 fn update_presence_indicator(presence: &Value) {
     let count = presence.get("count").and_then(Value::as_u64).unwrap_or(0);
     if let Some(window) = web_sys::window()
@@ -591,7 +720,16 @@ fn accept_snapshot(snapshot: Snapshot) -> bool {
                 return Some(presence);
             }
         }
+        let previous_session = app
+            .snapshot
+            .as_ref()
+            .map(|current| current.session.id.clone());
+        let next_session = snapshot.session.id.clone();
         app.snapshot = Some(snapshot);
+        if previous_session.as_deref() != Some(next_session.as_str()) {
+            app.expanded_cells.clear();
+            app.collapsed_cells.clear();
+        }
         app.connected = true;
         Some(Value::Null)
     });
@@ -1641,7 +1779,30 @@ fn handle_click(window: &Window, action: &str) {
         post_action(json!({"type": "set_style", "style": style}));
         return;
     }
+    if action == "cell:toggle_all" {
+        let snapshot = with_app(|app| app.snapshot.clone());
+        if let Some(snapshot) = snapshot {
+            with_app(|app| toggle_all_cells_in_app(app, &snapshot));
+        }
+        redraw(window);
+        return;
+    }
+    if let Some(key) = action.strip_prefix("cell:toggle:") {
+        let default_open = with_app(|app| {
+            app.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot_cell_default(key, snapshot))
+                .unwrap_or(false)
+        });
+        with_app(|app| toggle_cell_in_app(app, key, default_open));
+        redraw(window);
+        return;
+    }
     if let Some(id) = action.strip_prefix("session:") {
+        with_app(|app| {
+            app.expanded_cells.clear();
+            app.collapsed_cells.clear();
+        });
         post_action(json!({"type": "select_session", "session": id}));
         return;
     }
@@ -1734,17 +1895,6 @@ fn handle_click(window: &Window, action: &str) {
             }
         });
         redraw(window);
-        return;
-    }
-    if let Some(index) = action.strip_prefix("traceback:") {
-        if let Ok(index) = index.parse::<usize>() {
-            with_app(|app| {
-                if !app.expanded_tracebacks.remove(&index) {
-                    app.expanded_tracebacks.insert(index);
-                }
-            });
-            redraw(window);
-        }
         return;
     }
     if let Some(rest) = action.strip_prefix("artifact:") {
@@ -2770,11 +2920,31 @@ fn draw(window: &Window, document: &Document) {
             body_html.push_str(&render_search_bar(&snapshot, &search_query, search_index));
         }
         body_html.push_str("<div class=\"transcript-wrap\">");
-        if !snapshot.hidden_transcript.is_empty() {
-            body_html.push_str(&format!(
-                r#"<div class="transcript-toolbar"><span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button></div>"#,
-                snapshot.hidden_transcript.len()
-            ));
+        let cell_states = snapshot_cell_states(&snapshot);
+        if !snapshot.hidden_transcript.is_empty() || !cell_states.is_empty() {
+            let all_cells_open = with_app(|app| {
+                cell_states
+                    .iter()
+                    .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open))
+            });
+            body_html.push_str("<div class=\"transcript-toolbar\">");
+            if !snapshot.hidden_transcript.is_empty() {
+                body_html.push_str(&format!(
+                    r#"<span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button>"#,
+                    snapshot.hidden_transcript.len()
+                ));
+            }
+            if !cell_states.is_empty() {
+                let label = if all_cells_open {
+                    "Collapse all cells"
+                } else {
+                    "Expand all cells"
+                };
+                body_html.push_str(&format!(
+                    r#"<button class="mini-button cell-toggle-all" type="button" data-act="cell:toggle_all" data-testid="cells-toggle-all" aria-expanded="{all_cells_open}">{label}</button>"#
+                ));
+            }
+            body_html.push_str("</div>");
         }
         body_html.push_str("<div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\" aria-busy=\"");
         body_html.push_str(if snapshot.status == "streaming" {
@@ -4785,8 +4955,6 @@ fn render_show(block: &Block) -> String {
     } else {
         block.show_kind.as_str()
     };
-    let targets_user =
-        block.targets.iter().any(|target| target == "user") || block.targets.is_empty();
     let targets_context = block.targets.iter().any(|target| target == "context");
     let label = block
         .context
@@ -4802,27 +4970,16 @@ fn render_show(block: &Block) -> String {
     let context_html = if targets_context {
         let suffix = if keep { " &middot; keep" } else { "" };
         format!(
-            r#"<details class="show-context" data-testid="show-context-{id}"><summary><span class="show-context-label">context</span> <span class="show-context-label-name">[{label}]</span> &middot; {kind} &middot; {chars} chars{suffix}</summary><pre class="show-fallback">{fallback}</pre></details>"#,
+            r#"<div class="show-context" data-testid="show-context-{id}"><span class="show-context-label">context</span> <span class="show-context-label-name">[{label}]</span> &middot; {kind} &middot; {chars} chars{suffix}</div>"#,
             id = escape_html(&block.id),
             label = escape_html(label),
             kind = escape_html(kind),
-            fallback = escape_html(&block.fallback),
+            chars = chars,
+            suffix = suffix,
         )
     } else {
         String::new()
     };
-    if !targets_user {
-        return if context_html.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<section class=\"block show-block show-context-only\" data-testid=\"show-{}\" data-show-kind=\"{}\">{}</section>",
-                escape_html(&block.id),
-                escape_html(kind),
-                context_html
-            )
-        };
-    }
     let (detail, body) = match kind {
         "markdown" => {
             let source = block.value.as_str().unwrap_or(&block.fallback);
@@ -5112,7 +5269,7 @@ fn render_semantic_cell(payload: &Value) -> String {
     }
 }
 
-fn render_terminal_event(event: &Value, traceback_expanded: bool) -> String {
+fn render_terminal_event(event: &Value) -> String {
     let kind = event
         .get("kind")
         .and_then(Value::as_str)
@@ -5157,16 +5314,9 @@ fn render_terminal_event(event: &Value, traceback_expanded: bool) -> String {
                 .map(|value| sanitize_display_text(value, 4096));
             let exception = if let Some(text) = exception_text {
                 if let Some(index) = cell_index {
-                    let expanded = if traceback_expanded {
-                        format!(
-                            r#"<pre class="terminal-exception" data-testid="traceback-{index}">{}</pre>"#,
-                            escape_html(&text)
-                        )
-                    } else {
-                        String::new()
-                    };
                     format!(
-                        r#"<button class="mini-button" data-act="traceback:{index}" data-testid="traceback-toggle-{index}">Traceback</button>{expanded}"#
+                        r#"<pre class="terminal-exception" data-testid="traceback-{index}">{}</pre>"#,
+                        escape_html(&text)
                     )
                 } else {
                     format!(
@@ -5445,6 +5595,24 @@ fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
     )
 }
 
+fn close_terminal_run(
+    html: &mut String,
+    expanded: bool,
+    state: &str,
+    safe_run_id: &str,
+    tail: &[String],
+) {
+    if expanded {
+        html.push_str("</div>");
+    } else if state == "running" && !tail.is_empty() {
+        html.push_str(&format!(
+            r#"<pre class="terminal-live-tail" data-testid="terminal-tail-{safe_run_id}">{}</pre>"#,
+            escape_html(&tail.join("\n"))
+        ));
+    }
+    html.push_str("</div>");
+}
+
 fn render_terminal_article(terminal: &Value, observer: bool) -> String {
     let mut html = String::new();
     let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
@@ -5502,39 +5670,118 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
             ));
         }
         let mut open_run = false;
-        for event in &events[start..] {
+        let mut open_run_id = String::new();
+        let mut open_run_expanded = false;
+        let mut open_run_state = String::new();
+        let mut open_run_tail: Vec<String> = Vec::new();
+        for (offset, event) in events[start..].iter().enumerate() {
             let kind = event
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             if kind == "run_started" {
                 if open_run {
-                    html.push_str("</div>");
+                    close_terminal_run(
+                        &mut html,
+                        open_run_expanded,
+                        &open_run_state,
+                        &open_run_id,
+                        &open_run_tail,
+                    );
                 }
                 let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-                let run_id = escape_html(
-                    payload
-                        .get("run_id")
+                let raw_run_id = payload
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("run")
+                    .to_owned();
+                let safe_run_id = escape_html(&raw_run_id);
+                let mut final_state = payload
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running")
+                    .to_owned();
+                let mut output_lines = 0usize;
+                let mut semantic_count = 0usize;
+                let mut has_exception = false;
+                for next in &events[start + offset + 1..] {
+                    let next_kind = next
+                        .get("kind")
                         .and_then(Value::as_str)
-                        .unwrap_or("run"),
-                );
-                let run_state = escape_html(
-                    payload
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("idle"),
-                );
+                        .unwrap_or("unknown");
+                    if next_kind == "run_started" {
+                        break;
+                    }
+                    let next_payload = next.get("payload").unwrap_or(&Value::Null);
+                    match next_kind {
+                        "run_finished" => {
+                            if let Some(state) =
+                                next_payload.get("run_state").and_then(Value::as_str)
+                            {
+                                final_state = state.to_owned();
+                            }
+                            if next_payload
+                                .get("exception")
+                                .and_then(Value::as_str)
+                                .is_some_and(|value| !value.trim().is_empty())
+                            {
+                                has_exception = true;
+                            }
+                        }
+                        "output_delta" => {
+                            output_lines += next_payload
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map_or(0, |text| text.lines().count());
+                        }
+                        "semantic_cell" => semantic_count += 1,
+                        _ => {}
+                    }
+                }
+                let mut summary_parts = Vec::new();
+                if output_lines > 0 {
+                    summary_parts.push(format!(
+                        "{output_lines} stdout {}",
+                        if output_lines == 1 { "line" } else { "lines" }
+                    ));
+                }
+                if semantic_count > 0 {
+                    summary_parts.push(format!("{semantic_count} semantic"));
+                }
+                if has_exception {
+                    summary_parts.push(String::from("exception"));
+                }
+                let summary = summary_parts.join(" · ");
+                let summary_html = if summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        r#"<span class="cell-summary">{}</span>"#,
+                        escape_html(&summary)
+                    )
+                };
+                let key = run_cell_key(id, &raw_run_id);
+                let default_open = final_state == "error";
+                let expanded = cell_is_expanded(&key, default_open);
+                let marker = if expanded { "▾" } else { "▸" };
+                let safe_state = escape_html(&final_state);
                 let cell_index = payload.get("cell_index").and_then(Value::as_u64);
                 let rerun_of = payload.get("rerun_of").and_then(Value::as_u64);
                 let testid = cell_index.map_or_else(
-                    || format!("terminal-run-{run_id}"),
+                    || format!("terminal-run-{safe_run_id}"),
                     |n| format!("terminal-run-{n}"),
                 );
                 html.push_str(&format!(
-                    r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{run_id}" data-state="{run_state}">"#
+                    r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{safe_run_id}" data-cell-key="{key}" data-state="{safe_state}">"#,
+                    key = escape_html(&key),
                 ));
                 html.push_str(&format!(
-                    r#"<div class="terminal-run-boundary" data-run-id="{run_id}">run {run_id} · {run_state}"#
+                    r#"<div class="terminal-run-boundary" data-run-id="{safe_run_id}"><button class="cell-toggle terminal-run-toggle" type="button" data-act="cell:toggle:{key}" data-testid="run-toggle-{safe_run_id}" aria-expanded="{expanded}" aria-controls="run-body-{safe_run_id}"><span class="cell-chevron" aria-hidden="true">{marker}</span><span class="terminal-run-label">run {safe_run_id} · {safe_state}</span>{summary_html}</button>"#,
+                    key = escape_html(&key),
+                    safe_run_id = safe_run_id,
+                    expanded = expanded,
+                    marker = marker,
+                    summary_html = summary_html,
                 ));
                 if let Some(index) = cell_index {
                     html.push_str(&format!(
@@ -5552,30 +5799,66 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
                     }
                 }
                 html.push_str("</div>");
-                let code = escape_html(&sanitize_display_text(
-                    payload.get("text").and_then(Value::as_str).unwrap_or(""),
-                    MAX_DISPLAY_TEXT,
-                ));
-                html.push_str(&format!(r#"<pre class="terminal-code">{code}</pre>"#));
+                if expanded {
+                    html.push_str(&format!(
+                        r#"<div class="terminal-run-body" id="run-body-{safe_run_id}" data-testid="run-body-{safe_run_id}">"#
+                    ));
+                    let code = escape_html(&sanitize_display_text(
+                        payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                        MAX_DISPLAY_TEXT,
+                    ));
+                    html.push_str(&format!(r#"<pre class="terminal-code">{code}</pre>"#));
+                }
                 open_run = true;
+                open_run_id = safe_run_id;
+                open_run_expanded = expanded;
+                open_run_state = final_state;
+                open_run_tail.clear();
+            } else if !open_run {
+                html.push_str(&render_terminal_event(event));
             } else {
-                let expanded = event
-                    .get("payload")
-                    .and_then(|payload| payload.get("cell_index"))
-                    .and_then(Value::as_u64)
-                    .is_some_and(|index| {
-                        let index = usize::try_from(index).unwrap_or(usize::MAX);
-                        with_app(|app| app.expanded_tracebacks.contains(&index))
-                    });
-                html.push_str(&render_terminal_event(event, expanded));
+                if !open_run_expanded {
+                    let payload = event.get("payload").unwrap_or(&Value::Null);
+                    if kind == "output_delta" {
+                        let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                        for line in text.lines() {
+                            if !line.trim().is_empty() {
+                                open_run_tail.push(line.to_owned());
+                            }
+                        }
+                        let excess = open_run_tail.len().saturating_sub(3);
+                        if excess > 0 {
+                            open_run_tail.drain(..excess);
+                        }
+                    } else if kind == "run_finished"
+                        && let Some(state) = payload.get("run_state").and_then(Value::as_str)
+                    {
+                        open_run_state = state.to_owned();
+                    }
+                }
+                if open_run_expanded {
+                    html.push_str(&render_terminal_event(event));
+                }
                 if kind == "run_finished" && open_run {
-                    html.push_str("</div>");
+                    close_terminal_run(
+                        &mut html,
+                        open_run_expanded,
+                        &open_run_state,
+                        &open_run_id,
+                        &open_run_tail,
+                    );
                     open_run = false;
                 }
             }
         }
         if open_run {
-            html.push_str("</div>");
+            close_terminal_run(
+                &mut html,
+                open_run_expanded,
+                &open_run_state,
+                &open_run_id,
+                &open_run_tail,
+            );
         }
     }
     html.push_str("</div>");
@@ -5586,6 +5869,26 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
     }
     html.push_str("</article>");
     html
+}
+
+fn render_cell_toggle_all_button(snapshot: &Snapshot) -> String {
+    let states = snapshot_cell_states(snapshot);
+    if states.is_empty() {
+        return String::new();
+    }
+    let all_open = with_app(|app| {
+        states
+            .iter()
+            .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open))
+    });
+    let label = if all_open {
+        "Collapse all cells"
+    } else {
+        "Expand all cells"
+    };
+    format!(
+        r#"<button class="mini-button cell-toggle-all" type="button" data-act="cell:toggle_all" data-testid="cells-toggle-all" aria-expanded="{all_open}">{label}</button>"#
+    )
 }
 
 fn render_terminals(snapshot: &Snapshot) -> String {
@@ -5602,6 +5905,7 @@ fn render_terminals(snapshot: &Snapshot) -> String {
             r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
         );
     }
+    html.push_str(&render_cell_toggle_all_button(snapshot));
     html.push_str("</div>");
     html.push_str(
         r#"<nav class="terminal-tabs" aria-label="Terminal switcher" data-testid="terminal-tabs">"#,
@@ -5631,6 +5935,7 @@ fn render_terminals_view(snapshot: &Snapshot, selected: Option<&str>) -> String 
             r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
         );
     }
+    html.push_str(&render_cell_toggle_all_button(snapshot));
     html.push_str("</header>");
     if snapshot.terminals.is_empty() {
         html.push_str(
@@ -5878,6 +6183,46 @@ fn render_debug_view(snapshot: &Snapshot) -> String {
     )
 }
 
+fn block_cell_summary(block: &Block) -> String {
+    let mut parts = Vec::new();
+    let stdout_lines = block.stdout.trim_end().lines().count();
+    if stdout_lines > 0 {
+        parts.push(format!(
+            "{stdout_lines} stdout {}",
+            if stdout_lines == 1 { "line" } else { "lines" }
+        ));
+    }
+    if !block.result.trim().is_empty() {
+        parts.push(String::from("result"));
+    }
+    if !block.traceback.trim().is_empty() {
+        parts.push(String::from("traceback"));
+    }
+    if !block.annotations.is_empty() {
+        parts.push(format!(
+            "{} {}",
+            block.annotations.len(),
+            if block.annotations.len() == 1 {
+                "annotation"
+            } else {
+                "annotations"
+            }
+        ));
+    }
+    parts.join(" · ")
+}
+
+fn block_live_tail(block: &Block) -> String {
+    let lines: Vec<&str> = block
+        .stdout
+        .trim_end()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(3);
+    lines[start..].join("\n")
+}
+
 fn render_cell(block: &Block) -> String {
     let state_label = match block.state.as_str() {
         "error" => "Failed",
@@ -5891,79 +6236,130 @@ fn render_cell(block: &Block) -> String {
         "running" => "running",
         _ => "ok",
     };
+    let n = block.n;
+    let key = block_cell_key(block);
+    let default_open = block.state == "error";
+    let expanded = cell_is_expanded(&key, default_open);
+    let summary = block_cell_summary(block);
+    let has_body = !block.code.is_empty()
+        || !block.stdout.is_empty()
+        || !block.result.is_empty()
+        || !block.traceback.is_empty()
+        || !block.annotations.is_empty();
     let rerun = if block.state == "ok" {
         format!(
-            "<button class=\"mini-button\" data-act=\"rerun:{}\" data-testid=\"cell-rerun-{}\">Rerun</button>",
+            r#"<button class="mini-button" data-act="rerun:{}" data-testid="cell-rerun-{}">Rerun</button>"#,
             block.n, block.n
         )
     } else {
         String::new()
     };
-    let n = block.n;
-    let expanded = with_app(|app| app.expanded_tracebacks.contains(&block.n));
-    let traceback = if block.traceback.is_empty() {
-        String::new()
-    } else {
-        let toggle = format!(
-            "<button class=\"mini-button traceback-toggle\" data-act=\"traceback:{n}\" data-testid=\"traceback-toggle-{n}\">{} Traceback</button>",
-            if expanded { "▾" } else { "▸" }
-        );
-        if expanded {
-            format!(
-                "{toggle}<pre class=\"traceback\" data-testid=\"traceback-{n}\">{}</pre>",
-                escape_html(&block.traceback)
-            )
-        } else {
-            toggle
-        }
-    };
     let rerun_label = match block.rerun_of {
-        Some(index) => format!("<span class=\"rerun-label\">rerun of cell {index}</span>"),
+        Some(index) => format!(r#"<span class="rerun-label">rerun of cell {index}</span>"#),
         None => String::new(),
     };
-    let stdout = if block.stdout.is_empty() {
+    let marker = if expanded { "▾" } else { "▸" };
+    let summary_html = if summary.is_empty() {
         String::new()
     } else {
         format!(
-            "<pre class=\"cell-output\" data-testid=\"cell-output-{}\">{}</pre>",
-            block.n,
-            escape_html(&block.stdout)
+            r#"<span class="cell-summary">{}</span>"#,
+            escape_html(&summary)
         )
     };
-    let result = if block.result.is_empty() {
-        String::new()
+    let head_meta = format!(
+        r#"<span class="cell-state">{state_label}</span><span class="cell-number">cell {n}</span>{summary_html}"#
+    );
+    let toggle = if has_body {
+        format!(
+            r#"<button class="cell-toggle" type="button" data-act="cell:toggle:{key}" data-testid="cell-toggle-{n}" aria-expanded="{expanded}" aria-controls="cell-body-{n}"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</button>"#,
+            key = escape_html(&key),
+            expanded = expanded,
+            n = n,
+            marker = marker,
+            head_meta = head_meta,
+        )
     } else {
         format!(
-            "<div class=\"cell-result\">{}</div>",
-            escape_html(&block.result)
+            r#"<span class="cell-toggle static"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</span>"#,
+            marker = marker,
+            head_meta = head_meta,
         )
     };
-    let annotations = if block.annotations.is_empty() {
-        String::new()
-    } else {
+    let body = if expanded {
+        let code = if block.code.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<pre class="cell-code" data-testid="cell-code-{n}">{}</pre>"#,
+                escape_html(&block.code)
+            )
+        };
+        let stdout = if block.stdout.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<pre class="cell-output" data-testid="cell-output-{n}">{}</pre>"#,
+                escape_html(&block.stdout)
+            )
+        };
+        let result = if block.result.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="cell-result" data-testid="cell-result-{n}">{}</div>"#,
+                escape_html(&block.result)
+            )
+        };
+        let annotations = if block.annotations.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="cell-annotations">{}</div>"#,
+                block
+                    .annotations
+                    .iter()
+                    .map(|annotation| format!(
+                        r#"<span class="annotation-chip">{}</span>"#,
+                        escape_html(annotation)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("")
+            )
+        };
+        let traceback = if block.traceback.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<pre class="traceback" data-testid="traceback-{n}">{}</pre>"#,
+                escape_html(&block.traceback)
+            )
+        };
         format!(
-            "<div class=\"cell-annotations\">{}</div>",
-            block
-                .annotations
-                .iter()
-                .map(|annotation| format!(
-                    "<span class=\"annotation-chip\">{}</span>",
-                    escape_html(annotation)
-                ))
-                .collect::<Vec<_>>()
-                .join("")
+            r#"<div class="cell-body" id="cell-body-{n}" data-testid="cell-body-{n}">{code}{stdout}{result}{annotations}{traceback}</div>"#
         )
+    } else if block.state == "running" && !block.stdout.trim().is_empty() {
+        format!(
+            r#"<pre class="cell-live-tail" data-testid="cell-tail-{n}">{}</pre>"#,
+            escape_html(&block_live_tail(block))
+        )
+    } else {
+        String::new()
     };
     format!(
-        r#"<article class="block cell cell-{state_class}" data-testid="cell-{n}" aria-label="REPL cell {n}, {state_label}">
-<div class="cell-head"><span class="cell-state">{state_label}</span><span class="cell-number">cell {n}</span>{rerun_label}<span class="cell-spacer"></span>{rerun}</div>
-<pre class="cell-code" data-testid="cell-code-{n}">{code}</pre>
-{stdout}{result}{annotations}{traceback}
+        r#"<article class="block cell cell-{state_class}{collapsed}" data-testid="cell-{n}" data-cell-key="{key}" aria-label="REPL cell {n}, {state_label}">
+<div class="cell-head">{toggle}{rerun_label}<span class="cell-spacer"></span>{rerun}</div>
+{body}
 </article>"#,
         n = block.n,
-        code = escape_html(&block.code),
+        key = escape_html(&key),
         state_class = state_class,
         state_label = state_label,
+        collapsed = if expanded { "" } else { " cell-collapsed" },
+        toggle = toggle,
+        rerun_label = rerun_label,
+        rerun = rerun,
+        body = body,
     )
 }
 
@@ -6967,7 +7363,7 @@ fn render_palette(query: &str, index: usize) -> String {
 }
 
 fn render_help() -> String {
-    r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="close-help"></div><div class="modal-card help-dialog" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" data-testid="help-dialog"><div class="modal-head"><h2>Keyboard shortcuts</h2><button class="icon-button" data-act="close-help" data-testid="help-close" aria-label="Close help">×</button></div><div class="help-grid"><div><kbd>Ctrl/⌘ K</kbd><span>Command palette</span></div><div><kbd>Enter</kbd><span>Send prompt</span></div><div><kbd>Shift Enter</kbd><span>New line</span></div><div><kbd>Esc</kbd><span>Close overlay / cancel</span></div><div><kbd>F1 / ?</kbd><span>Open help</span></div><div><kbd>t</kbd><span>Cycle style in palette</span></div></div><p class="help-note">All controls remain reachable by keyboard. Permission dialogs block the run until approved or denied.</p></div></div>"#.to_owned()
+    r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="close-help"></div><div class="modal-card help-dialog" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" data-testid="help-dialog"><div class="modal-head"><h2>Keyboard shortcuts</h2><button class="icon-button" data-act="close-help" data-testid="help-close" aria-label="Close help">×</button></div><div class="help-grid"><div><kbd>Ctrl/⌘ K</kbd><span>Command palette</span></div><div><kbd>Enter</kbd><span>Send prompt</span></div><div><kbd>Shift Enter</kbd><span>New line</span></div><div><kbd>Esc</kbd><span>Close overlay / cancel</span></div><div><kbd>F1 / ?</kbd><span>Open help</span></div><div><kbd>t</kbd><span>Cycle style in palette</span></div><div><kbd>Click</kbd><span>Toggle REPL cell details</span></div></div><p class="help-note">All controls remain reachable by keyboard. Permission dialogs block the run until approved or denied.</p></div></div>"#.to_owned()
 }
 
 fn render_artifact(title: &str, filename: &str, summary: &str, content: &str) -> String {
@@ -7758,16 +8154,26 @@ mod tests {
         assert!(html.contains("data-testid=\"terminal-worker\""), "{html}");
         assert!(html.contains("primary python"), "{html}");
         assert!(html.contains("2 unread"), "{html}");
-        assert!(html.contains("semantic-diff"), "{html}");
-        assert!(html.contains("semantic-table"), "{html}");
-        assert!(
-            html.contains("**safe**") || html.contains("<strong>safe</strong>"),
-            "{html}"
-        );
-        assert!(!html.contains("javascript:"), "{html}");
-        assert!(!html.contains("http://evil"), "{html}");
+        assert!(!html.contains("semantic-diff"), "{html}");
+        assert!(!html.contains("terminal-code"), "{html}");
+        assert!(html.contains("1 stdout line"), "{html}");
         assert!(html.contains("unknown payload"), "{html}");
-        assert!(html.contains("terminal-run-main"), "{html}");
+        super::with_app(|app| {
+            app.expanded_cells
+                .insert(String::from("run:main:main-run-1"));
+        });
+        let expanded = super::render_terminals(&snapshot);
+        assert!(expanded.contains("semantic-diff"), "{expanded}");
+        assert!(expanded.contains("semantic-table"), "{expanded}");
+        assert!(
+            expanded.contains("**safe**") || expanded.contains("<strong>safe</strong>"),
+            "{expanded}"
+        );
+        assert!(!expanded.contains("javascript:"), "{expanded}");
+        assert!(!expanded.contains("http://evil"), "{expanded}");
+        assert!(expanded.contains("unknown payload"), "{expanded}");
+        assert!(expanded.contains("terminal-run-main"), "{expanded}");
+        super::with_app(super::AppState::clear_cell_state);
         assert!(
             html.contains(r#"data-testid="terminal-tools-main""#),
             "{html}"
@@ -7795,6 +8201,98 @@ mod tests {
             "{observer_html}"
         );
         assert!(super::render_composer(&observer, "").contains("observer-readonly"));
+    }
+
+    #[test]
+    fn cells_collapse_by_default_and_show_context_renders_typed_body() {
+        let cell: super::Block = serde_json::from_value(json!({
+            "type": "cell", "id": "cell-x", "n": 3, "state": "ok",
+            "code": "print(42)", "stdout": "42\n", "result": "42",
+            "annotations": ["answer"]
+        }))
+        .expect("cell block");
+        super::with_app(super::AppState::clear_cell_state);
+        let collapsed = super::render_block(&cell, 0);
+        assert!(collapsed.contains("cell-toggle-3"), "{collapsed}");
+        assert!(
+            collapsed.contains(r#"aria-expanded="false""#),
+            "{collapsed}"
+        );
+        assert!(collapsed.contains("1 stdout line"), "{collapsed}");
+        assert!(!collapsed.contains("print(42)"), "{collapsed}");
+        assert!(!collapsed.contains("42\n"), "{collapsed}");
+        super::with_app(|app| {
+            app.expanded_cells.insert(String::from("id:cell-x"));
+        });
+        let expanded = super::render_block(&cell, 0);
+        assert!(expanded.contains(r#"aria-expanded="true""#), "{expanded}");
+        assert!(expanded.contains("print(42)"), "{expanded}");
+        assert!(expanded.contains("cell-code-3"), "{expanded}");
+        assert!(expanded.contains("cell-result-3"), "{expanded}");
+
+        let failed: super::Block = serde_json::from_value(json!({
+            "type": "cell", "id": "cell-failed", "n": 4, "state": "error",
+            "code": "boom()", "stdout": "", "result": "",
+            "traceback": "AssertionError: boom", "annotations": []
+        }))
+        .expect("failed cell");
+        let failed_html = super::render_block(&failed, 1);
+        assert!(
+            failed_html.contains(r#"aria-expanded="true""#),
+            "{failed_html}"
+        );
+        assert!(failed_html.contains("boom()"), "{failed_html}");
+        assert!(
+            failed_html.contains("AssertionError: boom"),
+            "{failed_html}"
+        );
+        super::with_app(super::AppState::clear_cell_state);
+
+        let context_show: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-context", "show_kind": "markdown",
+            "value": "**visible context body**", "fallback": "visible context body",
+            "targets": ["context"], "context": {"label": "notes", "keep": true}
+        }))
+        .expect("context show");
+        let show_html = super::render_block(&context_show, 2);
+        assert!(show_html.contains("visible context body"), "{show_html}");
+        assert!(
+            show_html.contains("<strong>visible context body</strong>"),
+            "{show_html}"
+        );
+        assert!(
+            show_html.contains("show-context-show-context"),
+            "{show_html}"
+        );
+        assert!(!show_html.contains("<details"), "{show_html}");
+    }
+
+    #[test]
+    fn global_cell_toggle_expands_and_collapses_every_cell() {
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "epoch": 1, "revision": 1, "status": "complete",
+            "session": {"id": "chat", "title": "Cells"},
+            "transcript": [
+                {"type": "cell", "id": "cell-1", "n": 1, "state": "ok", "code": "a = 1"},
+                {"type": "cell", "id": "cell-2", "n": 2, "state": "error", "code": "boom()", "traceback": "bad"}
+            ]
+        }))
+        .expect("snapshot");
+        super::with_app(|app| {
+            app.snapshot = Some(snapshot.clone());
+            app.clear_cell_state();
+            super::toggle_all_cells_in_app(app, &snapshot);
+        });
+        super::with_app(|app| {
+            assert!(app.expanded_cells.contains("id:cell-1"));
+            assert!(app.expanded_cells.contains("id:cell-2"));
+            assert!(!app.collapsed_cells.contains("id:cell-2"));
+            super::toggle_all_cells_in_app(app, &snapshot);
+            assert!(app.collapsed_cells.contains("id:cell-1"));
+            assert!(app.collapsed_cells.contains("id:cell-2"));
+            app.clear_cell_state();
+            app.snapshot = None;
+        });
     }
 
     #[test]
@@ -7973,8 +8471,13 @@ mod tests {
             ]
         }))
         .expect("snapshot");
+        super::with_app(|app| {
+            app.expanded_cells
+                .insert(String::from("run:main:main-run-1"));
+        });
         let owner = super::render_terminals(&snapshot);
         let repeat = super::render_terminals(&snapshot);
+        super::with_app(super::AppState::clear_cell_state);
         assert_eq!(owner, repeat, "owner DOM snapshot deterministic");
         assert!(owner.contains("terminal-tools"), "{owner}");
         for class in [

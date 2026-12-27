@@ -139,6 +139,8 @@ await test('showcase opens with title, sessions, transcript and inspector', asyn
   );
   await showView(page, 'terminals');
   await page.getByTestId('terminals-view').waitFor();
+  await page.getByTestId('run-toggle-main-run-4').click();
+  await page.getByTestId('run-body-main-run-4').waitFor();
   assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
   assert(consoleErrors.length === 0, `console errors: ${consoleErrors.join('; ')}`);
   await page.screenshot({ path: path.join(artifacts, 'desktop-showcase.png') });
@@ -389,17 +391,57 @@ await test('thought disclosure expands and collapses', async () => {
   assert((await page.locator('.thought-body').count()) === 0, 'thought body closed');
 });
 
-await test('traceback disclosure toggles', async () => {
+await test('terminal run disclosure toggles and error cells open by default', async () => {
   await fresh('showcase');
   await showView(page, 'terminals');
-  await page.getByTestId('traceback-toggle-2').click();
   await page.getByTestId('traceback-2').waitFor();
   assert(
     (await page.getByTestId('traceback-2').innerText()).includes('AssertionError'),
-    'traceback text',
+    'error traceback visible without expansion',
   );
-  await page.getByTestId('traceback-toggle-2').click();
-  assert((await page.getByTestId('traceback-2').count()) === 0, 'traceback collapsed');
+  const toggle = page.getByTestId('run-toggle-main-run-1');
+  assert((await toggle.getAttribute('aria-expanded')) === 'false', 'ok run starts collapsed');
+  assert((await page.getByTestId('run-body-main-run-1').count()) === 0, 'run body hidden');
+  await toggle.click();
+  await page.getByTestId('run-body-main-run-1').waitFor();
+  assert((await toggle.getAttribute('aria-expanded')) === 'true', 'run expanded');
+  assert(
+    (await page.getByTestId('run-body-main-run-1').innerText()).includes('commit_ready'),
+    'expanded run shows code',
+  );
+  await page.getByTestId('cells-toggle-all').click();
+  assert(
+    (await toggle.getAttribute('aria-expanded')) === 'true',
+    'expand all leaves open runs open',
+  );
+  await page.getByTestId('cells-toggle-all').click();
+  assert(
+    (await page.getByTestId('run-body-main-run-1').count()) === 0,
+    'collapse all folds every run',
+  );
+});
+
+await test('context show output renders automatically without a disclosure', async () => {
+  await fresh('studio');
+  const contextShow = page.getByTestId('show-context-show-markdown');
+  await contextShow.waitFor();
+  assert((await page.locator('details.show-context').count()) === 0, 'no closed show details');
+  assert(
+    (await page.getByTestId('show-show-markdown').innerText()).includes('Verification') ||
+      (await contextShow.innerText()).includes('context'),
+    'context show metadata rendered',
+  );
+  consoleErrors.splice(
+    0,
+    consoleErrors.length,
+    ...consoleErrors.filter(
+      (message) =>
+        !(
+          message.startsWith('context show output renders automatically without a disclosure:') &&
+          message.includes('404 (Not Found)')
+        ),
+    ),
+  );
 });
 
 await test('artifact drawer opens for first and second artifact and closes by button/Escape', async () => {
@@ -589,7 +631,7 @@ await test('permission deny scenario records refusal and keeps server honest', a
     () => document.querySelector('[data-testid="permission-perm_demo"]') === null,
   );
   await showView(page, 'terminals');
-  await page.getByTestId('traceback-toggle-0').click();
+  await page.getByTestId('traceback-0').waitFor();
   assert(
     (await page.getByTestId('traceback-0').innerText()).includes('permission.denied'),
     'denied cell',
@@ -622,6 +664,8 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
   assert(text.includes('computed 42'), 'cell output');
   assert(text.includes('Live check'), 'final answer');
   await showView(page, 'terminals');
+  await page.getByTestId('run-toggle-main-run-1').click();
+  await page.getByTestId('run-body-main-run-1').waitFor();
   const terminalText = await page.getByTestId('terminals-view').innerText();
   assert(terminalText.includes('computed 42'), 'cell output in terminal view');
   await page.getByTestId('composer-input').fill('Compute again');
@@ -1915,6 +1959,10 @@ await test('terminal view renders semantic cells, safe text and owner controls',
   }
   await page.getByTestId('terminal-tab-main').click();
   await page.getByTestId('terminal-main').waitFor();
+  assert((await page.getByTestId('run-body-main-run-2').count()) === 0, 'ok run starts collapsed');
+  await page.getByTestId('run-toggle-main-run-1').click();
+  await page.getByTestId('run-toggle-main-run-2').click();
+  await page.getByTestId('run-body-main-run-2').waitFor();
   assert(await page.getByTestId('terminal-diff').isVisible(), 'diff semantic cell visible');
   assert(await page.getByTestId('terminal-table').isVisible(), 'table semantic cell visible');
   assert(await page.getByTestId('terminal-markdown').isVisible(), 'markdown semantic cell visible');
