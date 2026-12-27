@@ -3176,7 +3176,13 @@ fn draw(window: &Window, document: &Document) {
     }
     if search_query.trim().is_empty() {
         if let Some(scroll) = document.get_element_by_id("transcript-scroll") {
-            scroll.set_scroll_top(scroll.scroll_height());
+            let keep_welcome_top = snapshot.style == "pulse" && snapshot.transcript.is_empty();
+            let top = if keep_welcome_top {
+                0
+            } else {
+                scroll.scroll_height()
+            };
+            scroll.set_scroll_top(top);
         }
     } else if let Some(hit) = document
         .query_selector(".search-selected")
