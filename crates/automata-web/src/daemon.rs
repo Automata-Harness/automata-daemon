@@ -1942,6 +1942,7 @@ impl DaemonRuntime {
                     "atrium",
                     "foundry",
                     "nocturne",
+                    "pulse",
                     "folio",
                     "signal",
                     "ayu-slate",
@@ -1973,6 +1974,7 @@ impl DaemonRuntime {
                         "atrium" => "catppuccin-latte",
                         "foundry" => "ember",
                         "nocturne" => "rose-pine",
+                        "pulse" => "signal",
                         other => other,
                     }
                     .to_owned();

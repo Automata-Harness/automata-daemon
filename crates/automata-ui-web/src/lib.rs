@@ -504,6 +504,10 @@ struct AppState {
     replay_review: Option<(String, String)>,
     workspace_view: String,
     terminal_selected: Option<String>,
+    session_filter: String,
+    pinned_sessions: HashSet<String>,
+    subagent_selected: Option<String>,
+    subagent_filter: String,
 }
 
 impl AppState {
@@ -556,6 +560,10 @@ impl Default for AppState {
             replay_review: None,
             workspace_view: String::from("conversation"),
             terminal_selected: None,
+            session_filter: String::new(),
+            pinned_sessions: HashSet::new(),
+            subagent_selected: None,
+            subagent_filter: String::new(),
         }
     }
 }
@@ -761,6 +769,33 @@ fn save_style_preference(style: &str) {
     }
 }
 
+fn read_pinned_sessions() -> HashSet<String> {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten()
+        .and_then(|storage| storage.get_item("automata.pinned").ok().flatten())
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_pinned_sessions(pins: &HashSet<String>) {
+    let mut ids: Vec<&str> = pins.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    if let Some(storage) = web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten()
+    {
+        let _ = storage.set_item("automata.pinned", &ids.join(","));
+    }
+}
+
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
@@ -768,6 +803,7 @@ pub fn start() -> Result<(), JsValue> {
         .document()
         .ok_or_else(|| JsValue::from_str("no document"))?;
     install_listeners(&window, &document)?;
+    with_app(|app| app.pinned_sessions = read_pinned_sessions());
     render_loading(&document);
     let window_clone = window.clone();
     spawn_local(async move {
@@ -1474,6 +1510,24 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                     }
                 }
             }
+            "session-filter" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    let value = input.value();
+                    with_app(|app| app.session_filter = value);
+                    if let Some(document) = input_window.document() {
+                        draw(&input_window, &document);
+                    }
+                }
+            }
+            "subagent-filter" => {
+                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                    let value = input.value();
+                    with_app(|app| app.subagent_filter = value);
+                    if let Some(document) = input_window.document() {
+                        draw(&input_window, &document);
+                    }
+                }
+            }
             "goal-objective-input"
             | "goal-tokens-input"
             | "goal-turns-input"
@@ -1795,6 +1849,21 @@ fn handle_click(window: &Window, action: &str) {
                 .unwrap_or(false)
         });
         with_app(|app| toggle_cell_in_app(app, key, default_open));
+        redraw(window);
+        return;
+    }
+    if let Some(id) = action.strip_prefix("session-pin:") {
+        with_app(|app| {
+            if !app.pinned_sessions.remove(id) {
+                app.pinned_sessions.insert(id.to_owned());
+            }
+            save_pinned_sessions(&app.pinned_sessions);
+        });
+        redraw(window);
+        return;
+    }
+    if let Some(id) = action.strip_prefix("subagent-select:") {
+        with_app(|app| app.subagent_selected = Some(id.to_owned()));
         redraw(window);
         return;
     }
@@ -2954,6 +3023,9 @@ fn draw(window: &Window, document: &Document) {
         });
         body_html.push_str("\">");
         let query = search_query.trim().to_lowercase();
+        if snapshot.transcript.is_empty() && query.is_empty() {
+            body_html.push_str(&render_pulse_welcome(&snapshot));
+        }
         let has_terminals = !snapshot.terminals.is_empty();
         let matches: Vec<usize> = snapshot
             .transcript
@@ -3062,6 +3134,10 @@ fn draw(window: &Window, document: &Document) {
         body_html.push_str(&render_attachments_dialog(&attachments));
     }
     body_html.push_str("</div>");
+    let active_testid = document
+        .active_element()
+        .and_then(|element| element.get_attribute("data-testid"))
+        .unwrap_or_default();
     root.set_inner_html(&body_html);
     let announcement = live_announcement_text(&snapshot);
     if let Some(region) = document.get_element_by_id("live-announcer") {
@@ -3111,6 +3187,18 @@ fn draw(window: &Window, document: &Document) {
     {
         let target = (hit.offset_top() - 80).max(0);
         scroll.set_scroll_top(target);
+    }
+    if active_testid == "session-filter" || active_testid == "subagent-filter" {
+        if let Some(input) = document
+            .query_selector(&format!("[data-testid='{active_testid}']"))
+            .ok()
+            .flatten()
+            .and_then(|input| input.dyn_into::<HtmlInputElement>().ok())
+        {
+            let _ = input.focus();
+            let end = input.value().chars().count() as u32;
+            let _ = input.set_selection_range(end, end);
+        }
     }
     if palette_open {
         if let Some(input) = document
@@ -3169,6 +3257,11 @@ fn style_options(snapshot: &Snapshot) -> Vec<(String, String, String)> {
             String::from("nocturne"),
             String::from("Nocturne"),
             String::from("Plum dusk reading room with centered quiet tabs"),
+        ),
+        (
+            String::from("pulse"),
+            String::from("Pulse"),
+            String::from("Black chassis, cyan-magenta statusline and one inset panel"),
         ),
     ];
     if let Some(styles) = snapshot
@@ -3242,7 +3335,7 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
     format!(
         r#"<header class="topbar" role="banner">
 <button class="icon-button menu-button" data-act="toggle-sidebar" data-testid="topbar-menu" aria-label="Toggle sessions">&#9776;</button>
-<div class="topbar-brand" data-testid="topbar-brand">automata <span class="brand-mark">/</span> harness</div>
+<div class="topbar-brand" data-testid="topbar-brand"><span class="brand-sigil" aria-hidden="true">&#955;</span>automata <span class="brand-mark">/</span> harness</div>
 <div class="title-block"><span class="session-name" data-testid="session-title">{title}</span><span class="branch-name" data-testid="session-branch">&#9098; {branch}</span></div>
 <div class="topbar-right">
 <span class="connection-dot {conn}" role="img" aria-label="{conn_label}" title="{conn_label}"></span>
@@ -3391,11 +3484,49 @@ fn render_terminal_summary(snapshot: &Snapshot) -> String {
     )
 }
 
+fn render_session_row(session: &SessionSummary, is_pinned: bool) -> String {
+    let active = if session.active { " active" } else { "" };
+    let pinned_class = if is_pinned { " pinned" } else { "" };
+    let current = if session.active { "page" } else { "false" };
+    let status_icon = match session.status.as_str() {
+        "permission" => "&#9676;",
+        "error" => "&#9651;",
+        "streaming" => "&#9680;",
+        _ => "&#10003;",
+    };
+    let meta = if session.status == "permission" {
+        String::from("Approval needed")
+    } else if session.status == "error" {
+        String::from("Failed")
+    } else if session.cells > 0 {
+        format!("{} cells", session.cells)
+    } else {
+        String::from("No messages")
+    };
+    let pin_label = if is_pinned {
+        format!("Unpin session {}", session.title)
+    } else {
+        format!("Pin session {}", session.title)
+    };
+    let pin_glyph = if is_pinned { "&#9733;" } else { "&#9734;" };
+    let pin_state = if is_pinned { "true" } else { "false" };
+    format!(
+        r#"<div class="session-row{pinned_class}"><button class="session-item{active}" data-act="session:{id}" data-testid="session-{id}" aria-current="{current}"><span class="session-dot" aria-hidden="true">{status_icon}</span><span class="session-item-text"><span class="session-item-title">{title}</span><span class="session-item-meta">{meta}</span></span></button><span class="session-actions"><button class="icon-button session-action session-pin" data-act="session-pin:{id}" data-testid="session-pin-{id}" aria-label="{pin_label}" aria-pressed="{pin_state}" title="{pin_label}">{pin_glyph}</button><button class="icon-button session-action" data-act="rename-open:{id}" data-testid="session-rename-{id}" aria-label="Rename session {title}">&#9998;</button><button class="icon-button session-action" data-act="delete-open:{id}" data-testid="session-delete-{id}" aria-label="Delete session {title}">&times;</button></span></div>"#,
+        id = escape_html(&session.id),
+        title = escape_html(&session.title),
+        status_icon = status_icon,
+        meta = escape_html(&meta),
+        pin_label = escape_html(&pin_label),
+        pin_glyph = pin_glyph,
+        pin_state = pin_state,
+    )
+}
+
 fn render_sidebar(snapshot: &Snapshot) -> String {
     let mut html = String::from(
         r#"<aside class="sidebar" role="complementary" aria-label="Sessions" data-testid="session-sidebar">"#,
     );
-    html.push_str("<div class=\"brand-row\"><span class=\"brand-word\">automata</span><span class=\"brand-sub\">harness</span></div>");
+    html.push_str("<div class=\"brand-row\"><span class=\"brand-word\"><span class=\"brand-sigil\" aria-hidden=\"true\">&#955;</span>automata</span><span class=\"brand-sub\">harness</span></div>");
     let workspace_name = if snapshot.workspace.name.is_empty() {
         "automata-workspace"
     } else {
@@ -3413,6 +3544,12 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
     html.push_str(&format!(
         "<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">{}</button>",
         escape_html(&tr("new_session"))
+    ));
+    let session_filter = with_app(|app| app.session_filter.clone());
+    let pinned = with_app(|app| app.pinned_sessions.clone());
+    html.push_str(&format!(
+        r#"<div class="session-filter-wrap"><label class="sr-only" for="session-filter">Filter sessions</label><input id="session-filter" class="session-filter" data-testid="session-filter" type="search" placeholder="Filter sessions" autocomplete="off" value="{}" /><span class="session-filter-key" aria-hidden="true">/</span></div>"#,
+        escape_html(&session_filter)
     ));
     let selected_terminal = with_app(|app| app.terminal_selected.clone());
     let terminals_view = with_app(|app| app.workspace_view == "terminals");
@@ -3450,32 +3587,54 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
         }
         html.push_str("</nav>");
     }
-    html.push_str("<nav class=\"session-list\" role=\"navigation\" aria-label=\"Session list\"><p class=\"section-label\">Sessions</p>");
-    for session in &snapshot.sessions {
-        let active = if session.active { " active" } else { "" };
-        let current = if session.active { "page" } else { "false" };
-        let status_icon = match session.status.as_str() {
-            "permission" => "&#9676;",
-            "error" => "&#9651;",
-            "streaming" => "&#9680;",
-            _ => "&#10003;",
-        };
-        let meta = if session.status == "permission" {
-            String::from("Approval needed")
-        } else if session.status == "error" {
-            String::from("Failed")
-        } else if session.cells > 0 {
-            format!("{} cells", session.cells)
+    let needle = session_filter.trim().to_lowercase();
+    let visible: Vec<&SessionSummary> = snapshot
+        .sessions
+        .iter()
+        .filter(|session| {
+            needle.is_empty()
+                || session.title.to_lowercase().contains(&needle)
+                || session.id.to_lowercase().contains(&needle)
+                || session.branch.to_lowercase().contains(&needle)
+        })
+        .collect();
+    let pinned_items: Vec<&SessionSummary> = visible
+        .iter()
+        .copied()
+        .filter(|session| pinned.contains(&session.id))
+        .collect();
+    let other_items: Vec<&SessionSummary> = visible
+        .iter()
+        .copied()
+        .filter(|session| !pinned.contains(&session.id))
+        .collect();
+    html.push_str("<nav class=\"session-list\" role=\"navigation\" aria-label=\"Session list\">");
+    if !pinned_items.is_empty() {
+        html.push_str(&format!(
+            "<p class=\"section-label session-section-label\" data-testid=\"pinned-heading\"><span>Pinned</span><span class=\"session-section-count\">{}</span></p>",
+            pinned_items.len()
+        ));
+        for session in &pinned_items {
+            html.push_str(&render_session_row(session, true));
+        }
+    }
+    if !other_items.is_empty() || pinned_items.is_empty() {
+        let total = snapshot.sessions.len();
+        let label = if needle.is_empty() {
+            String::from("Sessions")
         } else {
-            String::from("No messages")
+            format!("Sessions {}/{}", other_items.len(), total)
         };
         html.push_str(&format!(
-            r#"<div class="session-row"><button class="session-item{active}" data-act="session:{id}" data-testid="session-{id}" aria-current="{current}"><span class="session-dot" aria-hidden="true">{status_icon}</span><span class="session-item-text"><span class="session-item-title">{title}</span><span class="session-item-meta">{meta}</span></span></button><span class="session-actions"><button class="icon-button session-action" data-act="rename-open:{id}" data-testid="session-rename-{id}" aria-label="Rename session {title}">&#9998;</button><button class="icon-button session-action" data-act="delete-open:{id}" data-testid="session-delete-{id}" aria-label="Delete session {title}">&times;</button></span></div>"#,
-            id = escape_html(&session.id),
-            title = escape_html(&session.title),
-            status_icon = status_icon,
-            meta = escape_html(&meta),
+            "<p class=\"section-label session-section-label\" data-testid=\"sessions-heading\"><span>{}</span></p>",
+            escape_html(&label)
         ));
+        for session in other_items {
+            html.push_str(&render_session_row(session, false));
+        }
+    }
+    if visible.is_empty() {
+        html.push_str("<p class=\"empty-state session-filter-empty\" data-testid=\"session-filter-empty\">No sessions match.</p>");
     }
     let clients = snapshot
         .presence
@@ -3909,11 +4068,167 @@ fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
     html
 }
 
+fn compact_tokens_label(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{}.{}M", tokens / 1_000_000, (tokens % 1_000_000) / 100_000)
+    } else if tokens >= 1_000 {
+        format!("{}.{}k", tokens / 1_000, (tokens % 1_000) / 100)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn render_pulse_welcome(snapshot: &Snapshot) -> String {
+    let model = if snapshot.session.model.is_empty() {
+        "default"
+    } else {
+        snapshot.session.model.as_str()
+    };
+    let effort = if snapshot.effort.level.is_empty() {
+        "default"
+    } else {
+        snapshot.effort.level.as_str()
+    };
+    let workspace = if snapshot.workspace.name.is_empty() {
+        "automata-workspace"
+    } else {
+        snapshot.workspace.name.as_str()
+    };
+    let branch = if snapshot.session.branch.is_empty() {
+        "main"
+    } else {
+        snapshot.session.branch.as_str()
+    };
+    let context = if snapshot.context.used.is_some() {
+        format!(
+            "ctx {}/{}",
+            compact_tokens_label(snapshot.context.used.unwrap_or(0)),
+            compact_tokens_label(snapshot.context.window)
+        )
+    } else {
+        String::from("ctx not measured")
+    };
+    let mut recent = String::new();
+    for session in snapshot.sessions.iter().filter(|item| !item.active).take(4) {
+        recent.push_str(&format!(
+            r#"<button type="button" class="welcome-session" data-act="session:{id}" data-testid="welcome-session-{id}"><span class="welcome-session-title">{title}</span><span class="welcome-session-meta">{cells} cells &middot; {branch}</span></button>"#,
+            id = escape_html(&session.id),
+            title = escape_html(&session.title),
+            cells = session.cells,
+            branch = escape_html(if session.branch.is_empty() {
+                "main"
+            } else {
+                session.branch.as_str()
+            }),
+        ));
+    }
+    if recent.is_empty() {
+        recent.push_str("<p class=\"welcome-empty\">No other sessions yet.</p>");
+    }
+    format!(
+        r#"<section class="welcome-banner" data-testid="welcome-banner" aria-label="Welcome to Automata">
+<div class="welcome-mark" aria-hidden="true">&#955;</div>
+<div class="welcome-copy">
+<h2>automata</h2>
+<p class="welcome-tagline">Minimal agent surface. One inset panel, live state, nothing hidden.</p>
+<div class="welcome-chips"><span class="welcome-chip">{model} / {effort}</span><span class="welcome-chip">{workspace}</span><span class="welcome-chip">{branch}</span><span class="welcome-chip">{context}</span></div>
+</div>
+<div class="welcome-grid">
+<div class="welcome-card"><h3>Keys</h3><ul class="welcome-keys"><li><kbd>Ctrl K</kbd><span>Commands and styles</span></li><li><kbd>Alt 1..7</kbd><span>Workspace views</span></li><li><kbd>Enter</kbd><span>Send prompt</span></li><li><kbd>Shift Enter</kbd><span>New line</span></li><li><kbd>F1</kbd><span>Help</span></li></ul></div>
+<div class="welcome-card"><h3>Recent sessions</h3><div class="welcome-sessions">{recent}</div></div>
+</div>
+</section>"#,
+        model = escape_html(model),
+        effort = escape_html(effort),
+        workspace = escape_html(workspace),
+        branch = escape_html(branch),
+        context = escape_html(&context),
+    )
+}
+
+fn render_pulse_statusline(snapshot: &Snapshot) -> String {
+    let model = if snapshot.session.model.is_empty() {
+        "default"
+    } else {
+        snapshot.session.model.as_str()
+    };
+    let effort = if snapshot.effort.level.is_empty() {
+        "auto"
+    } else {
+        snapshot.effort.level.as_str()
+    };
+    let workspace = if snapshot.workspace.name.is_empty() {
+        "automata-workspace"
+    } else {
+        snapshot.workspace.name.as_str()
+    };
+    let branch = if snapshot.session.branch.is_empty() {
+        "main"
+    } else {
+        snapshot.session.branch.as_str()
+    };
+    let context = match (
+        snapshot.context.percent,
+        snapshot.context.used,
+        snapshot.context.window,
+    ) {
+        (Some(percent), Some(used), window) if window > 0 => format!(
+            "ctx {percent}% &middot; {}/{}",
+            compact_tokens_label(used),
+            compact_tokens_label(window)
+        ),
+        (Some(percent), _, _) => format!("ctx {percent}%"),
+        _ => String::from("ctx --"),
+    };
+    let running = snapshot
+        .subagents
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.get("status")
+                    .or_else(|| item.get("state"))
+                    .and_then(Value::as_str),
+                Some("running" | "streaming" | "queued")
+            )
+        })
+        .count();
+    let subagents = snapshot.subagents.len();
+    let subagent_label = if subagents == 0 {
+        String::from("0 subagents")
+    } else if running > 0 {
+        format!("{subagents} subagents &middot; {running} live")
+    } else {
+        format!("{subagents} subagents")
+    };
+    format!(
+        r#"<div class="statusline" data-testid="pulse-statusline" role="status" aria-label="Session status line">
+<span class="sl-brand" aria-hidden="true">&#955;</span>
+<span class="sl-seg sl-model" data-testid="statusline-model"><span class="sl-label">model</span>{model}</span>
+<span class="sl-seg sl-mode"><span class="sl-label">effort</span>{effort}</span>
+<span class="sl-seg sl-path" title="{workspace}"><span class="sl-label">cwd</span>{workspace}</span>
+<span class="sl-seg sl-git"><span class="sl-label">git</span>{branch}</span>
+<span class="sl-seg sl-ctx" data-testid="statusline-context">{context}</span>
+<button type="button" class="sl-seg sl-button sl-agents" data-act="view:subagents" data-testid="statusline-subagents">{subagent_label}</button>
+<span class="sl-spacer"></span>
+<button type="button" class="sl-seg sl-button sl-debug" data-act="view:debug" data-testid="statusline-debug">debug raw</button>
+<span class="sl-session" title="{title}">{title}</span>
+</div>"#,
+        model = escape_html(model),
+        effort = escape_html(effort),
+        workspace = escape_html(workspace),
+        branch = escape_html(branch),
+        context = context,
+        subagent_label = subagent_label,
+        title = escape_html(&snapshot.session.title),
+    )
+}
+
 fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
     if observer_active(snapshot) {
         return r#"<div class="composer observer-readonly" data-testid="observer-readonly"><span>Observer view · read-only transcript; input, run and terminate controls are disabled.</span></div>"#.to_owned();
     }
     let busy = snapshot.status == "streaming" || snapshot.status == "permission" || snapshot.paused;
+    let statusline = render_pulse_statusline(snapshot);
     let hint = if snapshot.status == "permission" {
         "Waiting for a permission decision..."
     } else if snapshot.paused {
@@ -3989,7 +4304,7 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
         tray.push_str("</div>");
     }
     format!(
-        r#"<div class="composer-area"><div id="slash-menu-root" data-testid="slash-menu-root">{slash_html}</div><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent..." rows="1">{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="{}"><span>{}</span></button></div><div class="composer-attachments"><label class="attach-button" for="attachment-file" data-testid="attach-button">{}</label><input id="attachment-file" class="file-input-hidden" type="file" data-testid="attachment-file" aria-label="Attach file" multiple /><button class="mini-button" data-act="attachments-open" data-testid="composer-attachments">Attachments ({})</button></div>{tray}<div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{}</span></div></div>"#,
+        r#"<div class="composer-area"><div id="slash-menu-root" data-testid="slash-menu-root">{slash_html}</div><div class="composer"><textarea data-testid="composer-input" aria-label="Message the agent" placeholder="Message the agent..." rows="1">{}</textarea><button class="send-button" data-act="submit" data-testid="composer-submit" aria-label="{}"><span>{}</span></button></div><div class="composer-attachments"><label class="attach-button" for="attachment-file" data-testid="attach-button">{}</label><input id="attachment-file" class="file-input-hidden" type="file" data-testid="attachment-file" aria-label="Attach file" multiple /><button class="mini-button" data-act="attachments-open" data-testid="composer-attachments">Attachments ({})</button></div>{tray}<div class="composer-footer"><label class="agent-label">AGENT <select data-testid="agent-select" aria-label="Agent"><option>Default</option><option>Plan</option></select></label>{effort}<span class="composer-hint">{}</span></div>{statusline}</div>"#,
         escape_html(draft),
         escape_html(&tr(if busy { "queue" } else { "send" })),
         escape_html(&tr(if busy { "queue" } else { "send" })),
@@ -6120,19 +6435,338 @@ fn render_symbols_view(snapshot: &Snapshot) -> String {
     )
 }
 
+fn subagent_text<'a>(item: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+fn subagent_status(item: &Value) -> &str {
+    let status = subagent_text(item, &["status", "state"]);
+    if status.is_empty() { "unknown" } else { status }
+}
+
+fn subagent_activity(item: &Value) -> String {
+    let activity = subagent_text(item, &["activity", "current_tool", "intent"]);
+    if !activity.is_empty() {
+        return activity.to_owned();
+    }
+    let tools = item
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    if tools.is_empty() {
+        String::from("waiting for activity")
+    } else {
+        format!("tools {tools}")
+    }
+}
+
+fn render_subagent_inspector(item: Option<&Value>) -> String {
+    let Some(item) = item else {
+        return r#"<aside class="agent-inspector" data-testid="subagent-inspector" aria-label="Selected subagent"><p class="empty-state">No subagent selected.</p></aside>"#.to_owned();
+    };
+    let id = subagent_text(item, &["id"]);
+    let task = subagent_text(item, &["task"]);
+    let status = subagent_status(item);
+    let role = subagent_text(item, &["role", "name"]);
+    let model = subagent_text(item, &["model"]);
+    let effort = subagent_text(item, &["effort"]);
+    let finding = subagent_text(item, &["finding", "summary", "result"]);
+    let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cost = subagent_text(item, &["cost", "cost_label"]);
+    let elapsed = subagent_text(item, &["elapsed", "duration"]);
+    let read_only = item
+        .get("read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tools = item
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|tool| format!("<span class=\"agent-tool\">{}</span>", escape_html(tool)))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let trace = item
+        .get("trace")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let trace_html = if trace.is_empty() {
+        String::from("<p class=\"empty-state\">No trace captured yet.</p>")
+    } else {
+        format!(
+            "<details class=\"subagent-trace\" open><summary>Trace</summary><pre data-testid=\"subagent-trace-{id}\">{trace}</pre></details>",
+            id = escape_html(id),
+            trace = escape_html(&trace),
+        )
+    };
+    let finding_html = if finding.is_empty() {
+        String::from("<p class=\"empty-state\">No finding returned yet.</p>")
+    } else {
+        format!("<p>{}</p>", escape_html(finding))
+    };
+    let cost_meta = if cost.is_empty() {
+        String::new()
+    } else {
+        format!("<div><dt>cost</dt><dd>{}</dd></div>", escape_html(cost))
+    };
+    let elapsed_meta = if elapsed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div><dt>elapsed</dt><dd>{}</dd></div>",
+            escape_html(elapsed)
+        )
+    };
+    format!(
+        r#"<aside class="agent-inspector" data-testid="subagent-inspector" aria-label="Selected subagent">
+<header class="agent-inspector-head"><div><span class="agent-inspector-id">{id}</span><h3>{task}</h3></div><span class="agent-chip agent-chip-{status_class}">{status}</span></header>
+<dl class="agent-detail-grid">
+<div><dt>role</dt><dd>{role}</dd></div>
+<div><dt>model</dt><dd>{model}</dd></div>
+<div><dt>effort</dt><dd>{effort}</dd></div>
+<div><dt>tokens</dt><dd>{tokens}</dd></div>
+{elapsed_meta}{cost_meta}
+<div><dt>access</dt><dd>{access}</dd></div>
+</dl>
+<div class="agent-tools">{tools}</div>
+<section class="agent-finding"><span class="panel-section-label">Latest finding</span>{finding_html}</section>
+{trace_html}
+</aside>"#,
+        id = escape_html(if id.is_empty() { "subagent" } else { id }),
+        task = escape_html(if task.is_empty() {
+            "(no task recorded)"
+        } else {
+            task
+        }),
+        status = escape_html(status),
+        status_class = escape_html(status),
+        role = escape_html(if role.is_empty() { "implementer" } else { role }),
+        model = escape_html(if model.is_empty() { "-" } else { model }),
+        effort = escape_html(if effort.is_empty() { "-" } else { effort }),
+        tokens = tokens,
+        elapsed_meta = elapsed_meta,
+        cost_meta = cost_meta,
+        access = if read_only { "read-only" } else { "read-write" },
+        tools = if tools.is_empty() {
+            String::from("<span class=\"agent-tool agent-tool-empty\">no tools yet</span>")
+        } else {
+            tools
+        },
+        finding_html = finding_html,
+        trace_html = trace_html,
+    )
+}
+
 fn render_subagents_view(snapshot: &Snapshot) -> String {
+    let filter = with_app(|app| app.subagent_filter.clone());
+    let selected_id = with_app(|app| app.subagent_selected.clone());
+    let needle = filter.trim().to_lowercase();
+    let visible: Vec<&Value> = snapshot
+        .subagents
+        .iter()
+        .filter(|item| {
+            if needle.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {} {} {}",
+                subagent_text(item, &["id"]),
+                subagent_text(item, &["task"]),
+                subagent_text(item, &["model"]),
+                subagent_text(item, &["role", "name"]),
+                subagent_status(item),
+                subagent_text(item, &["finding", "summary", "result"]),
+            )
+            .to_lowercase();
+            haystack.contains(&needle)
+        })
+        .collect();
+    let selected = selected_id
+        .as_deref()
+        .and_then(|id| {
+            visible
+                .iter()
+                .copied()
+                .find(|item| subagent_text(item, &["id"]) == id)
+        })
+        .or_else(|| visible.first().copied());
+    let running = snapshot
+        .subagents
+        .iter()
+        .filter(|item| matches!(subagent_status(item), "running" | "streaming" | "queued"))
+        .count();
+    let complete = snapshot
+        .subagents
+        .iter()
+        .filter(|item| {
+            matches!(
+                subagent_status(item),
+                "complete" | "done" | "ok" | "succeeded"
+            )
+        })
+        .count();
+    let errors = snapshot
+        .subagents
+        .iter()
+        .filter(|item| {
+            matches!(
+                subagent_status(item),
+                "error" | "failed" | "stopped" | "aborted"
+            )
+        })
+        .count();
+    let total_tokens: u64 = snapshot
+        .subagents
+        .iter()
+        .filter_map(|item| item.get("tokens").and_then(Value::as_u64))
+        .sum();
+    let mut roster = String::new();
+    for item in &visible {
+        let id = subagent_text(item, &["id"]);
+        let task = subagent_text(item, &["task"]);
+        let status = subagent_status(item);
+        let role = subagent_text(item, &["role", "name"]);
+        let model = subagent_text(item, &["model"]);
+        let effort = subagent_text(item, &["effort"]);
+        let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        let activity = subagent_activity(item);
+        let is_selected = selected.is_some_and(|chosen| subagent_text(chosen, &["id"]) == id);
+        roster.push_str(&format!(
+            r#"<button type="button" role="option" aria-selected="{aria}" class="subagent-row agent-row{active}" data-act="subagent-select:{id}" data-testid="subagent-row-{id}" data-status="{status}"><span class="agent-row-head"><span class="agent-dot agent-dot-{status}"></span><span class="agent-row-name">{name}</span><span class="agent-chip agent-chip-{status}">{status}</span></span><span class="agent-row-task">{task}</span><span class="agent-row-activity">{activity}</span><span class="agent-row-meta">{model} &middot; {effort} &middot; {tokens} tok</span></button>"#,
+            aria = is_selected,
+            active = if is_selected { " selected" } else { "" },
+            id = escape_html(id),
+            status = escape_html(status),
+            name = escape_html(if role.is_empty() { id } else { role }),
+            task = escape_html(if task.is_empty() { "(no task)" } else { task }),
+            activity = escape_html(&activity),
+            model = escape_html(if model.is_empty() { "-" } else { model }),
+            effort = escape_html(if effort.is_empty() { "-" } else { effort }),
+            tokens = tokens,
+        ));
+    }
+    if roster.is_empty() {
+        roster.push_str(
+            "<p class=\"empty-state agent-empty\" data-testid=\"subagent-empty\">No subagents match.</p>",
+        );
+    }
+    let mut activity_log = String::new();
+    for item in &visible {
+        let id = subagent_text(item, &["id"]);
+        let task = subagent_text(item, &["task"]);
+        let status = subagent_status(item);
+        let finding = subagent_text(item, &["finding", "summary", "result"]);
+        let detail = if finding.is_empty() {
+            subagent_activity(item)
+        } else {
+            finding.to_owned()
+        };
+        activity_log.push_str(&format!(
+            r#"<div class="agent-activity-row" data-testid="agent-activity-{id}"><span class="agent-dot agent-dot-{status}"></span><span class="agent-activity-name">{name}</span><span class="agent-chip agent-chip-{status}">{status}</span><span class="agent-activity-text">{detail}</span></div>"#,
+            id = escape_html(id),
+            status = escape_html(status),
+            name = escape_html(if task.is_empty() { id } else { task }),
+            detail = escape_html(&detail),
+        ));
+    }
+    if activity_log.is_empty() {
+        activity_log.push_str("<p class=\"empty-state\">No activity yet.</p>");
+    }
+    let mut workflows = String::new();
+    if let Some(items) = snapshot
+        .delegation
+        .get("workflows")
+        .and_then(Value::as_array)
+    {
+        for run in items.iter().rev().take(6) {
+            let id = run.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = run.get("template").and_then(Value::as_str).unwrap_or("");
+            let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+            let verified = run
+                .get("verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let artifacts = run
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("path").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            workflows.push_str(&format!(
+                "<div class=\"workflow-row\" data-testid=\"workflow-run-{id}\"><strong>Workflow {}</strong><span class=\"graph-kind\">{}</span><div class=\"event-detail\">{} &middot; verified {} &middot; {}</div></div>",
+                escape_html(name),
+                escape_html(status),
+                escape_html(id),
+                if verified { "yes" } else { "no" },
+                escape_html(&artifacts),
+            ));
+        }
+    }
+    let workflows_html = if workflows.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section class=\"agent-workflows\" data-testid=\"agent-workflows\"><p class=\"panel-section-label\">Workflows</p>{workflows}</section>"
+        )
+    };
     let extra = format!(
-        "<span class=\"view-count\">{} runs</span>",
+        "<div class=\"view-actions\"><span class=\"view-count\">{} runs</span><button type=\"button\" class=\"mini-button\" data-act=\"view:debug\" data-testid=\"agent-hub-debug\">Debug raw</button></div>",
         snapshot.subagents.len()
     );
     format!(
-        r#"<section class="workspace-view subagents-view" data-testid="subagents-view">{}{}</section>"#,
-        render_workspace_head(
-            "Subagents",
-            "Delegated runs with status, model usage, findings and traces.",
+        r#"<section class="workspace-view subagents-view agent-hub-view" data-testid="subagents-view">{head}
+<div class="agent-hub" data-testid="agent-hub">
+<div class="agent-hub-bar">
+<div class="agent-hub-summary" data-testid="agent-hub-summary"><span class="hub-stat hub-stat-live"><span class="agent-dot agent-dot-running"></span>{running} live</span><span class="hub-stat">{complete} done</span><span class="hub-stat">{errors} failed</span><span class="hub-stat">{tokens} tokens</span></div>
+<label class="sr-only" for="subagent-filter">Filter subagents</label><input id="subagent-filter" class="hub-search" data-testid="subagent-filter" type="search" placeholder="Filter agents or activity" autocomplete="off" value="{filter}" />
+</div>
+<div class="agent-hub-grid">
+<div class="agent-roster" data-testid="subagent-roster" role="listbox" aria-label="Subagent roster">{roster}</div>
+{inspector}
+</div>
+<section class="agent-activity" data-testid="agent-activity-log" aria-label="Activity log"><p class="panel-section-label">Activity</p>{activity_log}</section>
+{workflows_html}
+</div>
+</section>"#,
+        head = render_workspace_head(
+            "Agent Hub",
+            "Live subagent roster, focused inspector and activity log. Select an agent to inspect its state, tools, finding and trace.",
             &extra,
         ),
-        render_subagents_panel(snapshot),
+        running = running,
+        complete = complete,
+        errors = errors,
+        tokens = compact_tokens_label(total_tokens),
+        filter = escape_html(&filter),
+        roster = roster,
+        inspector = render_subagent_inspector(selected),
+        activity_log = activity_log,
+        workflows_html = workflows_html,
     )
 }
 
@@ -8887,6 +9521,7 @@ mod tests {
             "atrium",
             "foundry",
             "nocturne",
+            "pulse",
             "custom-soft",
         ] {
             assert!(
@@ -8998,5 +9633,106 @@ mod tests {
         assert!(unsafe_html.contains("Unsafe fallback"), "{unsafe_html}");
         assert!(unsafe_html.contains("Unavailable:"), "{unsafe_html}");
         assert!(!unsafe_html.contains("<img"), "{unsafe_html}");
+    }
+
+    #[test]
+    fn pulse_statusline_sidebar_pin_and_agent_hub_render() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "status": "complete",
+            "session": {
+                "id": "s1", "title": "Pulse task", "branch": "feat/pulse",
+                "model": "deepseek-flash", "status": "complete"
+            },
+            "sessions": [
+                {"id": "s1", "title": "Pulse task", "status": "complete", "cells": 3, "active": true, "branch": "feat/pulse"},
+                {"id": "s2", "title": "Other task", "status": "error", "cells": 0, "active": false, "branch": "main"}
+            ],
+            "workspace": {"name": "automata", "path": "/workspace/automata"},
+            "effort": {"level": "high", "model": "deepseek-flash", "offered": ["high"]},
+            "context": {"used": 51200, "window": 1048576, "percent": 5},
+            "subagents": [
+                {"id": "sub_1", "name": "Scout", "role": "explorer", "task": "Inspect parser", "model": "deepseek-flash", "effort": "low", "tokens": 1820, "tools": ["read"], "status": "complete", "read_only": true, "finding": "Delimiter closes before commit", "activity": "read parser.py", "trace": ["spawned", "read parser.py", "completed"]},
+                {"id": "sub_2", "name": "Verifier", "role": "tester", "task": "Run tests", "model": "deepseek-flash", "effort": "low", "tokens": 940, "tools": ["repl"], "status": "running", "read_only": false, "finding": "14 passed", "activity": "pytest", "trace": ["run pytest"]}
+            ]
+        }))
+        .expect("pulse snapshot");
+        let options = super::style_options(&snapshot);
+        assert!(
+            options
+                .iter()
+                .any(|(name, label, _)| name == "pulse" && label == "Pulse")
+        );
+        let statusline = super::render_pulse_statusline(&snapshot);
+        assert!(statusline.contains(r#"data-testid="pulse-statusline""#));
+        assert!(statusline.contains("deepseek-flash"), "{statusline}");
+        assert!(statusline.contains("feat/pulse"), "{statusline}");
+        assert!(statusline.contains("2 subagents"), "{statusline}");
+        assert!(
+            statusline.contains(r#"data-act="view:debug""#),
+            "{statusline}"
+        );
+        super::with_app(|app| {
+            app.session_filter = String::from("other");
+            app.pinned_sessions.insert(String::from("s1"));
+        });
+        let sidebar = super::render_sidebar(&snapshot);
+        assert!(sidebar.contains("Other task"), "{sidebar}");
+        assert!(
+            sidebar.contains(r#"data-testid="session-filter""#),
+            "{sidebar}"
+        );
+        assert!(
+            !sidebar.contains(r#"data-testid="session-s1""#),
+            "{sidebar}"
+        );
+        super::with_app(|app| app.session_filter.clear());
+        let sidebar = super::render_sidebar(&snapshot);
+        assert!(sidebar.contains("Pinned"), "{sidebar}");
+        assert!(
+            sidebar.contains(r#"data-testid="session-pin-s1""#),
+            "{sidebar}"
+        );
+        super::with_app(|app| {
+            app.pinned_sessions.clear();
+            app.subagent_selected = Some(String::from("sub_2"));
+        });
+        let sidebar = super::render_sidebar(&snapshot);
+        assert!(
+            sidebar.contains(r#"data-testid="session-pin-s1""#),
+            "{sidebar}"
+        );
+        let hub = super::render_subagents_view(&snapshot);
+        assert!(hub.contains("Agent Hub"), "{hub}");
+        assert!(hub.contains(r#"data-testid="subagent-row-sub_1""#), "{hub}");
+        assert!(hub.contains(r#"data-testid="subagent-row-sub_2""#), "{hub}");
+        assert!(hub.contains("Run tests"), "{hub}");
+        assert!(hub.contains("pytest"), "{hub}");
+        assert!(hub.contains(r#"data-testid="subagent-inspector""#), "{hub}");
+        assert!(
+            hub.contains(r#"data-testid="subagent-trace-sub_2""#),
+            "{hub}"
+        );
+        assert!(hub.contains(r#"data-testid="agent-activity-log""#), "{hub}");
+        assert!(
+            hub.contains(
+                r#"aria-selected="true" class="subagent-row agent-row selected" data-act="subagent-select:sub_2""#
+            ),
+            "{hub}"
+        );
+        super::with_app(|app| app.subagent_filter = String::from("inspect"));
+        let hub = super::render_subagents_view(&snapshot);
+        assert!(hub.contains("Inspect parser"), "{hub}");
+        assert!(
+            !hub.contains(r#"data-testid="subagent-row-sub_2""#),
+            "{hub}"
+        );
+        super::with_app(|app| {
+            app.subagent_filter.clear();
+            app.subagent_selected = None;
+        });
+        let welcome = super::render_pulse_welcome(&snapshot);
+        assert!(welcome.contains(r#"data-testid="welcome-banner""#));
+        assert!(welcome.contains("Other task"), "{welcome}");
+        assert!(welcome.contains("deepseek-flash"), "{welcome}");
     }
 }

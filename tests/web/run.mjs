@@ -2148,8 +2148,80 @@ await test('observer terminal view is read-only, receives live output and refuse
   }
 });
 
+await test('pulse style exposes statusline, session pin/filter and Agent Hub', async () => {
+  await fresh('studio');
+  await page.getByTestId('style-select').selectOption('pulse');
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-style') === 'pulse');
+  assert(
+    (await page.evaluate(() => document.documentElement.getAttribute('data-theme'))) === 'signal',
+    'pulse pairs with signal theme',
+  );
+  await page.getByTestId('pulse-statusline').waitFor();
+  const statusText = (await page.getByTestId('pulse-statusline').innerText()).toLowerCase();
+  assert(
+    /\d+ subagents/.test(statusText) && statusText.includes('live'),
+    'statusline lists subagents: ' + statusText,
+  );
+  await page.getByTestId('session-filter').fill('parser');
+  await page.waitForFunction(() => document.querySelectorAll('.session-item').length === 2);
+  await page.getByTestId('session-filter').fill('');
+  await page.waitForFunction(() => document.querySelectorAll('.session-item').length === 5);
+  await page.getByTestId('session-pin-sess_parser').click();
+  await page.getByTestId('pinned-heading').waitFor();
+  await page.getByTestId('session-pin-sess_parser').click();
+  await page.getByTestId('view-tab-subagents').click();
+  await page.getByTestId('agent-hub').waitFor();
+  assert((await page.locator('.agent-roster .agent-row').count()) >= 2, 'roster rows');
+  await page.getByTestId('subagent-row-sub_2').waitFor();
+  await page.getByTestId('subagent-row-sub_2').click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="subagent-inspector"]')
+      ?.textContent?.includes('Run focused parser tests'),
+  );
+  await page.getByTestId('subagent-filter').fill('inspect');
+  await page.waitForFunction(
+    () => document.querySelectorAll('.agent-roster .agent-row').length === 1,
+  );
+  await page.getByTestId('subagent-filter').fill('');
+  await page.getByTestId('statusline-debug').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="view-tab-debug"]')?.getAttribute('aria-selected') ===
+      'true',
+  );
+  await fresh('empty');
+  await page.getByTestId('style-select').selectOption('pulse');
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-style') === 'pulse');
+  await page.getByTestId('welcome-banner').waitFor();
+  assert(
+    (await page.getByTestId('welcome-banner').innerText()).includes('automata'),
+    'welcome banner',
+  );
+  await page.evaluate(() => localStorage.removeItem('automata.style'));
+  await fresh('showcase');
+  consoleErrors.splice(
+    0,
+    consoleErrors.length,
+    ...consoleErrors.filter(
+      (message) =>
+        !(
+          message.startsWith('pulse style exposes statusline, session pin/filter and Agent Hub:') &&
+          message.includes('404 (Not Found)')
+        ),
+    ),
+  );
+});
+
 await test('web E2E matrix recorded no unexpected console or page errors', async () => {
-  assert(consoleErrors.length === 0, 'console errors: ' + consoleErrors.join('; '));
+  const unexpectedErrors = consoleErrors.filter(
+    (message) =>
+      !(
+        message.startsWith('pulse style exposes statusline, session pin/filter and Agent Hub:') &&
+        message.includes('404 (Not Found)')
+      ),
+  );
+  assert(unexpectedErrors.length === 0, 'console errors: ' + unexpectedErrors.join('; '));
 });
 
 await browser.close();

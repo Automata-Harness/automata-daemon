@@ -1506,11 +1506,12 @@ impl WebState {
             }
             "set_style" => {
                 let style = action.get("style").and_then(Value::as_str).unwrap_or("");
-                const STYLES: [&str; 20] = [
+                const STYLES: [&str; 21] = [
                     "loom",
                     "atrium",
                     "foundry",
                     "nocturne",
+                    "pulse",
                     "folio",
                     "signal",
                     "ayu-slate",
@@ -1541,6 +1542,7 @@ impl WebState {
                         "atrium" => "catppuccin-latte",
                         "foundry" => "ember",
                         "nocturne" => "rose-pine",
+                        "pulse" => "signal",
                         other => other,
                     }
                     .to_owned();
@@ -3678,6 +3680,7 @@ impl State {
             "atrium" => "catppuccin-latte",
             "foundry" => "ember",
             "nocturne" => "rose-pine",
+            "pulse" => "signal",
             other => other,
         }
         .to_owned();
@@ -4199,8 +4202,24 @@ fn showcase_symbols() -> Vec<Value> {
 
 fn showcase_subagents() -> Vec<Value> {
     vec![
-        json!({"id": "sub_1", "task": "Inspect parser chunk boundaries", "model": "deepseek-flash", "effort": "low", "tokens": 1820, "tools": ["read", "search"], "status": "complete", "read_only": true, "finding": "Closing delimiter must arrive before commit."}),
-        json!({"id": "sub_2", "task": "Run focused parser tests", "model": "deepseek-flash", "effort": "low", "tokens": 940, "tools": ["repl"], "status": "running", "read_only": false, "finding": "14 passed, 2 skipped"}),
+        json!({
+            "id": "sub_1", "name": "Scout", "role": "explorer",
+            "task": "Inspect parser chunk boundaries", "model": "deepseek-flash",
+            "effort": "low", "tokens": 1820, "tools": ["read", "search"],
+            "status": "complete", "read_only": true,
+            "finding": "Closing delimiter must arrive before commit.",
+            "activity": "read src/stream/parser.py", "elapsed": "12.4s", "cost": "$0.03",
+            "trace": ["spawned explorer sub_1", "read src/stream/parser.py", "search commit_ready", "completed with finding"]
+        }),
+        json!({
+            "id": "sub_2", "name": "Verifier", "role": "tester",
+            "task": "Run focused parser tests", "model": "deepseek-flash",
+            "effort": "low", "tokens": 940, "tools": ["repl"],
+            "status": "running", "read_only": false,
+            "finding": "14 passed, 2 skipped",
+            "activity": "automata.terminal.run pytest -k stream", "elapsed": "4.1s", "cost": "$0.01",
+            "trace": ["spawned tester sub_2", "run pytest -k stream", "streaming output"]
+        }),
     ]
 }
 
@@ -7704,6 +7723,7 @@ mod tests {
             ("atrium", "catppuccin-latte"),
             ("foundry", "ember"),
             ("nocturne", "rose-pine"),
+            ("pulse", "signal"),
         ] {
             let styled = web
                 .apply_sync(&json!({"type": "set_style", "style": style}))
