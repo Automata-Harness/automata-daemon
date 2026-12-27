@@ -8598,11 +8598,12 @@ fn flush_record_data(run: RunId, record: &FlushRecord) -> Value {
 ///
 /// The digest is the result a job produced, bounded when it was reported; the
 /// batch is one message because three jobs finishing together are one turn and
-/// one wake, not three. A cut is named so a capped group does not look like a
-/// group that lost results, and a timeout or interrupt says what closed the
-/// window.
+/// one wake, not three. The whole batch is wrapped in `<background-result>`
+/// so the model can tell a harness event from a person's message. A cut is named
+/// so a capped group does not look like a group that lost results, and a timeout
+/// or interrupt says what closed the window.
 fn wake_message(batch: &Batch) -> String {
-    let mut text = String::new();
+    let mut text = String::from("<background-result>\n");
     if !batch.reports.is_empty() {
         let noun = if batch.len() == 1 { "job" } else { "jobs" };
         let _ = writeln!(
@@ -8651,6 +8652,7 @@ fn wake_message(batch: &Batch) -> String {
     for note in &batch.notes {
         let _ = writeln!(text, "{note}");
     }
+    text.push_str("</background-result>\n");
     text
 }
 
@@ -20188,6 +20190,9 @@ job.wait()"#;
         let batch = wakes.close_and_take();
         let ids: Vec<&str> = batch.iter().map(|report| report.id.as_str()).collect();
         assert_eq!(ids, ["call-3", "call-1", "call-2"]);
+        let text = wake_message(&batch);
+        assert!(text.starts_with("<background-result>\n"), "{text}");
+        assert!(text.ends_with("</background-result>\n"), "{text}");
         Ok(())
     }
 
