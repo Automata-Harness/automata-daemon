@@ -20,14 +20,14 @@ use automata_proto::client::{Client, ClientError};
 use automata_proto::event::EventEnvelope;
 use automata_proto::handshake::{ClientInfo, FeatureSet, Hello};
 use automata_proto::method::{
-    AgentCard, AgentCardView, AnswerResult, AskAnswerParams, AskAnswerReply, BudgetGet,
-    BudgetReport, CancelResult, CredentialSet, CredentialSetResult, KernelStatusGet,
-    KernelStatusView, Method, PermissionAnswer, PermissionsAnswer, PromptAccepted, Replay,
-    ReplayResult, SessionAgent, SessionAgentView, SessionAttachment, SessionAttachmentView,
-    SessionCancel, SessionCreate, SessionCreated, SessionEffort, SessionEffortView, SessionGoal,
-    SessionGoalView, SessionList, SessionListResult, SessionModel, SessionModelView, SessionPause,
-    SessionPauseView, SessionPrompt, SessionQueue, SessionQueueView, SessionRepl, SessionResume,
-    SessionResumed, SessionRewind, SessionRewindView, Subscribe, Subscription, TurnSpend,
+    AgentCard, AgentCardView, AskAnswerParams, AskAnswerReply, BudgetGet, BudgetReport,
+    CancelResult, CredentialSet, CredentialSetResult, KernelStatusGet, KernelStatusView, Method,
+    PromptAccepted, Replay, ReplayResult, SessionAgent, SessionAgentView, SessionAttachment,
+    SessionAttachmentView, SessionCancel, SessionCreate, SessionCreated, SessionEffort,
+    SessionEffortView, SessionGoal, SessionGoalView, SessionList, SessionListResult, SessionModel,
+    SessionModelView, SessionPause, SessionPauseView, SessionPrompt, SessionQueue,
+    SessionQueueView, SessionRepl, SessionResume, SessionResumed, SessionRewind, SessionRewindView,
+    Subscribe, Subscription, TurnSpend,
 };
 use automata_ui::projection::{
     QueueDispatchProjection, QueueItemProjection, apply_closing_display, apply_reasoning_block,
@@ -1707,64 +1707,6 @@ impl DaemonRuntime {
                         }
                     }
                 }
-                "permission.asked" => {
-                    let ask = data
-                        .get("ask")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let action = data
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .unwrap_or("permission")
-                        .to_owned();
-                    let resource = data
-                        .get("resource")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let pattern = data
-                        .get("pattern")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| resource.clone());
-                    let mut block = json!({
-                        "type": "permission", "id": ask, "action": action, "resource": resource,
-                        "pattern": pattern,
-                        "ask": format!("Allow {action} on {pattern}?"), "state": "pending"
-                    });
-                    for key in [
-                        "requesting",
-                        "need",
-                        "pattern",
-                        "consequence",
-                        "source_layers",
-                        "winning_rule",
-                        "considered_rules",
-                        "default",
-                        "decision",
-                        "options",
-                    ] {
-                        if let Some(value) = data.get(key) {
-                            block[key] = value.clone();
-                        }
-                    }
-                    session.transcript.push(block);
-                    session.status = String::from("permission");
-                }
-                "permission.answered" => {
-                    let ask = data.get("ask").and_then(Value::as_str).unwrap_or("");
-                    // An answer is not a transcript result: drop the pending
-                    // prompt instead of leaving an approved or denied block
-                    // behind for every call.
-                    session.transcript.retain(|block| {
-                        !(block.get("type") == Some(&json!("permission"))
-                            && block.get("id") == Some(&json!(ask)))
-                    });
-                    if session.status == "permission" {
-                        session.status = String::from("streaming");
-                    }
-                }
                 "ask.asked" => {
                     let question = data
                         .get("question")
@@ -2993,65 +2935,6 @@ impl DaemonRuntime {
                     if let Some(active) = ui.sessions.get_mut(&active_key) {
                         active.status = String::from("streaming");
                     }
-                }
-                Ok(self.commit())
-            }
-            "permission_answer" => {
-                let permission = action
-                    .get("permission")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let decision = action.get("decision").and_then(Value::as_str).unwrap_or("");
-                if !["approve", "once", "session", "workspace", "global", "deny"]
-                    .contains(&decision)
-                {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "decision must be once, session, workspace, global or deny",
-                    ));
-                }
-                let action_kind = {
-                    let ui = lock(&self.state);
-                    ui.sessions.get(&ui.active).and_then(|session| {
-                        session.transcript.iter().find_map(|block| {
-                            if block.get("type") == Some(&json!("permission"))
-                                && block.get("id") == Some(&json!(permission))
-                            {
-                                block
-                                    .get("action")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                };
-                if action_kind.as_deref() == Some("operator.ask") {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "an operator question is answered with ask_answer, not permission_answer",
-                    ));
-                }
-                let answer = match decision {
-                    "approve" | "once" => PermissionAnswer::AllowOnce,
-                    "session" => PermissionAnswer::AllowSession,
-                    "workspace" => PermissionAnswer::AllowWorkspace,
-                    "global" => PermissionAnswer::AllowGlobal,
-                    _ => PermissionAnswer::Deny,
-                };
-                let result: AnswerResult = self.call(
-                    Method::PermissionsAnswer,
-                    &PermissionsAnswer {
-                        ask: permission.to_owned(),
-                        answer,
-                    },
-                )?;
-                if !result.accepted {
-                    return Err(ActionError::new(
-                        "already_answered",
-                        "that permission request was already answered or expired",
-                    ));
                 }
                 Ok(self.commit())
             }

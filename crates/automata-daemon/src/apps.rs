@@ -46,7 +46,7 @@ use automata_app::browser::session::BrowserSession;
 use automata_app::desktop::{Bus, DesktopAdapter, NoBus};
 use automata_config::{ConfigError, Layers, resolve};
 use automata_core::WORKSPACE_MARKER;
-use automata_permissions::{Broker, Consumed, Decision};
+use automata_permissions::{Broker, Decision};
 use automata_proto::Refusal;
 use automata_proto::app::{
     AppAct, AppActed, AppDescribed, AppInspect, AppListResult, AppObserve, AppObserved,
@@ -285,14 +285,7 @@ impl Gate for AppHost {
         for policy in policies {
             broker = broker.with_policy(policy);
         }
-        let explanation = broker.check(
-            CONTROL_ACTION,
-            target,
-            self.clock.now_ms(),
-            // No grant is installed: `permissions.answer` is refused today, so
-            // the used set is empty rather than guessed.
-            &Consumed::none(),
-        );
+        let explanation = broker.check(CONTROL_ACTION, target);
         // The reason is the broker's own: its summary, and the sentence that
         // explains a decision no rule made. A denial that re-worded either would
         // be a second explanation of one decision, and the `capability-security`
@@ -303,10 +296,7 @@ impl Gate for AppHost {
         );
         match explanation.decision() {
             Decision::Allow => Ok(()),
-            // An `ask` inside a protocol call has no operator attached to answer
-            // it, so it is a denial and the refusal says why. That is the same
-            // rule as `a_headless_ask_is_a_denial`: silence is never a yes.
-            Decision::Ask | Decision::Deny => Err(Denial::new(target, reason)),
+            Decision::Deny => Err(Denial::new(target, reason)),
         }
     }
 }
@@ -469,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_mode_of_ask_does_not_allow_a_target_either() -> Result<(), Box<dyn std::error::Error>> {
-        // `mode = "ask"` writes one `any` rule per action, and an ask inside a
+        // `mode = "allow"` writes one `any` rule per action, and a denial inside a
         // protocol call has nobody attached to answer it. The decision stays a
         // denial: silence is never a yes.
         let (_directory, root, layers) =

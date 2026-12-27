@@ -99,7 +99,7 @@ use automata_orchestrator::workflow::{
     Executor, NodeId, RunIdentity, RunReport, RunTrace, Step, Workflow, WorkflowVocabulary,
 };
 use automata_permissions::{
-    Action, Authority, Broker, Consumed, Decision as PermissionDecision, Request, Resource, Shape,
+    Action, Authority, Broker, Decision as PermissionDecision, Request, Resource, Shape,
 };
 use automata_plan::SkillRef;
 use automata_proto::app::{
@@ -112,27 +112,26 @@ use automata_proto::event::{CELL_ORIGIN, DAEMON_ORIGIN, EventEnvelope, ORIGIN, P
 use automata_proto::method::{
     AddonsDoctor, AddonsDoctorResult, AddonsInstall, AddonsInstallResult, AddonsList,
     AddonsListResult, AddonsRemove, AddonsRemoveResult, AgentCard, AgentCardView, AgentOption,
-    AgentSpend, AnswerResult, AskAnswerParams, AskAnswerResult, AttachmentView, BoardProblem,
-    BoardStatus, BoardStatusGet, BudgetGet, BudgetReport, CancelResult, ConfigCheckReport,
-    ConfigExplain, ConfigExplanation, ConfigLayer, ConfigSet, ConfigSetResult, ConfigSetting,
-    ConfigValue, ContextView, CredentialList, CredentialListResult, CredentialRemove,
-    CredentialRemoveResult, CredentialSet, CredentialSetResult, Decision as ProtocolDecision,
-    DiagnosticsQuery, DoctorCheck, DoctorReport, Finish, FinishResult, GoalView, GraphFilters,
-    GraphNode, GraphOverview, GraphRebuild, GraphRebuildResult, GraphView, Improve, ImproveResult,
+    AgentSpend, AskAnswerParams, AskAnswerResult, AttachmentView, BoardProblem, BoardStatus,
+    BoardStatusGet, BudgetGet, BudgetReport, CancelResult, ConfigCheckReport, ConfigExplain,
+    ConfigExplanation, ConfigLayer, ConfigSet, ConfigSetResult, ConfigSetting, ConfigValue,
+    ContextView, CredentialList, CredentialListResult, CredentialRemove, CredentialRemoveResult,
+    CredentialSet, CredentialSetResult, Decision as ProtocolDecision, DiagnosticsQuery,
+    DoctorCheck, DoctorReport, Finish, FinishResult, GoalView, GraphFilters, GraphNode,
+    GraphOverview, GraphRebuild, GraphRebuildResult, GraphView, Improve, ImproveResult,
     KernelStatusGet, KernelStatusView, ModelOption, ModelSpend, ModelsExplain, ModelsExplainResult,
-    Money, PermissionAnswer, PermissionExplanation, PermissionsAnswer, PermissionsExplain,
-    PlanEdit, PlanEditResult, PoolView, PromptAccepted, ProviderView, QueueItemView,
-    RecordCheckRow, RecordsReport, RejectedCandidate, Replay, ReplayResult, RouteView,
-    SessionAgent, SessionAgentView, SessionAttachment, SessionAttachmentView, SessionCancel,
-    SessionCreate, SessionCreated, SessionEffort, SessionEffortView, SessionGoal, SessionGoalView,
-    SessionList, SessionListResult, SessionModel, SessionModelView, SessionPause, SessionPauseView,
-    SessionPrompt, SessionQuestion, SessionQuestionResult, SessionQueue, SessionQueueView,
-    SessionRepl, SessionResume, SessionResumed, SessionRewind, SessionRewindView, SessionSummary,
-    SessionWorkflow, SkillsInstall, SkillsInstallResult, SkillsRemove, SkillsRemoveResult,
-    SkillsValidate, SkillsValidateResult, Symbols, SymbolsResult, Tests, TestsResult, TotalsView,
-    TrustAnswer, TrustArtifactView, TrustRequestView, TrustRestriction, TrustState, TurnSpend,
-    VaultReport, VaultReportResult, WorkflowAccepted, WorkflowGraph, WorkflowGraphView,
-    WorkspaceTrustRequest,
+    Money, PermissionExplanation, PermissionsExplain, PlanEdit, PlanEditResult, PoolView,
+    PromptAccepted, ProviderView, QueueItemView, RecordCheckRow, RecordsReport, RejectedCandidate,
+    Replay, ReplayResult, RouteView, SessionAgent, SessionAgentView, SessionAttachment,
+    SessionAttachmentView, SessionCancel, SessionCreate, SessionCreated, SessionEffort,
+    SessionEffortView, SessionGoal, SessionGoalView, SessionList, SessionListResult, SessionModel,
+    SessionModelView, SessionPause, SessionPauseView, SessionPrompt, SessionQuestion,
+    SessionQuestionResult, SessionQueue, SessionQueueView, SessionRepl, SessionResume,
+    SessionResumed, SessionRewind, SessionRewindView, SessionSummary, SessionWorkflow,
+    SkillsInstall, SkillsInstallResult, SkillsRemove, SkillsRemoveResult, SkillsValidate,
+    SkillsValidateResult, Symbols, SymbolsResult, Tests, TestsResult, TotalsView, TrustAnswer,
+    TrustArtifactView, TrustRequestView, TrustRestriction, TrustState, TurnSpend, VaultReport,
+    VaultReportResult, WorkflowAccepted, WorkflowGraph, WorkflowGraphView, WorkspaceTrustRequest,
 };
 use automata_proto::serde_json::{self, Value};
 use automata_proto::server::{Backend, CallContext, Publisher};
@@ -147,7 +146,7 @@ use automata_skills::{
     Activations, Catalog, Layers as SkillLayers, OverlaySpec, PermissionSet, PreparedOverlays,
     ReservedNamespaces, Task, Trigger, resources,
 };
-use automata_tools::fs::{PermissionAsker, PermissionOutcome, Workspace, skill_spec};
+use automata_tools::fs::{Workspace, skill_spec};
 
 use crate::ask::{
     ASK_ANSWERED, ASK_ASKED, AnswerSource as AskAnswerSource, AskError, AskHandle, AskHub,
@@ -156,7 +155,6 @@ use crate::ask::{
 
 use crate::event_log::{DurablePublisher, SessionEventLogs};
 use crate::generation::{GenerationManager, ProviderLease, ReloadReport};
-use crate::permission_ask::{PermissionHub, WaitOutcome};
 
 use crate::groups::{
     CallStrategy, Cut, Flush, FlushRecord, GroupBook, Milestone, StrategyError, Terminal,
@@ -592,6 +590,15 @@ impl PythonKernelLauncher {
         // have pointed somewhere: the skill overlay and the profile's state
         // grant use this path.
         let session_state = out.session().path().to_path_buf();
+        out.session().create_dir("tmp").map_err(|error| {
+            LaunchError::new(
+                ErrorCode::KernelNotRunning,
+                format!(
+                    "the session temp under {}: {error}",
+                    session_state.display()
+                ),
+            )
+        })?;
         Ok((out, session_state))
     }
 
@@ -645,7 +652,17 @@ impl PythonKernelLauncher {
         // table the broker cannot read must refuse the launch, not leave an
         // interpreter running with no policy behind it. Its bridge is also the
         // native namespace list a skill name may not take.
-        let mut workspace = self.workspace()?;
+        let session_tmp = session_state.join("tmp");
+        std::fs::create_dir_all(&session_tmp).map_err(|error| {
+            LaunchError::new(
+                ErrorCode::KernelNotRunning,
+                format!("the session temp {}: {error}", session_tmp.display()),
+            )
+        })?;
+        let mut workspace = self
+            .workspace()?
+            .with_session_temp(&session_tmp)
+            .map_err(|refusal| LaunchError::new(ErrorCode::PathInvalid, refusal.to_string()))?;
         if let Some(catalog) = &catalog {
             for skill in catalog.list() {
                 workspace = workspace
@@ -713,6 +730,7 @@ impl PythonKernelLauncher {
             .collect();
         let mut read_roots: Vec<&Path> = self.runtime.iter().map(PathBuf::as_path).collect();
         read_roots.extend(tool_roots.iter().map(PathBuf::as_path));
+        read_roots.extend(workspace.read_roots().iter().map(PathBuf::as_path));
         if let Some(skills) = &skills {
             read_roots.push(skills.root());
         }
@@ -808,6 +826,15 @@ impl PythonKernelLauncher {
             "AUTOMATA_SESSION_DIR".into(),
             environment.session_state.display().to_string().into(),
         ));
+        spec.env_set.push((
+            "AUTOMATA_SESSION_TMP".into(),
+            environment
+                .session_state
+                .join("tmp")
+                .display()
+                .to_string()
+                .into(),
+        ));
         // A Python terminal runs under its own sandbox profile: no workspace
         // grant, no network route and a seccomp process lock. The kernel only
         // needs the launcher path and the profile argv; the worker itself
@@ -822,8 +849,15 @@ impl PythonKernelLauncher {
                         std::fs::write(&rpc, b"")
                             .map_err(|error| format!("terminal rpc placeholder: {error}"))?;
                     }
-                    let read_roots: Vec<PathBuf> = pythonpath.clone();
-                    let mut rw_roots: Vec<PathBuf> = Vec::new();
+                    let mut read_roots: Vec<PathBuf> = pythonpath.clone();
+                    read_roots.extend(
+                        automata_tools::fs::Workspace::open(&self.root)
+                            .map_err(|error| error.to_string())?
+                            .read_roots()
+                            .iter()
+                            .cloned(),
+                    );
+                    let mut rw_roots: Vec<PathBuf> = vec![environment.session_state.join("tmp")];
                     if let Some(audit) = environment.audit
                         && let Some(directory) = audit.parent()
                     {
@@ -1432,7 +1466,7 @@ fn holds_class_wide(workspace: &Workspace, action: Action) -> bool {
                 continue;
             }
             match rule.decision() {
-                PermissionDecision::Ask | PermissionDecision::Deny => return false,
+                PermissionDecision::Deny => return false,
                 PermissionDecision::Allow if rule.pattern().shape() == Shape::Any => {
                     allows_any = true;
                 }
@@ -2479,8 +2513,6 @@ pub struct Registry {
     asks: Arc<AskHub>,
     /// What a run does with an ask: wait, refuse headless, or apply `--answer`.
     ask_policy: AskPolicy,
-    /// The interactive capability-permission asks, when the daemon serves one.
-    permission_hub: Option<Arc<PermissionHub>>,
     /// Durable per-session event logs; disabled unless the serve path enables it.
     event_log: Arc<SessionEventLogs>,
     /// Durable prompt queues per session, opened lazily.
@@ -2875,7 +2907,6 @@ impl Registry {
             questions: Arc::new(crate::workflow_host::Questions::new()),
             asks: Arc::new(AskHub::new()),
             ask_policy: AskPolicy::Wait,
-            permission_hub: None,
             event_log: Arc::new(SessionEventLogs::default()),
             queues: Mutex::new(BTreeMap::new()),
             queue_claims: Mutex::new(BTreeMap::new()),
@@ -3102,13 +3133,6 @@ impl Registry {
     #[must_use]
     pub fn with_asks(mut self, asks: Arc<AskHub>) -> Self {
         self.asks = asks;
-        self
-    }
-
-    /// The same registry answering capability `ask` decisions from clients.
-    #[must_use]
-    pub fn with_permission_hub(mut self, hub: Arc<PermissionHub>) -> Self {
-        self.permission_hub = Some(hub);
         self
     }
 
@@ -3886,14 +3910,14 @@ fn usd_per_token_to_micros_per_million(value: &Value) -> Option<u64> {
     if raw.is_empty() {
         return None;
     }
-    let (mantissa, exponent) = match raw.split_once(|ch: char| ch == 'e' || ch == 'E') {
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (raw.as_str(), 0),
     };
-    let (negative, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
-    };
+    let (negative, mantissa) = mantissa.strip_prefix('-').map_or_else(
+        || (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+        |rest| (true, rest),
+    );
     if negative {
         return None;
     }
@@ -4964,7 +4988,6 @@ impl Backend for Registry {
             event_log: Arc::clone(&self.event_log),
             asks: Arc::clone(&self.asks),
             ask_policy: self.ask_policy.clone(),
-            permission_hub: self.permission_hub.clone(),
             layers: self.layers.clone(),
             allow_ask,
             round_queue,
@@ -5524,7 +5547,6 @@ impl Backend for Registry {
         let started = self.clock.now();
         let code = params.code;
         let rerun_of = params.rerun_of;
-        let permission_hub = self.permission_hub.clone();
         let layers = self.layers.clone();
         let gate_cancel = cancel.clone();
         if let Err(error) = thread::Builder::new()
@@ -5546,7 +5568,6 @@ impl Backend for Registry {
                     run,
                     asks: Arc::clone(&asks),
                     ask_policy,
-                    permission_hub,
                     layers,
                     allow_ask: true,
                     cancel: gate_cancel,
@@ -6218,9 +6239,6 @@ impl Backend for Registry {
         // An ask is blocked on the same kind of condition variable: a cancel
         // wakes it so it records the cancel instead of waiting out the class.
         self.asks.wake();
-        if let Some(hub) = &self.permission_hub {
-            hub.wake();
-        }
         let kernel_handle = lock(&kernel);
         if let Some(handle) = kernel_handle.as_ref() {
             // A failed frame write means the runtime is already gone; the
@@ -7441,57 +7459,6 @@ impl Backend for Registry {
         self.host()?.wait_for(&params)
     }
 
-    fn permissions_answer(
-        &self,
-        _ctx: &CallContext<'_>,
-        params: PermissionsAnswer,
-    ) -> Result<AnswerResult, Refusal> {
-        let Some(hub) = &self.permission_hub else {
-            return Ok(AnswerResult { accepted: false });
-        };
-        if matches!(
-            params.answer,
-            PermissionAnswer::AllowWorkspace | PermissionAnswer::AllowGlobal
-        ) {
-            let Some(pending) = hub.pending(&params.ask) else {
-                return Ok(AnswerResult { accepted: false });
-            };
-            let entry = format!("{}:{}", pending.action.as_str(), pending.pattern());
-            let writer = match params.answer {
-                PermissionAnswer::AllowWorkspace => self.writer(),
-                PermissionAnswer::AllowGlobal => self
-                    .layers
-                    .global_dir()
-                    .map(|directory| {
-                        Writer::in_directory(directory, automata_config::Layer::Global)
-                    })
-                    .or_else(Writer::global)
-                    .ok_or_else(|| {
-                        Refusal::invalid_request(
-                            "no global configuration directory is known: set HOME or \
-                             AUTOMATA_HOME before accepting a global permission",
-                        )
-                    })?,
-                PermissionAnswer::AllowOnce
-                | PermissionAnswer::AllowSession
-                | PermissionAnswer::Deny => self.writer(),
-            };
-            let _guard = lock(&self.writes);
-            let _ = writer
-                .append_permission_allow(&entry)
-                .map_err(|error| write_refusal(&error))?;
-            if let Some(cache) = &self.config_cache
-                && let Ok(resolved) = resolve(&self.layers)
-            {
-                *cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved);
-            }
-        }
-        let accepted = hub.answer(&params.ask, params.answer, self.clock.now().as_millis());
-        Ok(AnswerResult { accepted })
-    }
-
     fn permissions_explain(
         &self,
         _ctx: &CallContext<'_>,
@@ -7513,16 +7480,7 @@ impl Backend for Registry {
         for policy in policies {
             broker = broker.with_policy(policy);
         }
-        // No grant is spent here: `permissions.answer` is not answered by the
-        // daemon yet, so the used set is empty rather than guessed. The instant
-        // is the daemon's clock because a grant expires against it; with no
-        // grant in force it is only the call's context.
-        let explanation = broker.check(
-            &params.action,
-            &params.resource,
-            self.clock.now().as_millis(),
-            &Consumed::none(),
-        );
+        let explanation = broker.check(&params.action, &params.resource);
         Ok(PermissionExplanation {
             decision: protocol_decision(explanation.decision()),
             rule: explanation
@@ -7556,7 +7514,6 @@ impl Backend for Registry {
 fn protocol_decision(decision: PermissionDecision) -> ProtocolDecision {
     match decision {
         PermissionDecision::Allow => ProtocolDecision::Allow,
-        PermissionDecision::Ask => ProtocolDecision::Ask,
         PermissionDecision::Deny => ProtocolDecision::Deny,
     }
 }
@@ -7805,7 +7762,7 @@ impl RunEvents {
                 "call": at.call,
                 "attempt": at.attempt,
                 "elapsed_ms": elapsed,
-                "seconds": elapsed as f64 / 1000.0,
+                "seconds": std::time::Duration::from_millis(elapsed).as_secs_f64(),
             }),
         );
     }
@@ -8722,9 +8679,7 @@ struct RunInput {
     asks: Arc<AskHub>,
     /// What this run does with an ask.
     ask_policy: AskPolicy,
-    /// The capability-permission ask hub, when the daemon serves one.
-    permission_hub: Option<Arc<PermissionHub>>,
-    /// The config layers used to describe a permission prompt's provenance.
+    /// The config layers the daemon resolved for this run.
     layers: Layers,
     /// Whether the run's role may put a blocking question to the operator.
     allow_ask: bool,
@@ -8759,14 +8714,12 @@ struct RunTooling {
     /// The operator ask log, and what this run does with an ask.
     asks: Arc<AskHub>,
     ask_policy: AskPolicy,
-    /// The capability-permission ask hub, when the daemon serves one.
-    permission_hub: Option<Arc<PermissionHub>>,
-    /// The config layers used to describe a permission prompt's provenance.
-    layers: Layers,
     /// Whether the run's role may put a blocking question to the operator.
     allow_ask: bool,
-    /// The run's cancel token, checked while a permission ask waits.
+    /// The run's cancel token.
     cancel: Cancel,
+    /// The config layers the daemon resolved for this run.
+    layers: Layers,
     /// Durable queue for `next_round` prompts delivered inside this run.
     round_queue: Option<Arc<crate::prompt_queue::PromptQueue>>,
     /// The session's pause and explicit-stop control.
@@ -9346,7 +9299,6 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
             run: input.run,
             asks: Arc::clone(&input.asks),
             ask_policy: input.ask_policy.clone(),
-            permission_hub: input.permission_hub.clone(),
             layers: input.layers.clone(),
             allow_ask: input.allow_ask,
             cancel: input.cancel.clone(),
@@ -10372,185 +10324,6 @@ struct RunClock {
     wall_clock: Millis,
 }
 
-/// The daemon-side permission asker attached to each run's workspace.
-struct DaemonPermissionAsker {
-    hub: Arc<PermissionHub>,
-    events: RunEvents,
-    session: SessionId,
-    run: RunId,
-    cancel: Cancel,
-    layers: Layers,
-}
-
-fn permission_requesting(action: &str) -> &'static str {
-    match action.split('.').next().unwrap_or("") {
-        "fs" => "filesystem capability",
-        "process" | "shell" => "process capability",
-        "net" | "http" => "network capability",
-        "git" => "git capability",
-        "mcp" => "MCP server tool",
-        "skill" => "skill tool",
-        "provider" => "provider tool",
-        "plugin" => "plugin tool",
-        "kernel" => "kernel capability",
-        "secrets" => "secret broker",
-        "vault" | "knowledge" | "research" | "plan" | "tasks" | "agents" | "budget" | "gates"
-        | "models" | "addons" => "harness capability",
-        _ => "capability",
-    }
-}
-
-fn permission_consequence(action: &str) -> &'static str {
-    match action.split('.').next().unwrap_or("") {
-        "fs" => "reads or changes files inside the workspace boundary",
-        "process" | "shell" => "runs a process under the sandbox profile",
-        "net" | "http" => "makes an outbound network request to an allowed host",
-        "git" => "runs a git operation on the workspace repository",
-        "mcp" => "calls an MCP server declared by a configuration layer",
-        "skill" => "invokes a skill tool",
-        "provider" => "calls a provider-defined tool",
-        "plugin" => "calls a plugin tool",
-        "secrets" => "reads or changes the credential store",
-        _ => "performs a harness capability",
-    }
-}
-
-fn permission_prompt_details(
-    layers: &Layers,
-    action_name: &str,
-    resource: &str,
-    pattern: &str,
-) -> serde_json::Map<String, Value> {
-    let mut details = serde_json::Map::new();
-    details.insert(
-        String::from("requesting"),
-        Value::String(permission_requesting(action_name).to_owned()),
-    );
-    details.insert(
-        String::from("need"),
-        Value::String(format!("{action_name} {resource}")),
-    );
-    details.insert(String::from("pattern"), Value::String(pattern.to_owned()));
-    details.insert(
-        String::from("consequence"),
-        Value::String(permission_consequence(action_name).to_owned()),
-    );
-    if let Ok(resolved) = resolve(layers) {
-        details.insert(
-            String::from("source_layers"),
-            Value::Array(
-                resolved
-                    .permission_layers()
-                    .iter()
-                    .filter(|layer| layer.origin != Origin::Builtin)
-                    .map(|layer| Value::String(layer.origin.to_string()))
-                    .collect(),
-            ),
-        );
-        if let Some(root) = layers.workspace_dir().and_then(std::path::Path::parent)
-            && let Ok(policies) = automata_config::policies(&resolved, layers)
-            && let Ok(broker) = Broker::new(root)
-        {
-            let broker = policies.into_iter().fold(broker, Broker::with_policy);
-            let explanation = broker.check(action_name, resource, 0, &Consumed::none());
-            details.insert(
-                String::from("decision"),
-                Value::String(format!("{:?}", explanation.decision()).to_lowercase()),
-            );
-            if let Some(winner) = explanation.winner() {
-                details.insert(
-                    String::from("winning_rule"),
-                    Value::String(winner.to_string()),
-                );
-            }
-            details.insert(
-                String::from("considered_rules"),
-                Value::Array(
-                    explanation
-                        .alternatives()
-                        .iter()
-                        .map(|rule| Value::String(rule.to_string()))
-                        .collect(),
-                ),
-            );
-            if let Some(default) = explanation.default_decision() {
-                details.insert(
-                    String::from("default"),
-                    Value::String(format!("{default:?}").to_lowercase()),
-                );
-            }
-        }
-    }
-    details
-}
-
-impl PermissionAsker for DaemonPermissionAsker {
-    fn ask(&self, action: &str, resource: &str, request: &Request) -> PermissionOutcome {
-        let now = self.events.clock.now().as_millis();
-        if self.hub.grant_for(self.session, request, now).is_some() {
-            return PermissionOutcome::Session;
-        }
-        let pattern = request.resource().permission_pattern();
-        let ask = self.hub.open(
-            self.session,
-            request.action(),
-            request.resource().clone(),
-            120_000,
-        );
-        let mut asked = serde_json::json!({
-            "ask": ask,
-            "run": self.run.to_string(),
-            "action": action,
-            "resource": resource,
-            "options": ["once", "session", "workspace", "global", "deny"],
-        });
-        if let Some(object) = asked.as_object_mut() {
-            for (key, value) in permission_prompt_details(&self.layers, action, resource, &pattern)
-            {
-                object.insert(key, value);
-            }
-        }
-        self.events.emit("permission.asked", asked);
-        let outcome = self.hub.wait(&ask, &|| self.cancel.is_cancelled());
-        let (allowed, answer) = match &outcome {
-            WaitOutcome::Allowed { answer, .. } => match answer {
-                PermissionAnswer::AllowOnce => (true, "once"),
-                PermissionAnswer::AllowSession => (true, "session"),
-                PermissionAnswer::AllowWorkspace => (true, "workspace"),
-                PermissionAnswer::AllowGlobal => (true, "global"),
-                PermissionAnswer::Deny => (false, "deny"),
-            },
-            WaitOutcome::Deny => (false, "deny"),
-            WaitOutcome::Timeout => (false, "timeout"),
-            WaitOutcome::Cancelled => (false, "cancelled"),
-        };
-        self.events.emit(
-            "permission.answered",
-            serde_json::json!({
-                "ask": ask,
-                "run": self.run.to_string(),
-                "action": action,
-                "resource": resource,
-                "pattern": pattern,
-                "allowed": allowed,
-                "answer": answer,
-            }),
-        );
-        match outcome {
-            WaitOutcome::Allowed { answer, .. } => match answer {
-                PermissionAnswer::AllowOnce => PermissionOutcome::Once,
-                PermissionAnswer::AllowSession
-                | PermissionAnswer::AllowWorkspace
-                | PermissionAnswer::AllowGlobal => PermissionOutcome::Session,
-                PermissionAnswer::Deny => PermissionOutcome::Deny,
-            },
-            WaitOutcome::Deny => PermissionOutcome::Deny,
-            WaitOutcome::Timeout => PermissionOutcome::Timeout,
-            WaitOutcome::Cancelled => PermissionOutcome::Deny,
-        }
-    }
-}
-
 /// The three agent-level tools a session run offers the model.
 ///
 /// Every parameter carries a description: a schema error returns the tool's
@@ -10650,19 +10423,7 @@ impl RunTools {
                 .asks
                 .handle(events.session, tooling.run, tooling.ask_policy.clone());
         let ask_context = (ask_handle.clone(), events.clone(), tooling.allow_ask);
-        let workspace = if let Some(hub) = &tooling.permission_hub {
-            let asker = Arc::new(DaemonPermissionAsker {
-                hub: Arc::clone(hub),
-                events: events.clone(),
-                session: events.session,
-                run: tooling.run,
-                cancel: tooling.cancel.clone(),
-                layers: tooling.layers.clone(),
-            });
-            workspace.clone().with_permission_asker(asker)
-        } else {
-            workspace.clone()
-        };
+        let workspace = workspace.clone();
         let mut bridge = capability_bridge_with(
             &workspace,
             &tooling.skills,
@@ -11480,10 +11241,7 @@ fn mount_repl_mcp(mcp: &automata_tools::mcp::Mcp, workspace: &Workspace) -> Resu
                     workspace.root(),
                 )
                 .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                let mode = if workspace
-                    .broker()
-                    .decide(&request, 0, &automata_permissions::Consumed::none())
-                    .decision()
+                let mode = if workspace.broker().decide(&request).decision()
                     == automata_permissions::Decision::Allow
                 {
                     automata_net::NetworkMode::On
@@ -11547,13 +11305,7 @@ fn capability_bridge_with(
     mount_repl_mcp(&mcp, workspace)?;
     automata_tools::mcp::declare(&mut bridge, &mcp).map_err(|error| error.to_string())?;
     automata_tools::http::declare_workspace(&mut bridge, workspace)?;
-    let permission_asker = workspace.permission_asker();
-    automata_vault_tools::declare_workspace_with_asker(
-        &mut bridge,
-        workspace.root(),
-        workspace.broker(),
-        permission_asker.clone(),
-    )?;
+    automata_vault_tools::declare_workspace(&mut bridge, workspace.root(), workspace.broker())?;
     // `ai.knowledge` is the one declaration set `automata-knowledge` owns, composed
     // here exactly as the generated stub and its drift test compose it
     // (`automata_bridge::capabilities::stub_bridge`): the daemon is the production
@@ -11566,9 +11318,6 @@ fn capability_bridge_with(
         .map_err(|error| error.to_string())?;
     for policy in workspace.broker().policies() {
         knowledge = knowledge.with_policy(policy.clone());
-    }
-    if let Some(asker) = permission_asker {
-        knowledge = knowledge.with_permission_asker(asker);
     }
     automata_knowledge::tools::declare(&mut bridge, &knowledge)
         .map_err(|error| error.to_string())?;
@@ -12041,8 +11790,22 @@ fn agents_spawn_handler(ctx: AgentCapabilityContext) -> NativeHandler {
                 "sub{}",
                 &child_string[child_string.len().saturating_sub(9)..]
             );
-            let task_owned = task.to_owned();
             let role_owned = role.to_owned();
+            let role_brief = match role {
+                "reviewer" => {
+                    "You are a read-only reviewer subagent. Inspect the requested code or change, report findings with file:line references and severity, and never edit files."
+                }
+                "researcher" => {
+                    "You are a read-only researcher subagent. Research the requested question, cite sources, and report findings without editing files."
+                }
+                "plan" => {
+                    "You are a planning subagent. Inspect the workspace, produce a concise plan with risks and acceptance checks, and do not edit files."
+                }
+                _ => {
+                    "You are an implementation subagent. Make the requested change in the workspace, verify it with available checks, and report the result."
+                }
+            };
+            let task_owned = format!("{role_brief}\n\n{task}");
             let model_owned = model.clone();
             let parent_session = ctx.events.session;
             {
@@ -12093,9 +11856,9 @@ fn agents_spawn_handler(ctx: AgentCapabilityContext) -> NativeHandler {
                 String::from("--session"),
                 short.clone(),
                 String::from("--turns"),
-                String::from("12"),
+                String::from("24"),
                 String::from("--max-time"),
-                String::from("300000"),
+                String::from("1800000"),
             ];
             if let Some(provider) = &ctx.provider
                 && !provider.is_empty()
@@ -12741,39 +12504,9 @@ fn authorize_activation(
             "",
         )
     })?;
-    let explanation = workspace
-        .broker()
-        .decide(&request, workspace.at_ms(), &Consumed::none());
-    let decision = explanation.decision();
-    let ask = || {
-        ErrorEnvelope::new(
-            BridgeErrorCode::PermissionAskTimeout,
-            format!(
-                "`{verb}` for `{skill}` needs a person and this host has no client; \
-                 the ask settles to a denial"
-            ),
-            serde_json::json!({"skill": skill, "verb": verb, "decision": "ask"}),
-            "",
-        )
-    };
-    if decision == PermissionDecision::Ask
-        && let Some(asker) = workspace.permission_asker()
-    {
-        return match asker.ask(Action::SkillCall.as_str(), skill, &request) {
-            PermissionOutcome::Once | PermissionOutcome::Session => Ok(()),
-            PermissionOutcome::Deny => Err(ErrorEnvelope::new(
-                BridgeErrorCode::PermissionDenied,
-                format!("`{verb}` for `{skill}` was denied by the operator"),
-                serde_json::json!({"skill": skill, "verb": verb, "decision": "deny"}),
-                "",
-            )),
-            PermissionOutcome::Timeout => Err(ask()),
-        };
-    }
-    match explanation.settled(false) {
+    let explanation = workspace.broker().decide(&request);
+    match explanation.decision() {
         PermissionDecision::Allow => Ok(()),
-        PermissionDecision::Ask => Err(ask()),
-        PermissionDecision::Deny if decision == PermissionDecision::Ask => Err(ask()),
         PermissionDecision::Deny => Err(ErrorEnvelope::new(
             BridgeErrorCode::PermissionDenied,
             format!("`{verb}` for `{skill}` is denied by the policy"),
@@ -13031,6 +12764,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Remove each session's temp folder when the daemon closes.
+///
+/// The temp folder lives under `<state_dir>/sessions/<id>/tmp`; the session log
+/// and artifacts are the session's own and are not removed here. A daemon that
+/// shuts down is the end of the sessions it served, so their scratch space goes
+/// with it.
+impl Drop for Registry {
+    fn drop(&mut self) {
+        let sessions: Vec<SessionId> = lock(&self.sessions).keys().copied().collect();
+        for session in sessions {
+            let directory = self
+                .root
+                .join(WORKSPACE_MARKER)
+                .join("sessions")
+                .join(session.to_string())
+                .join("tmp");
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 }
 
@@ -15002,19 +14756,15 @@ refused";
         Ok(())
     }
 
-    /// A `skill.call` policy row that denies or asks reaches the activation
-    /// verbs, and neither changes the active set.
+    /// A `skill.call` policy row that denies reaches the activation verbs and
+    /// changes nothing.
     ///
-    /// The allow and unknown cases are above; these are the other two branches
-    /// of `authorize_activation`, and they are the ones a headless host takes
-    /// by default. An ask has no client to answer it, so it settles to a
-    /// denial - never to an allow the policy did not give.
+    /// The allow and unknown cases are above; this is the refusal branch of
+    /// `authorize_activation`.
     #[test]
     fn activation_a_denied_or_asked_skill_call_changes_nothing() -> Result<(), Box<dyn Error>> {
-        for (decision, code, word) in [
-            (Decision::Deny, BridgeErrorCode::PermissionDenied, "deny"),
-            (Decision::Ask, BridgeErrorCode::PermissionAskTimeout, "ask"),
-        ] {
+        for (decision, code, word) in [(Decision::Deny, BridgeErrorCode::PermissionDenied, "deny")]
+        {
             let directory = scratch("activation-policy")?;
             let skills = directory.join("skills");
             write_activation_skill(&skills, "alpha", "manual", &[], "ALPHA BODY")?;
@@ -15444,6 +15194,7 @@ refused";
             .join("sessions")
             .join(created.session.to_string());
         fs::create_dir_all(session_dir.join("out"))?;
+        fs::create_dir_all(session_dir.join("tmp"))?;
         // The run lock and `out/` are opened in place, so they exist before the
         // mode changes and need no write bit on the directory. Four older logs
         // mean the sweep has one to remove and cannot.
@@ -17239,7 +16990,6 @@ refused";
             event_log: Arc::new(SessionEventLogs::new(PathBuf::new())),
             asks: Arc::new(AskHub::new()),
             ask_policy: AskPolicy::Wait,
-            permission_hub: None,
             layers: Layers::new(),
             allow_ask: true,
             round_queue: None,
@@ -22654,79 +22404,6 @@ handle.tail()"#,
     }
 
     #[test]
-    fn accepting_a_permission_writes_the_glob_to_the_selected_layer() -> Result<(), Box<dyn Error>>
-    {
-        let directory = scratch("permission-answer-layers")?;
-        let root = directory.join("workspace");
-        fs::create_dir_all(root.join(WORKSPACE_MARKER))?;
-        fs::create_dir_all(root.join("docs/design"))?;
-        let global = directory.join("global");
-        fs::create_dir_all(&global)?;
-        let layers = Layers::new()
-            .with_workspace(root.join(WORKSPACE_MARKER))
-            .with_global(&global);
-        let hub = Arc::new(PermissionHub::new());
-        let registry = Registry::with_layers(Arc::new(NoKernels), &root, layers.clone())
-            .with_permission_hub(Arc::clone(&hub));
-        let ctx = CallContext {
-            events: Arc::new(RefusesDisplay::default()),
-            client: None,
-        };
-        let session = SessionId::generate();
-        let request = Request::parse("fs.write", "docs/design/inventory.txt", &root)?;
-        let sibling = Request::parse("fs.write", "docs/design/other.txt", &root)?;
-
-        let ask = hub.open(session, request.action(), request.resource().clone(), 0);
-        let result = registry.permissions_answer(
-            &ctx,
-            PermissionsAnswer {
-                ask,
-                answer: PermissionAnswer::AllowWorkspace,
-            },
-        )?;
-        assert!(result.accepted);
-        let workspace_file = root.join(WORKSPACE_MARKER).join("permissions.toml");
-        let written = fs::read_to_string(&workspace_file)?;
-        assert!(
-            written.contains("fs.write:docs/design/**"),
-            "the workspace layer stores the glob: {written}"
-        );
-        assert!(
-            hub.grant_for(session, &sibling, 0).is_some(),
-            "the current run is covered before its broker reloads"
-        );
-        permission_workspace(&root, &layers)?.write("docs/design/other.txt", "allowed", true)?;
-        assert_eq!(
-            fs::read_to_string(root.join("docs/design/other.txt"))?,
-            "allowed"
-        );
-
-        let global_request = Request::parse("proc.exec", "/usr/bin/cat /tmp/file.txt", &root)?;
-        let ask = hub.open(
-            SessionId::generate(),
-            global_request.action(),
-            global_request.resource().clone(),
-            0,
-        );
-        let result = registry.permissions_answer(
-            &ctx,
-            PermissionsAnswer {
-                ask,
-                answer: PermissionAnswer::AllowGlobal,
-            },
-        )?;
-        assert!(result.accepted);
-        let global_text = fs::read_to_string(global.join("permissions.toml"))?;
-        assert!(
-            global_text.contains("proc.exec:/usr/bin/cat **"),
-            "the global layer stores the glob: {global_text}"
-        );
-
-        cleanup(&directory);
-        Ok(())
-    }
-
-    #[test]
     fn a_layer_that_cannot_resolve_refuses_the_launch_with_config_invalid()
     -> Result<(), Box<dyn Error>> {
         // `config.invalid` had a class, a category, a catalogue row and a docs
@@ -23792,21 +23469,14 @@ handle.tail()"#,
         assert_eq!(card.role, "implementer");
         assert_eq!(card.mode, "both");
         assert_eq!(card.prompt_file, "prompts/implementer.md");
-        assert_eq!(card.prompt_version, 6);
+        assert_eq!(card.prompt_version, 7);
         assert_eq!(card.prompt_hash.len(), 16);
         assert!(card.instructions.contains("You are an implementer"));
         assert!(
             card.instructions
-                .contains("Python terminals are persistent REPL sessions"),
+                .contains("You may read and write the workspace"),
             "{}",
             card.instructions
-        );
-        assert_eq!(
-            card.instructions
-                .matches("Python terminals are persistent REPL sessions")
-                .count(),
-            1,
-            "the shared harness instructions are composed exactly once"
         );
         assert!(
             card.description.starts_with("You are an implementer"),
@@ -27771,7 +27441,7 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
                 key: "permissions.mode".to_owned(),
             },
         )?;
-        assert_eq!(leaf.value, "ask");
+        assert_eq!(leaf.value, "allow");
         assert!(
             leaf.hash.is_some(),
             "a leaf is a value a save would send back, so its answer carries the \

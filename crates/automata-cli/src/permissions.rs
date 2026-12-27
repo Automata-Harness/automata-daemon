@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use automata_config::{Layers, Origin, Resolved};
-use automata_permissions::{Broker, Consumed, Decision, Explanation, Scope};
+use automata_permissions::{Broker, Decision, Explanation, Scope};
 
 use crate::output;
 
@@ -189,8 +189,6 @@ pub struct LayerLine {
     pub mode: Option<String>,
     /// The declared allow entries.
     pub allow: Vec<String>,
-    /// The declared ask entries.
-    pub ask: Vec<String>,
     /// The declared deny entries.
     pub deny: Vec<String>,
 }
@@ -213,12 +211,7 @@ pub fn explain(invocation: &Invocation) -> Result<Report, String> {
         Broker::new(&invocation.root).map_err(|error| error.to_string())?,
         Broker::with_policy,
     );
-    let explanation = broker.check(
-        &invocation.action,
-        &invocation.resource,
-        0,
-        &Consumed::none(),
-    );
+    let explanation = broker.check(&invocation.action, &invocation.resource);
     Ok(report(invocation, &resolved, &layers, &explanation))
 }
 
@@ -240,7 +233,6 @@ fn report(
                 .mode
                 .map(|mode| format!("{mode:?}").to_lowercase()),
             allow: layer.permissions.allow.clone().unwrap_or_default(),
-            ask: layer.permissions.ask.clone().unwrap_or_default(),
             deny: layer.permissions.deny.clone().unwrap_or_default(),
         })
         .collect();
@@ -333,12 +325,11 @@ pub fn render(report: &Report) -> String {
         for layer in &report.layers {
             let _ = writeln!(
                 out,
-                "layer      {} [{}] mode={} allow=[{}] ask=[{}] deny=[{}]",
+                "layer      {} [{}] mode={} allow=[{}] deny=[{}]",
                 layer.origin,
                 layer.scope,
                 layer.mode.as_deref().unwrap_or("unset"),
                 layer.allow.join(", "),
-                layer.ask.join(", "),
                 layer.deny.join(", ")
             );
         }
@@ -369,7 +360,6 @@ pub fn render_json(report: &Report) -> Result<String, serde_json::Error> {
             "scope": layer.scope,
             "mode": layer.mode,
             "allow": layer.allow,
-            "ask": layer.ask,
             "deny": layer.deny,
         })).collect::<Vec<_>>(),
     });
@@ -432,7 +422,7 @@ mod tests {
         std::fs::create_dir_all(&layer)?;
         std::fs::write(
             layer.join("permissions.toml"),
-            "schema_version = 1\n\n[permissions]\nmode = \"ask\"\nallow = [\"fs.write:**\"]\ndeny = [\"fs.write:.git/**\"]\n",
+            "schema_version = 1\n\n[permissions]\nmode = \"allow\"\nallow = [\"fs.write:**\"]\ndeny = [\"fs.write:.git/**\"]\n",
         )?;
         let invocation = Invocation {
             action: String::from("fs.write"),
@@ -457,8 +447,7 @@ mod tests {
             report
                 .considered
                 .iter()
-                .any(|candidate| candidate.contains("fs.write allow")
-                    || candidate.contains("fs.write ask")),
+                .any(|candidate| candidate.contains("fs.write allow")),
             "considered rules must name the allow/ask beaten by the meet: {:?}",
             report.considered
         );

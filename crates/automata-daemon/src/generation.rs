@@ -1364,7 +1364,7 @@ mod tests {
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
         );
-        write_permissions(root, "ask", "");
+        write_permissions(root, "allow", "");
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1769,12 +1769,7 @@ mod tests {
         manager.set_publisher(publisher.clone());
         let shared = Arc::clone(&manager);
         let ws = Workspace::open(root)?.with_dynamic_policies(Arc::new(move || shared.policies()));
-        let before = ws.broker().check(
-            "fs.write",
-            "notes.md",
-            0,
-            &automata_permissions::Consumed::none(),
-        );
+        let before = ws.broker().check("fs.write", "notes.md");
         assert_eq!(before.decision(), Decision::Allow);
         let old_allowed = before.is_allowed();
 
@@ -1784,12 +1779,7 @@ mod tests {
         let old_call = thread::spawn(move || {
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            let decision = old_ws.broker().check(
-                "fs.write",
-                "notes.md",
-                0,
-                &automata_permissions::Consumed::none(),
-            );
+            let decision = old_ws.broker().check("fs.write", "notes.md");
             (old_allowed, decision.decision())
         });
         started_rx.recv().unwrap();
@@ -1800,12 +1790,7 @@ mod tests {
             return Err(format!("expected permission update, got {report:?}").into());
         };
         assert_eq!(generation, 2);
-        let after = ws.broker().check(
-            "fs.write",
-            "notes.md",
-            0,
-            &automata_permissions::Consumed::none(),
-        );
+        let after = ws.broker().check("fs.write", "notes.md");
         assert_eq!(
             after.decision(),
             Decision::Deny,

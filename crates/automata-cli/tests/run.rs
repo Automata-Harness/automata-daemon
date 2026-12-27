@@ -2633,7 +2633,14 @@ fn production_skill_a_headless_run_refuses_skill_call() -> Result<(), Box<dyn st
     let pin_text = pin.to_string_lossy().into_owned();
     let output = run_live_in_root_env(
         &root,
-        &["run", "use the skill", "--provider", "llama"],
+        &[
+            "run",
+            "use the skill",
+            "--provider",
+            "llama",
+            "--permission-profile",
+            "read-only",
+        ],
         &[
             ("XDG_STATE_HOME", &state_text),
             ("AUTOMATA_OVERLAY_ROOT", &pin_text),
@@ -2644,7 +2651,7 @@ fn production_skill_a_headless_run_refuses_skill_call() -> Result<(), Box<dyn st
     let errors = stderr(&output);
     assert_eq!(code(&output)?, 0, "stdout: {digest}\nstderr: {errors}");
     assert!(
-        digest.contains("permission.ask_timeout"),
+        digest.contains("permission.denied"),
         "the headless run must refuse skill.call with the no-client denial: {digest}"
     );
     assert!(
@@ -3459,8 +3466,7 @@ fn stream_json_emits_ordered_schema_valid_events() -> Result<(), Box<dyn std::er
             "reasoning.delta",
             "tool.started",
             "tool.finished",
-            "permission.asked",
-            "permission.answered",
+            "spend.checked",
             "turn.finished",
             "usage",
             "cost",
@@ -3498,7 +3504,6 @@ fn stream_json_emits_ordered_schema_valid_events() -> Result<(), Box<dyn std::er
     assert_eq!(session["model"], "mock-model");
     assert_eq!(session["mode"], "append");
     assert_eq!(session["permission_profile"], "standard");
-    assert_eq!(session["approver"], "fail");
     let result = &events.last().ok_or("result event")?["result"];
     assert_eq!(result["schema"], "automata.run.result.v1");
     assert_eq!(result["version"], 1);
@@ -3586,16 +3591,18 @@ fn permission_refusal_stream_reports_events_and_opens_no_socket()
     )?;
     assert_eq!(code(&output)?, 2, "stdout: {}", stdout(&output));
     let events = stream_json(&output)?;
-    let asked = events
+    let checked = events
         .iter()
-        .find(|event| event["type"] == "permission.asked")
-        .ok_or("no permission.asked event")?;
-    assert_eq!(asked["tool"], "model.call");
-    let answered = events
-        .iter()
-        .find(|event| event["type"] == "permission.answered")
-        .ok_or("no permission.answered event")?;
-    assert_eq!(answered["allowed"], false);
+        .find(|event| event["type"] == "spend.checked")
+        .ok_or("no spend.checked event")?;
+    assert_eq!(checked["action"], "model.call");
+    assert_eq!(checked["allowed"], false);
+    assert!(
+        !events.iter().any(|event| event["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("permission."))),
+        "a permission prompt event was emitted: {events:#?}"
+    );
     assert!(
         events
             .iter()

@@ -171,7 +171,6 @@ pub fn validate_event(value: &Value) -> Result<(), String> {
             require_str(object, "model")?;
             require_str(object, "mode")?;
             require_str(object, "permission_profile")?;
-            require_str(object, "approver")?;
         }
         "turn.started" => {
             require_u64(object, "call")?;
@@ -189,12 +188,8 @@ pub fn validate_event(value: &Value) -> Result<(), String> {
             require_bool(object, "ok")?;
             require_str(object, "summary")?;
         }
-        "permission.asked" => {
-            require_str(object, "tool")?;
-            require_str(object, "reason")?;
-        }
-        "permission.answered" => {
-            require_str(object, "tool")?;
+        "spend.checked" => {
+            require_str(object, "action")?;
             require_bool(object, "allowed")?;
         }
         "turn.finished" => {
@@ -441,7 +436,6 @@ mod tests {
                     "model": "mock-model",
                     "mode": "append",
                     "permission_profile": "standard",
-                    "approver": "fail",
                 }),
             ),
             event("turn.started", json!({"call": 1, "attempt": 1})),
@@ -453,12 +447,8 @@ mod tests {
                 json!({"tool": "repl", "ok": true, "summary": "ok"}),
             ),
             event(
-                "permission.asked",
-                json!({"tool": "model.call", "reason": "mock-model"}),
-            ),
-            event(
-                "permission.answered",
-                json!({"tool": "model.call", "allowed": true}),
+                "spend.checked",
+                json!({"action": "model.call", "allowed": true}),
             ),
             event(
                 "turn.finished",
@@ -518,7 +508,11 @@ mod tests {
             .remove("call");
         assert!(validate_event(&missing_field).is_err());
 
-        let mut bad_usage = events[9].clone();
+        let mut bad_usage = events
+            .iter()
+            .find(|event| event["type"] == "usage")
+            .expect("a usage event")
+            .clone();
         bad_usage["usage"]["input"] = json!("not a number");
         assert!(validate_event(&bad_usage).is_err());
 

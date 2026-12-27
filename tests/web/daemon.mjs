@@ -138,7 +138,6 @@ fs.writeFileSync(
 
 [permissions]
 mode = "allow"
-ask = ["fs.write:**"]
 `,
 );
 
@@ -312,35 +311,6 @@ try {
     assert(
       (await run.innerText()).includes('fixture ran') || (await run.innerText()).includes('42'),
       'rerun output',
-    );
-  });
-
-  await test('permission ask from real daemon can be approved in Web UI', async () => {
-    await showView(page, 'conversation');
-    await page.getByTestId('composer-input').fill('Write a file with permission');
-    await page.getByTestId('composer-submit').click();
-    await page.getByTestId('permission-approve-perm_1').waitFor({ timeout: 15000 });
-    assert(
-      (await page.locator('.transcript').innerText()).includes('fs.write'),
-      'permission action visible',
-    );
-    await page.getByTestId('permission-approve-perm_1').click();
-    await page.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="status-pill"]')
-          ?.textContent?.toLowerCase()
-          .includes('complete'),
-      null,
-      { timeout: 15000 },
-    );
-    assert(
-      fs.existsSync(path.join(ws, 'allowed.txt')),
-      'approved daemon write created allowed.txt',
-    );
-    assert(
-      (await page.locator('[data-testid="permission-perm_1"]').count()) === 0,
-      'answered permission shows no result block',
     );
   });
 

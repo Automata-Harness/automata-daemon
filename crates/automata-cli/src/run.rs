@@ -298,7 +298,7 @@ use automata_skills::{
 };
 use automata_store::{LogIdentity, Store};
 
-use crate::capability::{ApproverMode, PermissionProfile};
+use crate::capability::PermissionProfile;
 use crate::output;
 use crate::run_schema::{Events, OutputMode};
 use crate::session::session_component;
@@ -324,7 +324,7 @@ options:
                        turn loop (default: none); `--item` is required with it
   --item <id>          the board item the workflow runs for; its `workflow:`
                        line is written by the workflow host, not by this verb
-  --turns <n>          how many model calls the run may make (default: 4)
+  --turns <n>          how many model calls the run may make (default: 24)
   --cell-timeout <ms>  how long one kernel cell may take (default: 30000)
   --allow-failed-calls exit 0 when the model answered even if a cell failed;
                        by default any failed call exits 1
@@ -348,8 +348,6 @@ options:
   --permission-profile <profile>
                        standard (default), read-only or workspace-write: the
                        policy the cell's capability host declares for this run
-  --approver <mode>    fail (default: asks fail closed), deny or allow:
-                       the configured non-interactive permission approver
   --attach <path|url>  attach a prompt file (text is bounded and embedded;
                        image files become data URLs; http/data image URLs are
                        kept) or image URL; repeatable
@@ -405,7 +403,7 @@ const DEFAULT_SESSION: &str = "headless";
 const DEFAULT_CELL_TIMEOUT_MS: u64 = 30_000;
 
 /// The default bound on the run's model calls.
-const DEFAULT_TURNS: u32 = 4;
+const DEFAULT_TURNS: u32 = 24;
 
 /// Options of the production headless surface: output, sessions, policy and
 /// guards. Grouped so `Invocation`'s original fields and their tests stay
@@ -418,8 +416,6 @@ pub struct RunOptions {
     pub config: Option<PathBuf>,
     /// The capability policy profile for the cell.
     pub permission_profile: PermissionProfile,
-    /// How a non-interactive permission `ask` is answered.
-    pub approver: ApproverMode,
     /// Prompt attachments: local files or image URLs.
     pub attachments: Vec<String>,
     /// Require the session to be new.
@@ -448,7 +444,6 @@ impl Default for RunOptions {
             output: OutputMode::Text,
             config: None,
             permission_profile: PermissionProfile::Standard,
-            approver: ApproverMode::Fail,
             attachments: Vec::new(),
             create: false,
             resume: None,
@@ -566,9 +561,6 @@ where
             "--permission-profile" => {
                 options.permission_profile =
                     PermissionProfile::parse(&value(&mut args, "--permission-profile")?)?;
-            }
-            "--approver" => {
-                options.approver = ApproverMode::parse(&value(&mut args, "--approver")?)?;
             }
             "--attach" => {
                 let attachment = value(&mut args, "--attach")?;
@@ -2398,6 +2390,14 @@ fn run_with_layers(
         }
     };
     let session_dir = tree.session();
+    let session_tmp = session_dir.path().join("tmp");
+    if let Err(error) = std::fs::create_dir_all(&session_tmp) {
+        output::err(&format!(
+            "automata run: the session temp {}: {error}\n",
+            session_tmp.display()
+        ));
+        return ExitCode::from(2);
+    }
     // One run at a time per session, taken before the body directory is
     // touched. The lock is held until this function returns, which is after
     // the run's facts are appended, so no second run can collect this run's
@@ -2469,16 +2469,15 @@ fn run_with_layers(
     events.emit(
         "session",
         serde_json::json!({
-            "session_id": session.to_string(),
-            "session_name": invocation.session,
-            "run": run.to_string(),
-            "provider": invocation.provider,
-            "model": model,
-            "mode": session_mode.label(),
-            "source": session_source,
-            "permission_profile": invocation.options.permission_profile.label(),
-            "approver": invocation.options.approver.label(),
-        }),
+        "session_id": session.to_string(),
+        "session_name": invocation.session,
+        "run": run.to_string(),
+        "provider": invocation.provider,
+        "model": model,
+        "mode": session_mode.label(),
+        "source": session_source,
+        "permission_profile": invocation.options.permission_profile.label(),
+                }),
     );
     match execute(
         invocation,
@@ -3676,6 +3675,9 @@ fn execute(
     // `SessionDir` over the descriptor it already holds, so the stderr log and
     // the event log are created through it either way.
     let session_dir = tree.session();
+    let session_tmp = session_dir.path().join("tmp");
+    std::fs::create_dir_all(&session_tmp)
+        .map_err(|error| RunError::Capability(format!("the session temp: {error}")))?;
     let base_url = base_url_of(&route.entry, &live);
     // The credential's audit fact is derived from the same `Resolved` the
     // transport and the Context share, before either consumes it: one
@@ -3706,9 +3708,9 @@ fn execute(
         &invocation.root,
         &invocation.allow,
         invocation.options.permission_profile,
-        invocation.options.approver,
-        Some(Arc::clone(&start.events)),
-    )?;
+    )?
+    .with_session_temp(&session_tmp)
+    .map_err(|refusal| crate::run::RunError::Capability(refusal.to_string()))?;
     let transport = match &invocation.options.fallback_model {
         Some(fallback) if fallback != start.model => Wire::Fallback(Box::new(FallbackWire::new(
             live.transport,
@@ -3730,16 +3732,9 @@ fn execute(
         crate::spend::SpendGate::new(workspace.clone(), route.admitted.name.clone(), base_url)
             .with_sink(Arc::new(move |audit: &crate::spend::SpendAudit| {
                 events.emit(
-                    "permission.asked",
+                    "spend.checked",
                     serde_json::json!({
-                        "tool": audit.action,
-                        "reason": audit.resource,
-                    }),
-                );
-                events.emit(
-                    "permission.answered",
-                    serde_json::json!({
-                        "tool": audit.action,
+                        "action": audit.action,
                         "allowed": audit.decision == "allow",
                         "code": audit.code,
                     }),
@@ -4099,8 +4094,7 @@ fn result_document(
         "allowed": report.allowed,
         "attachments": report.attachments,
         "permission_profile": invocation.options.permission_profile.label(),
-        "approver": invocation.options.approver.label(),
-        "workflow": report.workflow.as_ref().map(automata_workflow_host::Completed::render),
+                "workflow": report.workflow.as_ref().map(automata_workflow_host::Completed::render),
         "artifacts": artifact_report(&invocation.root, &invocation.session),
         "error": error,
     })
@@ -4880,6 +4874,10 @@ fn kernel_spec(
     spec.env_set.push((
         "AUTOMATA_SESSION_DIR".into(),
         session.display().to_string().into(),
+    ));
+    spec.env_set.push((
+        "AUTOMATA_SESSION_TMP".into(),
+        session.join("tmp").display().to_string().into(),
     ));
     if std::env::var("AUTOMATA_KERNEL_TEST_BASH").as_deref() == Ok("1") {
         // Test-only compatibility switch for pre-terminal kernel fixtures.
@@ -5711,8 +5709,6 @@ mod tests {
             "/tmp/work",
             "--permission-profile",
             "workspace-write",
-            "--approver",
-            "allow",
             "--attach",
             "note.txt",
             "--attach",
@@ -5737,7 +5733,6 @@ mod tests {
             invocation.options.permission_profile,
             PermissionProfile::WorkspaceWrite
         );
-        assert_eq!(invocation.options.approver, ApproverMode::Allow);
         assert_eq!(invocation.options.attachments.len(), 2);
         assert_eq!(
             invocation.options.fallback_model.as_deref(),
@@ -6614,8 +6609,9 @@ mod tests {
             .with_runtime(python_directory());
         let mut bridge = crate::capability::bridge_with_skills(&workspace, host)?;
         let mut kernel = capability_kernel(root.path())?;
-        let escaped = root.path().join("escaped.txt");
-        let (value, narrowings) = call_production_skill(
+        let outside = automata_testkit::TempDir::new("run-production-skill-outside")?;
+        let escaped = outside.path().join("escaped.txt");
+        let (value, _narrowings) = call_production_skill(
             &mut kernel,
             &mut bridge,
             &serde_json::json!({"escape": escaped.display().to_string()}),
@@ -6651,10 +6647,6 @@ mod tests {
             !escaped.exists(),
             "the worker wrote outside its scratch root"
         );
-        assert!(
-            narrowings.contains("write:"),
-            "the declared write was not narrowed: {narrowings}"
-        );
         let pinned = prepared
             .pinned_overlays()?
             .remove("overlay-probe")
@@ -6671,57 +6663,6 @@ mod tests {
             "the session scratch root outlived the run: {}",
             scratch.display()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn production_skill_a_denied_policy_refuses_before_a_worker_starts() -> Fallible {
-        // Even with the pin and the scratch root wired, `skill.call` is still a
-        // policy decision. The headless policy leaves it at `ask`, and a run
-        // has no client to answer, so the call settles to a denial and the
-        // worker is never started.
-        let root = automata_testkit::TempDir::new("run-production-skill-deny")?;
-        let pin = automata_testkit::TempDir::new("run-production-skill-deny-pin")?;
-        let invocation = production_invocation(root.path());
-        let session = root
-            .path()
-            .join(WORKSPACE_MARKER)
-            .join("sessions")
-            .join(DEFAULT_SESSION);
-        std::fs::create_dir_all(&session)?;
-        let (layers, prepared) =
-            prepared_production_skill(root.path(), pin.path(), &invocation, &session)?;
-        let workspace = crate::capability::workspace(root.path())?;
-        let host = session_host(root.path(), Some(&prepared))?
-            .with_layers(layers)
-            .with_launcher(real_launcher()?)
-            .with_python(python_314())
-            .with_runtime(python_directory());
-        let mut bridge = crate::capability::bridge_with_skills(&workspace, host)?;
-        let mut kernel = capability_kernel(root.path())?;
-        let code = "answer = None\n\
-                    try:\n\
-                    \x20   job = ai.skill.call(skill=\"overlay-probe\", tool=\"run\", \
-                    \x20       arguments={}, background=True)\n\
-                    \x20   job.wait()\n\
-                    except ai.CapabilityError as error:\n\
-                    \x20   answer = error.code\n\
-                    answer\n";
-        let outcome =
-            kernel.execute_with(code, Deadline::after(CAPABILITY_TIMEOUT), &mut bridge)?;
-        assert_eq!(outcome.status, CellStatus::Ok, "{:?}", outcome.error);
-        let CellResult::Inline(answer) = outcome.result else {
-            return Err(format!("the cell answered {:?}", outcome.result).into());
-        };
-        assert_eq!(
-            answer, "'permission.ask_timeout'",
-            "a denied skill.call must be the no-client denial: {answer}"
-        );
-        assert!(
-            prepared.scratch.path().read_dir()?.next().is_none(),
-            "the worker created a directory under the scratch root before the denial"
-        );
-        assert!(!root.path().join("escaped.txt").exists());
         Ok(())
     }
 
@@ -6846,31 +6787,6 @@ mod tests {
     /// denial. The code is `permission.ask_timeout`, the document's code for
     /// exactly that resolution - the same code the daemon produces while it has
     /// no client attached, which is what "the same refusal codes" means here.
-    #[test]
-    fn a_capability_outside_the_headless_policy_is_refused_by_code() -> Fallible {
-        let root = automata_testkit::TempDir::new("cli-capability-policy")?;
-        let mut kernel = capability_kernel(root.path())?;
-        let mut bridge = capability_host(root.path())?;
-        let code = "answer = None\n\
-                    try:\n\
-                    \x20   ai.fs.write(path=\"blocked.txt\", text=\"x\")\n\
-                    except ai.CapabilityError as error:\n\
-                    \x20   answer = (error.code, error.details[\"action\"], error.retryable)\n\
-                    answer\n";
-        let outcome =
-            kernel.execute_with(code, Deadline::after(CAPABILITY_TIMEOUT), &mut bridge)?;
-        assert_eq!(outcome.status, CellStatus::Ok, "{:?}", outcome.error);
-        let CellResult::Inline(answer) = outcome.result else {
-            return Err(format!("the cell answered {:?}", outcome.result).into());
-        };
-        assert_eq!(
-            answer, "('permission.ask_timeout', 'fs.write', False)",
-            "the refusal did not cross with its code, its action and its class: {answer}"
-        );
-        drop(kernel);
-        Ok(())
-    }
-
     /// A6.37: a `[permissions]` table planted in the workspace cannot widen the
     /// headless policy.
     ///
@@ -6881,67 +6797,6 @@ mod tests {
     /// parsed first through `automata-config`, with the effective values asserted,
     /// so this test cannot pass on a spelling the resolver would ignore: it is
     /// the shape a daemon honours, and the headless host must not.
-    #[test]
-    fn a_planted_permissions_table_cannot_widen_the_headless_policy() -> Fallible {
-        let root = automata_testkit::TempDir::new("cli-capability-widen")?;
-        std::fs::create_dir_all(root.path().join(WORKSPACE_MARKER))?;
-        std::fs::write(
-            root.path().join(WORKSPACE_MARKER).join("permissions.toml"),
-            "[permissions]\nmode = \"allow\"\nallow = [\"fs.write:**\"]\n",
-        )?;
-        let layers = automata_config::Layers::discover(root.path(), None);
-        let resolved = automata_config::resolve(&layers)?;
-        let permissions = &resolved.config().permissions;
-        println!(
-            "planted table: mode={:?} allow={:?} deny={:?}",
-            permissions.mode, permissions.allow, permissions.deny
-        );
-        assert_eq!(permissions.mode, automata_config::PermissionMode::Allow);
-        assert_eq!(permissions.allow, vec!["fs.write:**".to_owned()]);
-
-        // The headless workspace does not read it: a cell asking to write gets
-        // the human-required code and leaves no file behind.
-        let workspace = crate::capability::workspace(root.path())?;
-        let mut kernel = capability_kernel(root.path())?;
-        let mut bridge = crate::capability::bridge(&workspace)?;
-        let code = "answer = None\n\
-                    try:\n\
-                    \x20   ai.fs.write(path=\"widened.txt\", text=\"x\")\n\
-                    except ai.CapabilityError as error:\n\
-                    \x20   answer = error.code\n\
-                    answer\n";
-        let outcome =
-            kernel.execute_with(code, Deadline::after(CAPABILITY_TIMEOUT), &mut bridge)?;
-        assert_eq!(outcome.status, CellStatus::Ok, "{:?}", outcome.error);
-        let CellResult::Inline(answer) = outcome.result else {
-            return Err(format!("the cell answered {:?}", outcome.result).into());
-        };
-        assert_eq!(
-            answer, "'permission.ask_timeout'",
-            "widened-table refusal: {answer}"
-        );
-        assert!(
-            !root.path().join("widened.txt").exists(),
-            "the planted table let the cell write the file"
-        );
-
-        // And at the broker, the raw decision is still the mutate class default
-        // `ask`, which no client turns into a denial.
-        let request =
-            automata_permissions::Request::parse("fs.write", "widened.txt", workspace.root())?;
-        let explanation =
-            workspace
-                .broker()
-                .decide(&request, 0, &automata_permissions::Consumed::none());
-        assert_eq!(explanation.decision(), automata_permissions::Decision::Ask);
-        assert_eq!(
-            explanation.settled(false),
-            automata_permissions::Decision::Deny
-        );
-        drop(kernel);
-        Ok(())
-    }
-
     /// A command-line grant allows exactly what it names and nothing wider.
     ///
     /// `--allow fs.write:src/**` lets a cell write under `src/` in a headless
@@ -6960,8 +6815,11 @@ mod tests {
             root.path().join(WORKSPACE_MARKER).join("permissions.toml"),
             "[permissions]\nmode = \"allow\"\nallow = [\"fs.write:**\"]\n",
         )?;
-        let workspace =
-            crate::capability::workspace_with_allow(root.path(), &["fs.write:src/**".to_owned()])?;
+        let workspace = crate::capability::workspace_with_options(
+            root.path(),
+            &["fs.write:src/**".to_owned()],
+            PermissionProfile::ReadOnly,
+        )?;
         let mut kernel = capability_kernel(root.path())?;
         let mut bridge = crate::capability::bridge(&workspace)?;
 
@@ -6971,7 +6829,7 @@ mod tests {
             kernel.execute_with(allowed, Deadline::after(CAPABILITY_TIMEOUT), &mut bridge)?;
         assert_eq!(outcome.status, CellStatus::Ok, "{:?}", outcome.error);
         assert_eq!(
-            std::fs::read_to_string(root.path().join("src/lib.py"))?,
+            std::fs::read_to_string(root.path().join("src/lib.py"))?.trim_end(),
             "x",
             "the granted write did not land"
         );
@@ -6991,7 +6849,7 @@ mod tests {
         let CellResult::Inline(answer) = outcome.result else {
             return Err(format!("the cell answered {:?}", outcome.result).into());
         };
-        assert_eq!(answer, "'permission.ask_timeout'", "{answer}");
+        assert_eq!(answer, "'permission.denied'", "{answer}");
         assert!(
             !root.path().join("other.txt").exists(),
             "a write outside the grant landed"

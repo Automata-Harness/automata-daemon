@@ -993,11 +993,9 @@ fn served_registry_with_generations(
         launcher = launcher.with_generations(Arc::clone(generations));
     }
     let launcher = Arc::new(launcher);
-    let permission_hub = Arc::new(crate::permission_ask::PermissionHub::new());
     let event_log = Arc::new(crate::event_log::SessionEventLogs::new(root.to_path_buf()));
     let mut registry = Registry::with_layers(launcher, root, layers.clone())
         .with_ask_policy(ask_policy)
-        .with_permission_hub(permission_hub)
         .with_event_log(event_log)
         .with_keep_running(true);
     if let Some(path) = trust_path {
@@ -2893,7 +2891,7 @@ history = \"merge\"
         hello(&mut client)?;
 
         let before = explain(&mut client, "permissions.mode")?;
-        assert_eq!(before.value, "ask");
+        assert_eq!(before.value, "allow");
         let written = set(
             &mut client,
             "permissions.mode",
@@ -2913,7 +2911,7 @@ history = \"merge\"
         );
         assert_eq!(
             after.overrode.first().map(|setting| setting.value.as_str()),
-            Some("ask"),
+            Some("allow"),
             "the explanation names the value it overrode"
         );
 
@@ -2928,7 +2926,7 @@ history = \"merge\"
         // The coordinator's flow, and the one ADR-0012 decision 5 makes
         // testable: a write through the pane's own method is visible to the
         // broker on the next call. Before the write the class default answers
-        // a read (`allow`); after it the written mode answers `ask`, and the
+        // a read (`allow`); after it the written mode answers `deny`, and the
         // rule the mode produced is the one named.
         let directory = scratch("permissions-mode")?;
         let socket = socket_in(&directory);
@@ -2946,16 +2944,16 @@ history = \"merge\"
 
         let explained = explain(&mut client, "permissions.mode")?;
         assert_eq!(
-            explained.value, "ask",
+            explained.value, "allow",
             "the built-in value is the value a write would set"
         );
         let written = set(
             &mut client,
             "permissions.mode",
-            ConfigValue::Text("ask".to_owned()),
+            ConfigValue::Text("deny".to_owned()),
             explained.hash.as_deref(),
         )?;
-        assert_eq!(written.value, "ask");
+        assert_eq!(written.value, "deny");
         assert!(
             written
                 .path
@@ -2967,12 +2965,12 @@ history = \"merge\"
         let after = permissions(&mut client, "fs.read", "notes.md")?;
         assert_eq!(
             after.decision,
-            ProtocolDecision::Ask,
+            ProtocolDecision::Deny,
             "the write is visible on the next call: {after:?}"
         );
         let rule = after.rule.as_deref().ok_or("the mode is a rule")?;
         assert!(
-            rule.contains("fs.read") && rule.contains("ask"),
+            rule.contains("fs.read") && rule.contains("deny"),
             "the rule names the action and the decision: {rule}"
         );
         assert_eq!(
@@ -3257,20 +3255,6 @@ history = \"merge\"
             "the global rule is the one that answers"
         );
 
-        let asked = frame(
-            "[permissions]\nmode = \"ask\"\n",
-            "[permissions]\nmode = \"allow\"\n",
-            "fs.read",
-            "notes.md",
-        )?;
-        println!("global ask + workspace allow: {asked:?}");
-        assert_eq!(
-            asked.decision,
-            ProtocolDecision::Ask,
-            "a workspace allow cannot lower a global ask: {asked:?}"
-        );
-        assert_eq!(asked.scope.as_deref(), Some("global"));
-
         let lifted = frame(
             "[permissions]\ndeny = [\"fs.write:secret/**\"]\n",
             "[permissions]\ndeny = []\n",
@@ -3509,7 +3493,7 @@ history = \"merge\"
 
         let mode = explain(&mut client, "permissions.mode")?;
         assert_eq!(
-            mode.value, "ask",
+            mode.value, "allow",
             "a workspace with a credentials file still resolves its configuration"
         );
         let denied = permissions(&mut client, "fs.write", "secret/token.txt")?;
@@ -3907,7 +3891,7 @@ history = \"merge\"
         )?;
         fs::write(
             layer.join("permissions.toml"),
-            "schema_version = 1\n\n[permissions]\nmode = \"ask\"\n",
+            "schema_version = 1\n\n[permissions]\nmode = \"allow\"\n",
         )?;
         let layers = Layers::new().with_workspace(&layer);
         let resolved = resolve(&layers)?;

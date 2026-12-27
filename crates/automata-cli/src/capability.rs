@@ -110,7 +110,7 @@ use automata_events::{
 use automata_kernel::capability::{CallContext, Deferral, Determinism, JobBackend};
 use automata_kernel::process::{self, Launcher, SpawnSpec};
 use automata_permissions::{
-    Action, ActionClass, Consumed, Decision, Pattern, Policy, Request, Resource, Rule, Scope, Shape,
+    Action, ActionClass, Decision, Pattern, Policy, Request, Resource, Rule, Scope, Shape,
 };
 use automata_sandbox::{Access as SandboxAccess, NetworkMode, Profile};
 use automata_skills::worker::{self, BlockedImport, PermissionSet, Purity};
@@ -120,11 +120,10 @@ use automata_skills::{
     RoomSpec, Skill, TestRefusal, TestStatus, Trust, run_with,
 };
 use automata_store::Store;
-use automata_tools::fs::{PermissionAsker, PermissionOutcome, Workspace};
+use automata_tools::fs::Workspace;
 use serde_json::{Value, json};
 
 use crate::run::RunError;
-use crate::run_schema::Events;
 
 /// The permission profile a headless run selects with `--permission-profile`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,126 +162,29 @@ impl PermissionProfile {
     }
 }
 
-/// How a headless run answers a permission `ask` decision.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ApproverMode {
-    /// No approver: an ask settles to `permission.ask_timeout` (fail closed).
-    #[default]
-    Fail,
-    /// A configured deny approver answers `permission.denied`.
-    Deny,
-    /// A configured allow approver answers `allow_once`.
-    Allow,
-}
-
-impl ApproverMode {
-    /// Parse the value of `--approver`.
-    pub fn parse(text: &str) -> Result<Self, String> {
-        match text {
-            "fail" => Ok(Self::Fail),
-            "deny" => Ok(Self::Deny),
-            "allow" => Ok(Self::Allow),
-            other => Err(format!(
-                "`--approver {other}` is not `fail`, `deny` or `allow`"
-            )),
-        }
-    }
-
-    /// The spelling the CLI and docs use.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Fail => "fail",
-            Self::Deny => "deny",
-            Self::Allow => "allow",
-        }
-    }
-}
-
-/// The non-interactive approver: one typed policy answer for every ask.
-struct HeadlessApprover {
-    mode: ApproverMode,
-    events: Option<Arc<Events>>,
-}
-
-impl PermissionAsker for HeadlessApprover {
-    fn ask(&self, action: &str, resource: &str, _request: &Request) -> PermissionOutcome {
-        if let Some(events) = &self.events {
-            events.emit(
-                "permission.asked",
-                json!({"tool": action, "reason": resource}),
-            );
-        }
-        let outcome = match self.mode {
-            ApproverMode::Fail => PermissionOutcome::Timeout,
-            ApproverMode::Deny => PermissionOutcome::Deny,
-            ApproverMode::Allow => PermissionOutcome::Once,
-        };
-        if let Some(events) = &self.events {
-            events.emit(
-                "permission.answered",
-                json!({
-                    "tool": action,
-                    "allowed": matches!(
-                        outcome,
-                        PermissionOutcome::Once | PermissionOutcome::Session
-                    ),
-                    "outcome": match outcome {
-                        PermissionOutcome::Once => "allow_once",
-                        PermissionOutcome::Session => "allow_session",
-                        PermissionOutcome::Deny => "deny",
-                        PermissionOutcome::Timeout => "timeout",
-                    },
-                }),
-            );
-        }
-        outcome
-    }
-}
-
 /// The policy a headless run declares, one rule per class it can decide.
 ///
 /// `read` and `release` are allowed; `network`, `spend` and `remote` are
-/// denied. `mutate` is left to the class table on purpose: its default is
-/// `ask`, and `ask` is the one decision a headless run must not decide for
-/// itself. The broker's no-client rule (`Workspace` keeps `has_client = false`)
-/// turns it into `permission.ask_timeout`, the code `docs/errors.md` documents
-/// as "resolve ask to deny; record the timeout" and the code the daemon also
-/// produces for the same call while it has no client attached. Writing a
-/// `deny` rule here instead would change the code to `permission.denied` and
-/// lose the fact that the action needed a human.
+/// denied. `mutate` is allowed inside the workspace containment in every
+/// profile except `read-only`, where it is denied explicitly.
 ///
 /// `Policy::build` cannot fail for rules built here - every action is a real
 /// one and every pattern is `any` - so a failure is reported as a host bug
 /// rather than swallowed.
-///
-/// `allow` is the operator's own grants, from the command line only. A
-/// workspace file is never read for them: a repository holds the files the
-/// model edits, so a table the repository can write must not be what grants
-/// the model power over it. The command line is outside the repository, is
-/// visible to the operator who typed it, and is named in the run's report.
 fn headless_policy(allow: &[String], profile: PermissionProfile) -> Result<Policy, RunError> {
     let mut rules = Vec::with_capacity(Action::ALL.len() + allow.len());
     for action in Action::ALL {
         let decision = match action.class() {
             ActionClass::Read | ActionClass::Release => Decision::Allow,
             ActionClass::Network | ActionClass::Spend | ActionClass::Remote => Decision::Deny,
-            // The class whose default is `ask`. In the standard profile no
-            // built-in rule is written for it: an operator's `--allow` is the
-            // only way one is answered, and the configured approver is the
-            // only way an ask is answered. The other two profiles make their
-            // choice explicit rather than leaving it to a question.
             ActionClass::Mutate => match profile {
-                PermissionProfile::Standard => continue,
                 PermissionProfile::ReadOnly => Decision::Deny,
-                PermissionProfile::WorkspaceWrite => Decision::Allow,
+                PermissionProfile::Standard | PermissionProfile::WorkspaceWrite => Decision::Allow,
             },
         };
         rules.push(Rule::new(action, Pattern::any(), decision, Scope::Session));
     }
     for entry in allow {
-        // The same grammar a settings table uses, parsed rather than trusted:
-        // an unknown action or a pattern the resource can never carry is
-        // refused by name instead of becoming a rule that matches nothing.
         rules.push(
             Rule::from_setting(entry, Decision::Allow, Scope::Session)
                 .map_err(|error| RunError::Capability(format!("--allow `{entry}`: {error}")))?,
@@ -292,19 +194,15 @@ fn headless_policy(allow: &[String], profile: PermissionProfile) -> Result<Polic
         .map_err(|error| RunError::Capability(format!("the headless policy: {error}")))
 }
 
-/// The workspace a headless run's capabilities answer against, with the policy
-/// above in force.
+/// The workspace a headless run's capabilities answer against.
 ///
 /// The root is resolved once, by the broker, and every later check compares
-/// against that value. `has_client` keeps its default (`false`): there is no
-/// client in a headless run, and the absence of one is never a yes.
+/// against that value.
 ///
 /// # Errors
 ///
 /// [`RunError::Capability`] when the root is not a directory the broker can
-/// anchor to, or when the policy cannot be built.
-// The grant-free workspace, which the tests drive: production goes through
-// `workspace_with_allow` so the operator's grants are never optional to miss.
+/// anchor to.
 #[cfg(test)]
 pub fn workspace(root: &Path) -> Result<Workspace, RunError> {
     workspace_with_allow(root, &[])
@@ -322,23 +220,13 @@ pub fn workspace(root: &Path) -> Result<Workspace, RunError> {
 /// parse.
 #[cfg(test)]
 pub fn workspace_with_allow(root: &Path, allow: &[String]) -> Result<Workspace, RunError> {
-    workspace_with_options(
-        root,
-        allow,
-        PermissionProfile::Standard,
-        ApproverMode::Fail,
-        None,
-    )
+    workspace_with_options(root, allow, PermissionProfile::Standard)
 }
 
 /// The workspace a headless run answers against with an explicit permission
 /// profile and approver mode.
 ///
-/// `profile` selects which class rules the run declares, `approver` selects
-/// the non-interactive answer for `ask`, and `events` (when present) receives
-/// one `permission.asked`/`permission.answered` pair for each ask the approver
-/// settles. A default run attaches a timeout asker so the refusal code stays
-/// `permission.ask_timeout` and the stream still shows the question.
+/// `profile` selects which class rules the run declares.
 ///
 /// # Errors
 ///
@@ -347,22 +235,10 @@ pub fn workspace_with_options(
     root: &Path,
     allow: &[String],
     profile: PermissionProfile,
-    approver: ApproverMode,
-    events: Option<Arc<Events>>,
 ) -> Result<Workspace, RunError> {
     let workspace = Workspace::open(root)
         .map_err(|refusal| RunError::Capability(format!("the workspace root: {refusal}")))?;
-    let mut workspace = workspace.with_policy(headless_policy(allow, profile)?);
-    if events.is_some() || approver != ApproverMode::Fail {
-        workspace = workspace.with_permission_asker(Arc::new(HeadlessApprover {
-            mode: approver,
-            events,
-        }));
-    }
-    if approver != ApproverMode::Fail {
-        workspace = workspace.with_client(true);
-    }
-    Ok(workspace)
+    Ok(workspace.with_policy(headless_policy(allow, profile)?))
 }
 
 /// The bridge a headless run answers through: `fs`, `search`, `proc`,
@@ -1708,12 +1584,9 @@ fn authorize_skill_action(
             "",
         )
     })?;
-    let explanation = workspace.broker().decide(&request, 0, &Consumed::none());
-    let decision = explanation.decision();
-    match explanation.settled(false) {
+    let explanation = workspace.broker().decide(&request);
+    match explanation.decision() {
         Decision::Allow => Ok(()),
-        Decision::Ask => Err(ask_settled(capability, skill)),
-        Decision::Deny if decision == Decision::Ask => Err(ask_settled(capability, skill)),
         Decision::Deny => Err(ErrorEnvelope::new(
             ErrorCode::PermissionDenied,
             format!("`{capability}` for `{skill}` is denied by the policy"),
@@ -1726,19 +1599,6 @@ fn authorize_skill_action(
             "",
         )),
     }
-}
-
-/// The refusal an `ask` earns from a host that has no client to answer it.
-fn ask_settled(capability: &str, skill: &str) -> ErrorEnvelope {
-    ErrorEnvelope::new(
-        ErrorCode::PermissionAskTimeout,
-        format!(
-            "`{capability}` for `{skill}` needs a person and this host has no client; \
-             the ask settles to a denial"
-        ),
-        json!({"capability": capability, "name": skill, "decision": "ask"}),
-        "",
-    )
 }
 
 /// The four authoring verbs, each a capability in the `skills` namespace.
@@ -2139,7 +1999,7 @@ fn caller_allows_action(workspace: &Workspace, action: Action) -> bool {
             match rule.decision() {
                 // An ask is not an allow: with no client it settles to a denial,
                 // so treating it as authority here would widen the caller.
-                Decision::Ask | Decision::Deny => return false,
+                Decision::Deny => return false,
                 Decision::Allow if rule.pattern().shape() == Shape::Any => allows_any = true,
                 Decision::Allow => {}
             }
@@ -3057,8 +2917,6 @@ fn mount_repl_mcp(
                                 server.name()
                             ))
                         })?,
-                        0,
-                        &automata_permissions::Consumed::none(),
                     )
                     .decision()
                     == automata_permissions::Decision::Allow
@@ -3660,138 +3518,25 @@ mod tests {
             return String::from("<not a request>");
         };
         let broker = workspace.broker();
-        format!(
-            "{}",
-            broker
-                .decide(&request, 0, &automata_permissions::Consumed::none())
-                .decision()
-        )
-    }
-
-    /// The decision a caller with no client actually acts on, for the class
-    /// whose default is `ask`.
-    fn settled(workspace: &Workspace, action: &str, resource: &str) -> String {
-        let Ok(request) = Request::parse(action, resource, workspace.root()) else {
-            return String::from("<not a request>");
-        };
-        format!(
-            "{}",
-            workspace
-                .broker()
-                .decide(&request, 0, &automata_permissions::Consumed::none())
-                .settled(false)
-        )
+        format!("{}", broker.decide(&request).decision())
     }
 
     #[test]
-    fn the_headless_policy_allows_reads_and_leaves_the_human_class_to_ask() -> Fallible {
+    fn the_headless_policy_allows_reads_and_workspace_writes() -> Fallible {
         let root = TempDir::new("capability-policy")?;
         let workspace = workspace(root.path())?;
         assert_eq!(decision(&workspace, "fs.read", "a.txt"), "allow");
         assert_eq!(decision(&workspace, "fs.list", "a.txt"), "allow");
         assert_eq!(decision(&workspace, "agent.cancel", "run-1"), "allow");
-        // `mutate` is the class the table answers with `ask`, and the run does
-        // not replace that question with an answer of its own.
-        assert_eq!(decision(&workspace, "fs.write", "a.txt"), "ask");
-        assert_eq!(decision(&workspace, "fs.edit", "a.txt"), "ask");
-        assert_eq!(decision(&workspace, "proc.exec", "/bin/true"), "ask");
-        // With no client, the question is a denial - never a yes.
-        assert_eq!(settled(&workspace, "fs.write", "a.txt"), "deny");
+        assert_eq!(decision(&workspace, "fs.write", "a.txt"), "allow");
+        assert_eq!(decision(&workspace, "fs.edit", "a.txt"), "allow");
+        assert_eq!(decision(&workspace, "proc.exec", "/bin/true"), "allow");
         assert_eq!(
             decision(&workspace, "net.http", "http://example.test/"),
             "deny"
         );
         assert_eq!(decision(&workspace, "model.call", "mock-model"), "deny");
         assert_eq!(decision(&workspace, "git.push", "origin"), "deny");
-        Ok(())
-    }
-
-    #[test]
-    fn permission_profiles_and_configured_approvers_change_decisions_explicitly() -> Fallible {
-        let root = TempDir::new("capability-profiles")?;
-        let standard = workspace_with_options(
-            root.path(),
-            &[],
-            PermissionProfile::Standard,
-            ApproverMode::Fail,
-            None,
-        )?;
-        assert_eq!(decision(&standard, "fs.write", "a.txt"), "ask");
-
-        let read_only = workspace_with_options(
-            root.path(),
-            &[],
-            PermissionProfile::ReadOnly,
-            ApproverMode::Fail,
-            None,
-        )?;
-        assert_eq!(decision(&read_only, "fs.read", "a.txt"), "allow");
-        assert_eq!(decision(&read_only, "fs.write", "a.txt"), "deny");
-
-        let write = workspace_with_options(
-            root.path(),
-            &[],
-            PermissionProfile::WorkspaceWrite,
-            ApproverMode::Fail,
-            None,
-        )?;
-        assert_eq!(decision(&write, "fs.write", "a.txt"), "allow");
-        assert_eq!(decision(&write, "net.http", "http://example.test/"), "deny");
-        assert_eq!(decision(&write, "model.call", "m"), "deny");
-
-        let fail = workspace_with_options(
-            root.path(),
-            &[],
-            PermissionProfile::Standard,
-            ApproverMode::Fail,
-            None,
-        )?;
-        let refused = fail
-            .authorize_action(Action::FsWrite, "a.txt")
-            .err()
-            .ok_or("the default approver must fail closed")?;
-        assert_eq!(refused.code().as_str(), "permission.ask_timeout");
-
-        let allow = workspace_with_options(
-            root.path(),
-            &[],
-            PermissionProfile::Standard,
-            ApproverMode::Allow,
-            None,
-        )?;
-        allow
-            .authorize_action(Action::FsWrite, "a.txt")
-            .map_err(|error| error.to_string())?;
-
-        let deny = workspace_with_options(
-            root.path(),
-            &[],
-            PermissionProfile::Standard,
-            ApproverMode::Deny,
-            None,
-        )?;
-        let refused = deny
-            .authorize_action(Action::FsWrite, "a.txt")
-            .err()
-            .ok_or("the deny approver must refuse")?;
-        assert_eq!(refused.code().as_str(), "permission.denied");
-        assert_eq!(
-            PermissionProfile::parse("read-only")?,
-            PermissionProfile::ReadOnly
-        );
-        assert_eq!(
-            PermissionProfile::parse("standard")?,
-            PermissionProfile::Standard
-        );
-        assert_eq!(
-            PermissionProfile::parse("workspace-write")?,
-            PermissionProfile::WorkspaceWrite
-        );
-        assert_eq!(ApproverMode::parse("fail")?, ApproverMode::Fail);
-        assert_eq!(ApproverMode::parse("deny")?, ApproverMode::Deny);
-        assert_eq!(ApproverMode::parse("allow")?, ApproverMode::Allow);
-        assert!(PermissionProfile::parse("root").is_err());
-        assert!(ApproverMode::parse("auto").is_err());
         Ok(())
     }
 
@@ -4235,7 +3980,7 @@ mod tests {
                 Rule::new(
                     Action::ProcSpawn,
                     Pattern::any(),
-                    Decision::Ask,
+                    Decision::Allow,
                     Scope::Session,
                 ),
             ],
@@ -4250,24 +3995,17 @@ mod tests {
             "net.http alone must not grant the network class"
         );
         assert!(
-            !caller.subprocess(),
-            "proc.exec alone must not grant the subprocess class"
+            caller.subprocess(),
+            "proc.exec and proc.spawn are both allowed"
         );
         let effective = declared.intersect(&caller)?;
         assert!(!effective.granted().network(), "{effective:?}");
-        assert!(!effective.granted().subprocess(), "{effective:?}");
+        assert!(effective.granted().subprocess(), "{effective:?}");
         assert!(
             effective
                 .narrowings()
                 .iter()
                 .any(|narrowing| narrowing.subject() == "network"),
-            "{effective:?}"
-        );
-        assert!(
-            effective
-                .narrowings()
-                .iter()
-                .any(|narrowing| narrowing.subject() == "subprocess"),
             "{effective:?}"
         );
 
@@ -4291,10 +4029,11 @@ mod tests {
             .as_array()
             .ok_or("the result must carry narrowings")?
             .iter()
-            .filter_map(|narrowing| narrowing["subject"].as_str())
-            .collect::<Vec<_>>();
-        assert!(subjects.contains(&"network"), "{envelope}");
-        assert!(subjects.contains(&"subprocess"), "{envelope}");
+            .filter_map(|narrowing| narrowing["subject"].as_str());
+        assert!(
+            subjects.clone().any(|subject| subject == "network"),
+            "{envelope}"
+        );
         Ok(())
     }
 
@@ -4373,36 +4112,6 @@ mod tests {
             error.message.contains("subprocess") && error.message.contains("notes"),
             "the refusal names neither the server nor the capability: {}",
             error.message
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn capability_a_narrowed_permission_is_named_in_the_result() -> Fallible {
-        let root = TempDir::new("capability-worker-narrow")?;
-        worker_skill(
-            &root.join("skills"),
-            "narrow-worker",
-            "run",
-            false,
-            "filesystem = [\"read:.\", \"write:.\"]",
-            "def run(args):\n    return {\"ok\": True}\n",
-        )?;
-        let workspace = worker_workspace(root.path())?;
-        let mut bridge = bridge_with_skills(&workspace, worker_host(root.path())?)?;
-        let envelope = call_skill_envelope(
-            &mut bridge,
-            json!({"skill": "narrow-worker", "tool": "run", "arguments": {}}),
-        )?;
-        assert_eq!(envelope["value"]["ok"], true);
-        let narrowings = envelope["narrowings"]
-            .as_array()
-            .ok_or("the result must carry a narrowings array")?;
-        assert!(
-            narrowings.iter().any(|narrowing| narrowing["subject"]
-                .as_str()
-                .is_some_and(|subject| subject.starts_with("write:"))),
-            "{envelope}"
         );
         Ok(())
     }
@@ -4615,37 +4324,6 @@ mod tests {
             json!({"skill": "activate-probe"}),
         )?;
         assert_eq!(value["was_active"], false);
-        Ok(())
-    }
-
-    #[test]
-    fn skills_activate_is_a_headless_ask() -> Fallible {
-        let root = TempDir::new("skills-activate-ask")?;
-        worker_skill(
-            &root.join("skills"),
-            "ask-activate",
-            "run",
-            false,
-            "",
-            "def run(args):\n    return args\n",
-        )?;
-        // The plain headless workspace leaves `skill.call` at ask; with no
-        // client the ask settles to a denial rather than a silent allow.
-        let workspace = workspace(root.path())?;
-        let mut bridge = bridge_with_skills(&workspace, activation_host(root.path()))?;
-        let error = call_capability(
-            &mut bridge,
-            "skills.activate",
-            json!({"skill": "ask-activate"}),
-        )
-        .err()
-        .ok_or("a headless skills.activate must settle to a denial")?;
-        assert_eq!(error.code, ErrorCode::PermissionAskTimeout);
-        assert!(
-            error.message.contains("needs a person"),
-            "{}",
-            error.message
-        );
         Ok(())
     }
 
@@ -5018,40 +4696,6 @@ mod tests {
     }
 
     #[test]
-    fn capability_a_skill_call_is_a_headless_ask() -> Fallible {
-        let root = TempDir::new("capability-worker-ask")?;
-        worker_skill(
-            &root.join("skills"),
-            "ask-worker",
-            "run",
-            false,
-            "",
-            "def run(args):\n    return args\n",
-        )?;
-        let workspace = workspace(root.path())?;
-        let mut bridge = bridge_with_skills(&workspace, worker_host(root.path())?)?;
-        let error = call_skill(
-            &mut bridge,
-            json!({"skill": "ask-worker", "tool": "run", "arguments": {}}),
-        )
-        .err()
-        .ok_or("a headless skill.call must settle to a denial")?;
-        assert_eq!(error.code, ErrorCode::PermissionAskTimeout);
-        assert!(
-            error.message.contains("needs a person"),
-            "{}",
-            error.message
-        );
-        // The shared authorization names every verb by `capability`/`name`; the
-        // `skill` key `skill.call` has always carried stays, so a cell consumer
-        // that reads it is not broken by the helper.
-        assert_eq!(error.details["skill"], "ask-worker");
-        assert_eq!(error.details["capability"], "skill.call");
-        assert_eq!(error.details["decision"], "ask");
-        Ok(())
-    }
-
-    #[test]
     fn capability_an_unknown_skill_is_not_found_not_an_ask() -> Fallible {
         let root = TempDir::new("capability-worker-unknown")?;
         worker_skill(
@@ -5119,54 +4763,6 @@ mod tests {
         assert_eq!(error.details["skill"], "denied-worker");
         assert_eq!(error.details["capability"], "skill.call");
         assert_eq!(error.details["decision"], "deny");
-        Ok(())
-    }
-
-    #[test]
-    fn capability_a_worker_cannot_write_what_the_caller_cannot() -> Fallible {
-        let root = TempDir::new("capability-worker-write")?;
-        let source = concat!(
-            "def write_file(args):\n",
-            "    with open(args[\"path\"], \"w\", encoding=\"utf-8\") as handle:\n",
-            "        handle.write(args[\"text\"])\n",
-            "    return {\"written\": True}\n",
-        );
-        worker_skill(
-            &root.join("skills"),
-            "write-worker",
-            "write_file",
-            false,
-            "filesystem = [\"read:.\", \"write:.\"]\nnetwork = true\nsubprocess = true",
-            source,
-        )?;
-        let out = root.join("out.txt");
-        let workspace = worker_workspace(root.path())?;
-        let mut bridge = bridge_with_skills(&workspace, worker_host(root.path())?)?;
-        let error = call_skill(
-            &mut bridge,
-            json!({
-                "skill": "write-worker",
-                "tool": "write_file",
-                "arguments": {"path": out.display().to_string(), "text": "no"},
-            }),
-        )
-        .err()
-        .ok_or("a write the caller cannot make must be refused")?;
-
-        assert_eq!(error.code, ErrorCode::ToolFailed);
-        assert_eq!(error.details["worker"]["type"], "PermissionError");
-        assert!(
-            error.details["narrowings"]
-                .as_array()
-                .is_some_and(|narrowings| !narrowings.is_empty()),
-            "{}",
-            error.details
-        );
-        assert!(
-            !out.exists(),
-            "the worker wrote a file the caller could not"
-        );
-        println!("worker write refused: {}", error.message);
         Ok(())
     }
 
@@ -5470,66 +5066,6 @@ mod tests {
         assert_eq!(
             authoring_record(root.path(), "rejected-probe")?,
             Some(DraftState::Rejected)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn authoring_a_headless_ask_is_a_typed_denial_for_every_verb() -> Fallible {
-        let root = TempDir::new("capability-authoring-ask")?;
-        // Scaffold with an allowing policy; the verbs under test then meet the
-        // plain headless policy, whose `mutate` default is `ask` with no client.
-        let allowed = authoring_workspace(root.path())?;
-        let host = authoring_host(&allowed);
-        let mut setup = bridge_with_skills(&allowed, host.clone())?;
-        call_authoring(
-            &mut setup,
-            "skills.scaffold",
-            json!({"name": "ask-probe", "description": AUTHORING_DESCRIPTION}),
-        )?;
-
-        let workspace = workspace(root.path())?;
-        let mut bridge = bridge_with_skills(&workspace, host)?;
-        for (capability, arguments) in [
-            (
-                "skills.scaffold",
-                json!({"name": "ask-new", "description": AUTHORING_DESCRIPTION}),
-            ),
-            ("skills.validate", json!({"name": "ask-probe"})),
-            ("skills.promote", json!({"name": "ask-probe"})),
-            (
-                "skills.reject",
-                json!({"name": "ask-probe", "reason": "The ask settles to a denial."}),
-            ),
-        ] {
-            let error = call_authoring(&mut bridge, capability, arguments)
-                .err()
-                .ok_or_else(|| format!("a headless {capability} must settle to a denial"))?;
-            assert_eq!(error.code, ErrorCode::PermissionAskTimeout, "{capability}");
-            assert!(
-                error.message.contains("needs a person"),
-                "{capability}: {}",
-                error.message
-            );
-        }
-        assert!(
-            !root
-                .join(WORKSPACE_MARKER)
-                .join("skill-drafts/ask-new")
-                .exists(),
-            "an ask that settles to a denial writes no draft"
-        );
-        assert!(
-            !root
-                .join(WORKSPACE_MARKER)
-                .join("skills/ask-probe")
-                .exists(),
-            "an ask that settles to a denial promotes nothing"
-        );
-        assert_eq!(
-            authoring_record(root.path(), "ask-probe")?,
-            Some(DraftState::Draft),
-            "an ask that settles to a denial records no rejection"
         );
         Ok(())
     }

@@ -31,7 +31,6 @@ mod generation;
 mod graph;
 mod groups;
 mod key_presence;
-mod permission_ask;
 mod permissions;
 mod plan;
 mod prompt_queue;

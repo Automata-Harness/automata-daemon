@@ -245,7 +245,6 @@ mod tests {
     use automata_agent::{Agent, FakeClock, StopReason};
     use automata_budget::{Attribution, Ledger, PoolConfig};
     use automata_core::SessionId;
-    use automata_permissions::{Decision, Pattern, Policy, Rule, Scope};
     use automata_provider::Error;
     use automata_testkit::TempDir;
 
@@ -344,35 +343,6 @@ mod tests {
         assert_eq!(audit[0].decision, "allow");
         assert_eq!(audit[1].action, "net.http");
         assert_eq!(audit[1].decision, "deny");
-        Ok(())
-    }
-
-    #[test]
-    fn ask_without_a_client_is_a_typed_timeout_refusal() -> Fallible {
-        let dir = TempDir::new("spend-ask")?;
-        let policy = Policy::build(
-            Scope::Session,
-            vec![Rule::new(
-                Action::ModelCall,
-                Pattern::any(),
-                Decision::Ask,
-                Scope::Session,
-            )],
-        )?;
-        let workspace = Workspace::open(dir.path())?.with_policy(policy);
-        let gate = SpendGate::new(workspace, "openai", "https://api.example/v1");
-        let error = gate.check("gpt-4").expect_err("ask must deny");
-        match error {
-            Error::Denied { code, message } => {
-                assert_eq!(code.as_str(), "permission.ask_timeout");
-                assert!(message.contains("needs a human answer"), "{message}");
-            }
-            other => return Err(format!("expected Denied, got {other:?}").into()),
-        }
-        assert_eq!(
-            gate.audit()[0].code.as_deref(),
-            Some("permission.ask_timeout")
-        );
         Ok(())
     }
 
