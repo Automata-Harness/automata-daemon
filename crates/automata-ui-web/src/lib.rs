@@ -7694,6 +7694,28 @@ mod tests {
     }
 
     #[test]
+    fn thought_time_is_absent_when_unknown_and_a_range_when_zero() {
+        let mut block: Block = serde_json::from_value(json!({
+            "type": "thought",
+            "id": "thought-timing",
+            "text": "a working note"
+        }))
+        .expect("thought block");
+        let html = render_block(&block, 0);
+        assert!(
+            !html.contains("thought-time"),
+            "an unknown duration must not render a timer: {html}"
+        );
+        block.seconds = Some(0.0);
+        let html = render_block(&block, 0);
+        assert!(html.contains("&lt;0.1 s"), "{html}");
+        assert!(!html.contains("0.0 s"), "{html}");
+        block.seconds = Some(1.535);
+        let html = render_block(&block, 0);
+        assert!(html.contains("1.5 s"), "{html}");
+    }
+
+    #[test]
     fn shared_document_renders_accessible_tabs_hover_and_fallback() {
         let snapshot = document_snapshot(None);
         let html = render_ui_document(&snapshot);
