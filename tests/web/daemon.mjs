@@ -281,6 +281,13 @@ try {
     assert(text.includes('Compute through the real daemon'), 'user block');
     assert(text.includes('Fixture done'), 'final answer say projected');
     await showView(page, 'terminals');
+    const expandAll = page.getByTestId('cells-toggle-all');
+    if (
+      (await expandAll.count()) > 0 &&
+      (await expandAll.getAttribute('aria-expanded')) === 'false'
+    ) {
+      await expandAll.click();
+    }
     const terminalText = await page.getByTestId('terminals-view').innerText();
     assert(
       terminalText.includes('fixture ran'),
@@ -306,6 +313,13 @@ try {
       null,
       { timeout: 15000 },
     );
+    const expandAll = page.getByTestId('cells-toggle-all');
+    if (
+      (await expandAll.count()) > 0 &&
+      (await expandAll.getAttribute('aria-expanded')) === 'false'
+    ) {
+      await expandAll.click();
+    }
     const run = page.getByTestId('terminal-run-1');
     assert((await run.innerText()).includes('rerun of cell 0'), 'rerun label');
     assert(
@@ -398,6 +412,7 @@ try {
   });
 
   await test('daemon UI queues while paused, rewinds and undoes', async () => {
+    await showView(page, 'conversation');
     await page.getByTestId('topbar-pause').click();
     await page.waitForFunction(() =>
       document
