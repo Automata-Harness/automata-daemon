@@ -298,7 +298,7 @@ struct Block {
     #[serde(default)]
     caption: String,
     #[serde(default)]
-    seconds: f64,
+    seconds: Option<f64>,
     #[serde(default)]
     n: usize,
     #[serde(default)]
@@ -4434,13 +4434,19 @@ fn render_block(block: &Block, index: usize) -> String {
             } else {
                 String::new()
             };
+            let time = block.seconds.map_or_else(String::new, |seconds| {
+                if seconds < 0.05 {
+                    String::from(r#"<span class="thought-time">&lt;0.1 s</span>"#)
+                } else {
+                    format!(r#"<span class="thought-time">{seconds:.1} s</span>"#)
+                }
+            });
             format!(
-                r#"<button class="thought{cls}" data-act="thought:{id}" data-testid="thought-{id}" aria-expanded="{expanded}"><span class="thought-label">Thought</span><span class="thought-preview">{preview}</span><span class="thought-time">{secs:.1} s</span></button>{body}"#,
+                r#"<button class="thought{cls}" data-act="thought:{id}" data-testid="thought-{id}" aria-expanded="{expanded}"><span class="thought-label">Thought</span><span class="thought-preview">{preview}</span>{time}</button>{body}"#,
                 cls = if expanded { " expanded" } else { "" },
                 id = escape_html(&block.id),
                 expanded = expanded,
                 preview = escape_html(block.text.lines().next().unwrap_or("")),
-                secs = block.seconds,
             )
         }
         "system" => {

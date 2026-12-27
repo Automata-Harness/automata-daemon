@@ -7623,6 +7623,22 @@ struct Attempt {
     attempt: u32,
 }
 
+/// One attempt's reasoning span: when it opened and whether anything showed.
+///
+/// The span opens at the request boundary rather than at the first fragment so
+/// the provider's time-to-first-token is part of the thought's duration. It is
+/// closed once, by [`RunEvents::finish_reasoning`] or by the block that ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReasoningSpan {
+    /// The model call and try the span belongs to.
+    at: Attempt,
+    /// When the request went out, on the injected clock.
+    started: Millis,
+    /// Whether a displayable fragment arrived; a span with none is not a
+    /// finished thought and is not published as one.
+    seen: bool,
+}
+
 /// The text waiting to become one `turn.delta`.
 ///
 /// `at` is the attempt the text belongs to - a batch never mixes two - and
@@ -7635,8 +7651,9 @@ struct DeltaBatch {
     at: Option<Attempt>,
     started: Option<Millis>,
     last: Option<Millis>,
-    /// The attempt whose reasoning is currently open, and when it started.
-    reasoning: Option<(Attempt, Millis)>,
+    /// The attempt whose reasoning is currently open, its start and whether a
+    /// displayable fragment arrived.
+    reasoning: Option<ReasoningSpan>,
 }
 
 impl DeltaBatch {
@@ -7692,6 +7709,30 @@ impl RunEvents {
         self.publish(kind, data)
     }
 
+    /// Open one attempt's reasoning span at the request boundary.
+    ///
+    /// `RunSink::request` calls this after `context.round`, the last event
+    /// before the provider is asked, so the elapsed time includes the wait for
+    /// the first token. A provider that buffers its whole summary into one
+    /// chunk would otherwise measure zero.
+    fn begin_reasoning(&self, at: Attempt) {
+        self.flush_delta();
+        let now = self.clock.now();
+        let previous = {
+            let mut batch = lock(&self.batch);
+            let previous = batch.reasoning.take();
+            batch.reasoning = Some(ReasoningSpan {
+                at,
+                started: now,
+                seen: false,
+            });
+            previous
+        };
+        if let Some(previous) = previous {
+            self.publish_finished(previous, now);
+        }
+    }
+
     /// Publish one reasoning delta with the live elapsed time.
     fn reasoning_delta(&self, at: Attempt, fragment: &str) -> u64 {
         if fragment.is_empty() {
@@ -7699,17 +7740,30 @@ impl RunEvents {
         }
         self.flush_delta();
         let now = self.clock.now();
-        let elapsed = {
+        let (elapsed, previous) = {
             let mut batch = lock(&self.batch);
+            let previous = batch.reasoning.filter(|span| span.at != at);
             let started = match batch.reasoning {
-                Some((held, started)) if held == at => started,
+                Some(mut span) if span.at == at => {
+                    span.seen = true;
+                    let started = span.started;
+                    batch.reasoning = Some(span);
+                    started
+                }
                 _ => {
-                    batch.reasoning = Some((at, now));
+                    batch.reasoning = Some(ReasoningSpan {
+                        at,
+                        started: now,
+                        seen: true,
+                    });
                     now
                 }
             };
-            now.saturating_sub(started).as_millis()
+            (now.saturating_sub(started).as_millis(), previous)
         };
+        if let Some(previous) = previous {
+            self.publish_finished(previous, now);
+        }
         self.publish_inner(
             "reasoning.delta",
             serde_json::json!({
@@ -7726,16 +7780,22 @@ impl RunEvents {
     fn reasoning_block(&self, at: Attempt, kind: &str, displayable: bool) -> u64 {
         self.flush_delta();
         let now = self.clock.now();
-        let elapsed = {
+        let (elapsed, span, previous) = {
             let mut batch = lock(&self.batch);
-            let started = match batch.reasoning.take() {
-                Some((held, started)) if held == at => started,
-                Some((_, started)) => started,
-                None => now,
-            };
-            now.saturating_sub(started).as_millis()
+            match batch.reasoning.take() {
+                Some(span) if span.at == at => (
+                    now.saturating_sub(span.started).as_millis(),
+                    Some(span),
+                    None,
+                ),
+                Some(span) => (0, None, Some(span)),
+                None => (0, None, None),
+            }
         };
-        self.publish_inner(
+        if let Some(previous) = previous {
+            self.publish_finished(previous, now);
+        }
+        let seq = self.publish_inner(
             "reasoning.block",
             serde_json::json!({
                 "run": self.run.to_string(),
@@ -7744,23 +7804,39 @@ impl RunEvents {
                 "kind": kind,
                 "displayable": displayable,
                 "elapsed_ms": elapsed,
+                "seconds": std::time::Duration::from_millis(elapsed).as_secs_f64(),
             }),
-        )
+        );
+        if let Some(span) = span {
+            self.publish_finished(span, now);
+        }
+        seq
     }
 
     /// Close an open reasoning span, publishing its final duration once.
     fn finish_reasoning(&self) {
         let span = lock(&self.batch).reasoning.take();
-        let Some((at, started)) = span else {
+        let Some(span) = span else {
             return;
         };
-        let elapsed = self.clock.now().saturating_sub(started).as_millis();
+        self.publish_finished(span, self.clock.now());
+    }
+
+    /// Publish the final duration for a span that displayed something.
+    ///
+    /// A span opened at a request that never produced a displayable fragment is
+    /// dropped instead: a model with no reasoning must not claim a thought.
+    fn publish_finished(&self, span: ReasoningSpan, now: Millis) {
+        if !span.seen {
+            return;
+        }
+        let elapsed = now.saturating_sub(span.started).as_millis();
         self.publish_inner(
             "reasoning.finished",
             serde_json::json!({
                 "run": self.run.to_string(),
-                "call": at.call,
-                "attempt": at.attempt,
+                "call": span.at.call,
+                "attempt": span.at.attempt,
                 "elapsed_ms": elapsed,
                 "seconds": std::time::Duration::from_millis(elapsed).as_secs_f64(),
             }),
@@ -10047,8 +10123,10 @@ impl automata_agent::Sink for RunSink<'_> {
     fn attempt(&self, call: u32, attempt: u32) {
         // A new attempt is a boundary: the waiting text belongs to the attempt
         // that is over, so it is published under its own number before the new
-        // one can append to a batch.
+        // one can append to a batch. Its reasoning span is closed here too, so
+        // a retry starts with its own timer.
         self.events.flush_delta();
+        self.events.finish_reasoning();
         *lock(&self.at) = Attempt { call, attempt };
     }
 
@@ -10117,6 +10195,9 @@ impl automata_agent::Sink for RunSink<'_> {
                 "outline": outline,
             }),
         );
+        // The context round is the last event before the provider is asked;
+        // the timer starts here so the wait for the first token counts.
+        self.events.begin_reasoning(Attempt { call, attempt });
     }
 
     fn reasoning(&self, fragment: &str) {
@@ -19701,6 +19782,172 @@ job.wait()"#;
             [(1, 1), (1, 1), (2, 1)],
             "every delta names its attempt and call: (attempt, call)"
         );
+    }
+
+    #[test]
+    fn the_request_hook_opens_the_reasoning_span() {
+        use automata_agent::Sink as _;
+
+        let (events, recorder, clock) = batching();
+        let counts = Mutex::new(Counts::default());
+        let sink = RunSink {
+            events,
+            counts: &counts,
+            at: Mutex::new(first()),
+        };
+        sink.request(
+            1,
+            1,
+            &automata_provider::CompletionRequest::new("fixture-model"),
+            &[],
+        );
+        clock.advance(800);
+        sink.reasoning("thought");
+        sink.text("answer");
+
+        let seen = lock(&recorder.events);
+        let elapsed = seen
+            .iter()
+            .find(|(kind, _)| kind == "reasoning.delta")
+            .map(|(_, data)| data["elapsed_ms"].as_u64().unwrap_or(0));
+        assert_eq!(
+            elapsed,
+            Some(800),
+            "the request hook must open the span before the first fragment"
+        );
+        let finished = seen
+            .iter()
+            .find(|(kind, _)| kind == "reasoning.finished")
+            .map(|(_, data)| data["seconds"].as_f64().unwrap_or(0.0));
+        assert_eq!(finished, Some(0.8));
+    }
+
+    #[test]
+    fn reasoning_duration_counts_from_the_request_and_closes_once() {
+        let (events, recorder, clock) = batching();
+        let at = first();
+        events.begin_reasoning(at);
+        clock.advance(1_000);
+        events.reasoning_delta(at, "think ");
+        clock.advance(1_000);
+        events.reasoning_delta(at, "more");
+        clock.advance(1_000);
+        events.emit("turn.delta", serde_json::json!({"text": "answer"}));
+
+        let seen = lock(&recorder.events);
+        let elapsed: Vec<u64> = seen
+            .iter()
+            .filter(|(kind, _)| kind == "reasoning.delta")
+            .map(|(_, data)| data["elapsed_ms"].as_u64().unwrap_or(0))
+            .collect();
+        assert_eq!(
+            elapsed,
+            [1_000, 2_000],
+            "the first fragment already carries the request wait"
+        );
+        let finished: Vec<&Value> = seen
+            .iter()
+            .filter(|(kind, _)| kind == "reasoning.finished")
+            .map(|(_, data)| data)
+            .collect();
+        assert_eq!(finished.len(), 1, "the span closes exactly once");
+        assert_eq!(finished[0]["seconds"], 3.0);
+        assert_eq!(finished[0]["call"], 1);
+        assert_eq!(finished[0]["attempt"], 1);
+        assert_eq!(
+            seen.last().map(|(kind, _)| kind.as_str()),
+            Some("turn.delta"),
+            "the finished event precedes the answer"
+        );
+    }
+
+    #[test]
+    fn a_single_buffered_reasoning_chunk_reports_the_request_wait() {
+        // A gateway may hold the whole summary and send it in one chunk. The
+        // span opened at the request still knows how long the model took.
+        let (events, recorder, clock) = batching();
+        let at = first();
+        events.begin_reasoning(at);
+        clock.advance(7_500);
+        events.reasoning_delta(at, "whole summary");
+        events.finish_reasoning();
+
+        let finished: Vec<Value> = lock(&recorder.events)
+            .iter()
+            .filter(|(kind, _)| kind == "reasoning.finished")
+            .map(|(_, data)| data.clone())
+            .collect();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["seconds"], 7.5);
+    }
+
+    #[test]
+    fn a_call_without_reasoning_publishes_no_finished_thought() {
+        let (events, recorder, clock) = batching();
+        events.begin_reasoning(first());
+        clock.advance(400);
+        events.emit("turn.delta", serde_json::json!({"text": "answer"}));
+
+        assert_eq!(
+            recorder.kinds(),
+            ["turn.delta"],
+            "a span that never displayed anything is not a thought"
+        );
+    }
+
+    #[test]
+    fn a_displayable_block_closes_the_span_before_text() {
+        // The Responses-style path emits the completed block before its answer.
+        // Taking the span there must still produce the final duration.
+        let (events, recorder, clock) = batching();
+        let at = first();
+        events.begin_reasoning(at);
+        clock.advance(1_200);
+        events.reasoning_delta(at, "summary");
+        clock.advance(300);
+        events.reasoning_block(at, "reasoning_content", true);
+
+        assert_eq!(
+            recorder.kinds(),
+            ["reasoning.delta", "reasoning.block", "reasoning.finished"]
+        );
+        let finished: Vec<Value> = lock(&recorder.events)
+            .iter()
+            .filter(|(kind, _)| kind == "reasoning.finished")
+            .map(|(_, data)| data.clone())
+            .collect();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["seconds"], 1.5);
+    }
+
+    #[test]
+    fn a_retry_finishes_the_abandoned_span_under_its_own_attempt() {
+        let (events, recorder, clock) = batching();
+        let first = first();
+        let retry = Attempt {
+            call: 1,
+            attempt: 2,
+        };
+        events.begin_reasoning(first);
+        clock.advance(2_000);
+        events.reasoning_delta(first, "old");
+        clock.advance(500);
+        events.begin_reasoning(retry);
+        clock.advance(500);
+        events.reasoning_delta(retry, "new");
+        clock.advance(500);
+        events.finish_reasoning();
+
+        let finished: Vec<Value> = lock(&recorder.events)
+            .iter()
+            .filter(|(kind, _)| kind == "reasoning.finished")
+            .map(|(_, data)| data.clone())
+            .collect();
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished[0]["attempt"], 1);
+        assert_eq!(finished[0]["seconds"], 2.5);
+        assert_eq!(finished[1]["attempt"], 2);
+        assert_eq!(finished[1]["seconds"], 1.0);
     }
 
     #[test]
