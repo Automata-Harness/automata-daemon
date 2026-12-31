@@ -133,6 +133,8 @@ jobs:
           cd tests/web
           npm ci --ignore-scripts --no-audit --no-fund
           npx playwright install chromium --with-deps
+      - name: Create the shared scratch root
+        run: mkdir -p /tmp/opencode
       - name: Run repository gates (same script as local)
         run: bash scripts/ci/gates.sh
 
