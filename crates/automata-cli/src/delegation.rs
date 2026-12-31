@@ -2791,7 +2791,7 @@ mod tests {
         parent: &SubagentRun,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (program, args) = shell(
-            "printf 'summary sk-canary-0123456789' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 120 > \"$AUTOMATA_SUBAGENT_TOKENS\"; env > env.txt; printf child > child.txt",
+            "while [ ! -f go ]; do sleep 0.01; done; printf 'summary sk-canary-0123456789' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 120 > \"$AUTOMATA_SUBAGENT_TOKENS\"; env > env.txt; printf child > child.txt",
         );
         let child_spec = SubagentSpec {
             task: Some(String::from("review child")),
@@ -2820,6 +2820,7 @@ mod tests {
             child_limit.contains("children") || child_limit.contains("budget"),
             "{child_limit}"
         );
+        fs::write(Path::new(&child.context_dir).join("go"), "1")?;
         wait_until(|| {
             manager
                 .task(&child.id)
