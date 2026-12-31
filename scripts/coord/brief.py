@@ -48,7 +48,7 @@ does not label it.
 A third voice exists for one situation: a landing that conflicted. The resolver
 brief is not "resolve the conflict". It carries the two sides' intent (the item's
 own why and work list, and the item whose landing touched the conflicted paths on
-`automata/dev`), the conflicted paths and region count from the recorded
+`replen/dev`), the conflicted paths and region count from the recorded
 `merge_attempt`, where the resolver works and why, and the three failure modes -
 taking one side wholesale, resolving syntactically, and resolving the text
 without the generated artefact. The reviewer's brief then names the resolution as
@@ -505,7 +505,7 @@ HOUSE_RULES = """\
   most 72 characters, no trailing period, body lines at most 80. The
   `commit-msg` hook is installed and will refuse a bad message.
 - To bring the integration branch into your lane:
-  `git merge -m "chore(lane): bring automata/dev into <ID>" automata/dev`. A bare
+  `git merge -m "chore(lane): bring replen/dev into <ID>" replen/dev`. A bare
   `git merge` produces a subject the hook refuses.
 - Commit as soon as the tree builds and the tests pass, before polishing. Then
   run the evidence, then commit fixups. Leave the tree clean.
@@ -677,16 +677,16 @@ def why_paragraph(item: dispatch.Item) -> str:
 def other_side(
     paths: list[str], items: dict[str, dispatch.Item]
 ) -> tuple[list[tuple[str, dispatch.Item | None]], list[str]]:
-    """Find the items whose landings touched the conflicted paths on automata/dev.
+    """Find the items whose landings touched the conflicted paths on replen/dev.
 
     The board records each landing's item in its merge message (`Item: <ID>`), so
     the other side of a conflict can be named rather than guessed: read the
-    first-parent history of automata/dev for the conflicted paths and take the item
+    first-parent history of replen/dev for the conflicted paths and take the item
     trailers. When no trailer is found - a direct commit, or a bootstrap - the
     commit subjects are returned instead, because a brief that invents an owner
     is worse than one that says which commits it could not attribute.
     """
-    # The history that matters is `automata/dev`'s, and that branch is checked out in
+    # The history that matters is `replen/dev`'s, and that branch is checked out in
     # the coordinator worktree. `board_root()` is not it when the live board
     # lives in the main checkout (a fixture, or before the coordinator worktree
     # carries a board): the main checkout is on `main` and would attribute the
@@ -768,7 +768,7 @@ def render_resolver(item: dispatch.Item, items: dict[str, dispatch.Item]) -> str
         raise SystemExit(msg)
     paths = list(attempt.conflicted_paths)
     # The worktree container is resolved at run time: the re-home moves it
-    # under `.automata/worktrees`, so the printed path must name the one this
+    # under `.replen/worktrees`, so the printed path must name the one this
     # checkout has, not a constant.
     root = dispatch.repo_root()
     worktrees = dispatch.worktrees_dir(root).relative_to(root).as_posix()
@@ -843,7 +843,7 @@ def render_resolver(item: dispatch.Item, items: dict[str, dispatch.Item]) -> str
                 lines.append("")
     elif subjects:
         lines.append(
-            "`automata/dev` could not name an item for the other side; these are the "
+            "`replen/dev` could not name an item for the other side; these are the "
             "commits already on it that touched the conflicted paths:"
         )
         lines.append("")
@@ -851,7 +851,7 @@ def render_resolver(item: dispatch.Item, items: dict[str, dispatch.Item]) -> str
         lines.append("")
     else:
         lines.append(
-            "`automata/dev` has no commit history for these paths that this brief can "
+            "`replen/dev` has no commit history for these paths that this brief can "
             "read. Read the first-parent log of the two sides yourself."
         )
         lines.append("")
@@ -891,7 +891,7 @@ def render_resolver(item: dispatch.Item, items: dict[str, dispatch.Item]) -> str
     )
     lines.append("")
     lines.append(
-        "If the recorded paths no longer conflict, stop and report it: `automata/dev` "
+        "If the recorded paths no longer conflict, stop and report it: `replen/dev` "
         "moved and the recorded attempt is stale. Do not manufacture a conflict to "
         "match the record."
     )
@@ -1378,7 +1378,7 @@ def render(
         lines.append(f"- kind: `{item.kind}`")
         lines.append(f"- commit: `{commit}`")
         # A kind that takes no lane has no lane to name. The audit brief used to
-        # print `automata/dev-<id>` and a worktree path that `start` refuses to
+        # print `replen/dev-<id>` and a worktree path that `start` refuses to
         # create, so the reviewer was told to run its evidence in a directory
         # that cannot exist.
         takes_a_lane = item.kind not in KINDS_WITHOUT_A_LANE
@@ -1434,7 +1434,7 @@ def render(
             )
             lines.append(
                 "2. **No side was taken wholesale, on any path.** A path whose "
-                "resolved blob equals automata/dev's blob is `--ours` on that path, and "
+                "resolved blob equals replen/dev's blob is `--ours` on that path, and "
                 "one that equals the lane's is `--theirs`; the rule is per path, "
                 "so a mixed take is not a merge either. A taken path is accepted "
                 "only when the resolution commit names it in a `Dropped:` line. "

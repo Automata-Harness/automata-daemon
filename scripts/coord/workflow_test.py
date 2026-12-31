@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the workspace's workflow documents.
 
-The typed graph is `automata_plan::workflow`'s: it owns the node kinds, the actions,
-the conditions, the bounds and the DAG rules, and `cargo test -p automata-plan --
+The typed graph is `replen_plan::workflow`'s: it owns the node kinds, the actions,
+the conditions, the bounds and the DAG rules, and `cargo test -p replen-plan --
 workflow` proves them. What Rust cannot answer is whether the *names* a workflow
 writes exist in this repository, because the crate reads no filesystem: the
 catalog is an argument there.
@@ -19,7 +19,7 @@ be refusing nothing:
   output names one of those answers;
 - a gate must be a real file under `scripts/gates/`;
 - a skill must have `<workspace>/skills/<name>/SKILL.toml`;
-- an agent role must be one of `automata-roles`' four `RoleId` values;
+- an agent role must be one of `replen-roles`' four `RoleId` values;
 - a node's `state`, when it has one, must be one of `dispatch.STATES`;
 - an edge endpoint must be a node;
 - and, when the board is present, its transitions are the board's: start moves
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 # The workspace name is resolved by `workspace.py`, the one implementation of
-# it. None means `.automata` is absent, which `main` reports as a cannot-run rather
+# it. None means `.replen` is absent, which `main` reports as a cannot-run rather
 # than reading `.` as an empty tree. The two paths below are set from it once
 # main has ruled the absence out.
 WORKSPACE = workspace_dir(ROOT)
@@ -73,7 +73,7 @@ _ABSENT = ROOT / "no-workspace"
 WORKFLOWS = (WORKSPACE or _ABSENT) / "workflows"
 SKILLS = (WORKSPACE or _ABSENT) / "skills"
 DISPATCH = HERE / "dispatch.py"
-ROLES = ROOT / "crates" / "automata-roles" / "src" / "role.rs"
+ROLES = ROOT / "crates" / "replen-roles" / "src" / "role.rs"
 
 # Where a script command's program may live, relative to the repository root.
 COMMAND_DIRECTORIES = ("scripts/coord", "scripts", "scripts/gates")
@@ -126,7 +126,7 @@ def states() -> tuple[str, ...]:
 
 
 def roles() -> set[str]:
-    """Read the four `RoleId` names from `automata-roles`' source."""
+    """Read the four `RoleId` names from `replen-roles`' source."""
     text = ROLES.read_text(encoding="utf-8")
     return set(re.findall(r'Self::[A-Za-z]+ => "([a-z]+)"', text))
 
@@ -327,7 +327,7 @@ def check_names(document: dict[str, Any], path: Path) -> list[str]:
         for role in agent_roles(item):
             if role not in known_roles:
                 refuse(
-                    f"{where} names role {role!r}; automata-roles defines "
+                    f"{where} names role {role!r}; replen-roles defines "
                     + ", ".join(sorted(known_roles))
                 )
         for skill in skills_of(item):
@@ -599,9 +599,7 @@ def check_lane_board(document: dict[str, Any], path: Path) -> list[str]:
         refuse("`resolve` must be an agent")
     for role in agent_roles(resolve):
         if role not in roles():
-            refuse(
-                f"`resolve` names role {role!r}, which automata-roles does not define"
-            )
+            refuse(f"`resolve` names role {role!r}, which replen-roles does not define")
     resolver_actions = actions(resolve)
     resolver_outputs = [
         action.get("output") for action in resolver_actions if isinstance(action, dict)

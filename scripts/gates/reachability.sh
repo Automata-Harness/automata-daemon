@@ -24,7 +24,7 @@ check_help() {
         ;;
     esac
 }
-check_help automata "usage: automata <verb>"
-check_help automatad "serve"
-check_help automata-web "usage: automata-web"
+check_help replen "usage: replen <verb>"
+check_help replend "serve"
+check_help replen-web "usage: replen-web"
 echo "reachability: daemon CLI help surfaces clean"

@@ -8,10 +8,10 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
-repository = "https://github.com/Automata-Harness/automata-daemon"
-homepage = "https://github.com/Automata-Harness/automata"
+repository = "https://github.com/replen-harness/replen-daemon"
+homepage = "https://github.com/replen-harness/replen"
 readme = "README.md"
-keywords = ["automata", "ai", "cli", "terminal"]
+keywords = ["replen", "ai", "cli", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
@@ -138,7 +138,7 @@ gix = { version = "0.90.0", default-features = false, features = [
 # moves to 0.27. A grammar compiled at one ABI cannot be handed to a parser
 # from another, so the pin is what lets a pattern search parse with the same
 # grammar the code graph parses with, instead of linking a second tree-sitter
-# and a second grammar set. 0.38.7 is the version `automata-tools` was built and
+# and a second grammar set. 0.38.7 is the version `replen-tools` was built and
 # tested against, not the newest 0.25-compatible release - that is 0.40.1.
 ast-grep-core = "0.38.7"
 # HTTP (R2.7). `reqwest` is the client the item names, and two of its defaults

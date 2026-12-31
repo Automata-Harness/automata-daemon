@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export the skill trace set and keep the coverage report current.
 
-`automata_skills::coverage` answers "do we have skills for almost all use cases"
+`replen_skills::coverage` answers "do we have skills for almost all use cases"
 from four inputs: a trace set of recorded sessions, the class rules, the
 installed catalog and the clean-room material. Three of those are files this
 tree already keeps. The trace set is the one that has to be exported, and this
@@ -10,7 +10,7 @@ work ran: an item's title and prose are the task, its `skills:` field is the
 skill the session named, and its `scope` is the paths the work touched.
 
 The split is deliberate. The board is read here, by the board's own parser, so
-`automata-skills` never depends on `.automata/todo/`; the decision is in Rust, so the
+`replen-skills` never depends on `.replen/todo/`; the decision is in Rust, so the
 matrix has one implementation and the gate runs it.
 
 `--write` refreshes the snapshot and the report, and the diff is the review.
@@ -52,7 +52,7 @@ from workspace import workspace_dir  # noqa: E402
 TRACES = Path("docs/_meta/skill-traces.jsonl")
 
 # The header line's format marker, mirrored from `coverage::TRACES_FORMAT`.
-FORMAT = "automata-skill-coverage-traces 1"
+FORMAT = "replen-skill-coverage-traces 1"
 
 # How much of a session's prose the matrix carries. The task text is read by the
 # class words and by the trigger check, and both are content-word matches: 300
@@ -61,7 +61,7 @@ FORMAT = "automata-skill-coverage-traces 1"
 TASK_LIMIT = 300
 
 # The crate and the test file that own the decision.
-CRATE = "automata-skills"
+CRATE = "replen-skills"
 TEST = "coverage_report"
 CHECK_TEST = "the_committed_report_is_current"
 WRITE_TEST = "write_the_report"

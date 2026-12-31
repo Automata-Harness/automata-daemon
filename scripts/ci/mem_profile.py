@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Profile automatad memory growth against a local mock provider.
+"""Profile replend memory growth against a local mock provider.
 
-Starts a fresh workspace, a scripted local SSE provider and automatad, runs
+Starts a fresh workspace, a scripted local SSE provider and replend, runs
 --prompts completed rounds (2 KiB prompt and answer each), and prints JSON with
 per-prompt VmRSS/VmHWM samples, anonymous smaps chunks and API payload sizes.
 Exits 1 when the final VmRSS exceeds --max-rss-kb.
@@ -122,7 +122,7 @@ def smaps_anonymous(pid: int) -> dict:
 
 def request(port: int, method: str, path: str, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
-    headers = {"X-Automata-UI": "1"}
+    headers = {"X-Replen-UI": "1"}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -135,27 +135,27 @@ def request(port: int, method: str, path: str, body=None):
 
 
 def resolve_python() -> pathlib.Path:
-    explicit = os.environ.get("AUTOMATA_PYTHON_PATH")
+    explicit = os.environ.get("REPLEN_PYTHON_PATH")
     if explicit:
         return pathlib.Path(explicit)
     repo = pathlib.Path(__file__).resolve().parents[2]
     for candidate in (
-        repo.parent / "automata-base" / "python",
+        repo.parent / "replen-base" / "python",
         repo.parent / "base" / "python",
         repo.parent.parent / "components" / "base" / "python",
     ):
-        if (candidate / "automata_runtime" / "__init__.py").is_file():
+        if (candidate / "replen_runtime" / "__init__.py").is_file():
             return candidate
-    raise SystemExit("cannot find automata_runtime; set AUTOMATA_PYTHON_PATH")
+    raise SystemExit("cannot find replen_runtime; set REPLEN_PYTHON_PATH")
 
 
 def run_profile(args, workdir: pathlib.Path, provider_port: int) -> dict:
     ws = workdir / "ws"
     home = workdir / "home"
     state_dir = workdir / "state"
-    for directory in (ws / ".automata", home / ".automata", state_dir):
+    for directory in (ws / ".replen", home / ".replen", state_dir):
         directory.mkdir(parents=True, exist_ok=True)
-    (home / ".automata" / "config.toml").write_text(
+    (home / ".replen" / "config.toml").write_text(
         f"""schema_version = 1
 [providers.catalog.local-fixture]
 kind = "local"
@@ -175,7 +175,7 @@ vision = false
 max_size = 4
 """
     )
-    (ws / ".automata" / "config.toml").write_text(
+    (ws / ".replen" / "config.toml").write_text(
         'version = "1.0"\n\n[permissions]\nmode = "allow"\n'
     )
     port = free_port()
@@ -184,8 +184,8 @@ max_size = 4
         {
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home),
-            "AUTOMATA_STATE_DIR": str(state_dir),
-            "AUTOMATA_PYTHON_PATH": str(resolve_python()),
+            "REPLEN_STATE_DIR": str(state_dir),
+            "REPLEN_PYTHON_PATH": str(resolve_python()),
         }
     )
     if args.malloc_arena_max is not None:
@@ -199,7 +199,7 @@ max_size = 4
             "--root",
             str(ws),
             "--socket",
-            str(ws / "automata.sock"),
+            str(ws / "replen.sock"),
             "--web-port",
             str(port),
             "--headless",
@@ -285,7 +285,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--prompts", type=int, default=110)
     parser.add_argument(
-        "--binary", type=pathlib.Path, default=repo / "target" / "release" / "automatad"
+        "--binary", type=pathlib.Path, default=repo / "target" / "release" / "replend"
     )
     parser.add_argument("--max-rss-kb", type=int, default=0)
     parser.add_argument("--malloc-arena-max", type=int)
@@ -300,7 +300,7 @@ def main() -> int:
     provider_port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     workdir = args.workdir or pathlib.Path(
-        tempfile.mkdtemp(prefix="automata-mem-profile-")
+        tempfile.mkdtemp(prefix="replen-mem-profile-")
     )
     if args.workdir and args.workdir.exists():
         shutil.rmtree(args.workdir)

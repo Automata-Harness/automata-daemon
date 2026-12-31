@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const target = process.env.AUTOMATA_TARGET_DIR || path.join(root, 'target');
+const target = process.env.REPLEN_TARGET_DIR || path.join(root, 'target');
 const artifacts = path.join(root, 'tests/web/artifacts');
 fs.mkdirSync(artifacts, { recursive: true });
 
@@ -106,13 +106,13 @@ function makeFixture() {
 const fixture = makeFixture();
 await new Promise((resolve) => fixture.server.listen(0, '127.0.0.1', resolve));
 const fixturePort = fixture.server.address().port;
-const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'automata-web-daemon-'));
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automata-web-daemon-state-'));
-const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automata-web-daemon-home-'));
-fs.mkdirSync(path.join(ws, '.automata'), { recursive: true });
-fs.mkdirSync(path.join(homeDir, '.automata'), { recursive: true });
+const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'replen-web-daemon-'));
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'replen-web-daemon-state-'));
+const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'replen-web-daemon-home-'));
+fs.mkdirSync(path.join(ws, '.replen'), { recursive: true });
+fs.mkdirSync(path.join(homeDir, '.replen'), { recursive: true });
 fs.writeFileSync(
-  path.join(homeDir, '.automata/config.toml'),
+  path.join(homeDir, '.replen/config.toml'),
   `schema_version = 1
 [providers.catalog.local-fixture]
 kind = "local"
@@ -133,7 +133,7 @@ max_size = 4
 `,
 );
 fs.writeFileSync(
-  path.join(ws, '.automata/workspace.toml'),
+  path.join(ws, '.replen/workspace.toml'),
   `version = "1.0"
 
 [permissions]
@@ -144,19 +144,19 @@ mode = "allow"
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 function resolvePython() {
-  if (process.env.AUTOMATA_PYTHON_PATH) return process.env.AUTOMATA_PYTHON_PATH;
+  if (process.env.REPLEN_PYTHON_PATH) return process.env.REPLEN_PYTHON_PATH;
   for (const candidate of [
     path.join(root, 'python'),
-    path.join(root, '..', 'automata-base', 'python'),
+    path.join(root, '..', 'replen-base', 'python'),
     path.join(root, '..', 'base', 'python'),
     path.join(root, '..', '..', 'components', 'base', 'python'),
   ]) {
-    if (fs.existsSync(path.join(candidate, 'automata_runtime'))) return candidate;
+    if (fs.existsSync(path.join(candidate, 'replen_runtime'))) return candidate;
   }
-  return path.join(root, '..', 'automata-base', 'python');
+  return path.join(root, '..', 'replen-base', 'python');
 }
 const server = spawn(
-  path.join(target, 'debug/automata-web'),
+  path.join(target, 'debug/replen-web'),
   ['--port', String(port), '--daemon-workspace', ws],
   {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -165,8 +165,8 @@ const server = spawn(
       ...process.env,
       HOME: homeDir,
       XDG_CONFIG_HOME: homeDir,
-      AUTOMATA_STATE_DIR: stateDir,
-      AUTOMATA_PYTHON_PATH: resolvePython(),
+      REPLEN_STATE_DIR: stateDir,
+      REPLEN_PYTHON_PATH: resolvePython(),
     },
   },
 );
@@ -190,7 +190,7 @@ async function waitHealth() {
 async function post(body) {
   const res = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify(body),
   });
   return await res.json();
@@ -244,7 +244,7 @@ try {
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.getByTestId('session-title').waitFor();
 
-  await test('daemon-backed web opens with real automatad session', async () => {
+  await test('daemon-backed web opens with real replend session', async () => {
     assert(await page.getByTestId('composer-input').isVisible(), 'composer visible');
     assert(await page.getByTestId('ui-document').isVisible(), 'shared document visible');
     assert(

@@ -18,17 +18,17 @@ if command -v rustup >/dev/null; then
     *)
         # A toolchain may carry the target directory without a rustup manifest
         # entry; let cargo decide whether the target is usable below.
-        if ! cargo build -q -p automata-ui-web --target wasm32-unknown-unknown --release --locked; then
+        if ! cargo build -q -p replen-ui-web --target wasm32-unknown-unknown --release --locked; then
             echo "build-web: wasm32-unknown-unknown target is unavailable" >&2
             exit 2
         fi
         ;;
     esac
 fi
-cargo build -p automata-ui-web --target wasm32-unknown-unknown --release --locked
-mkdir -p crates/automata-web/static
-wasm-bindgen --target web --out-dir crates/automata-web/static --out-name app "$TARGET/wasm32-unknown-unknown/release/automata_ui_web.wasm"
-cp crates/automata-ui-web/index.html crates/automata-web/static/index.html
-cp crates/automata-ui-web/styles.css crates/automata-web/static/styles.css
-cp crates/automata-ui-web/boot.js crates/automata-web/static/boot.js
-cargo build -p automata-web --locked
+cargo build -p replen-ui-web --target wasm32-unknown-unknown --release --locked
+mkdir -p crates/replen-web/static
+wasm-bindgen --target web --out-dir crates/replen-web/static --out-name app "$TARGET/wasm32-unknown-unknown/release/replen_ui_web.wasm"
+cp crates/replen-ui-web/index.html crates/replen-web/static/index.html
+cp crates/replen-ui-web/styles.css crates/replen-web/static/styles.css
+cp crates/replen-ui-web/boot.js crates/replen-web/static/boot.js
+cargo build -p replen-web --locked

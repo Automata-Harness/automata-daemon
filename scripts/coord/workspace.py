@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The workspace directory, resolved against a checkout.
 
-The flip (H8.115e) renamed the workspace directory to `.automata`; H8.115g removed
+The flip (H8.115e) renamed the workspace directory to `.replen`; H8.115g removed
 the old-name fallback once the migration window closed, so a checkout before
 the flip is out of scope and the resolver answers one name. Every live script
 that reads the workspace asks here instead of spelling it.
@@ -25,7 +25,7 @@ from pathlib import Path
 
 # The one name the workspace directory has. The tuple stays so every reader
 # keeps one shape; a second entry would be the fallback H8.115g removed.
-NAMES = (".automata",)
+NAMES = (".replen",)
 
 
 def workspace_dir(root: Path, probe: str = "") -> Path | None:
@@ -33,7 +33,7 @@ def workspace_dir(root: Path, probe: str = "") -> Path | None:
 
     `probe` is a subpath that must be a directory under the candidate, so the
     board asks for `todo` and the worktree container asks for `worktrees`
-    without mistaking a stray empty `.automata` for the workspace.
+    without mistaking a stray empty `.replen` for the workspace.
     """
     for name in NAMES:
         candidate = root / name

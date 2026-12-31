@@ -52,7 +52,7 @@ milestone: M1
 kind: implement
 state: closed
 skills: [graph-modeling, technical-writing]
-scope: ["crates/automata-graph/src/**", "docs/**"]
+scope: ["crates/replen-graph/src/**", "docs/**"]
 commit: 0123456789abcdef0123456789abcdef01234567
 ---
 
@@ -74,7 +74,7 @@ milestone: M1
 kind: implement
 state: open
 skills: [graph-modeling]
-scope: ["crates/automata-graph/src/**"]
+scope: ["crates/replen-graph/src/**"]
 ---
 
 # X1.2 - A planned session
@@ -87,7 +87,7 @@ This item has not run, so it is not a session.
 
 def board(root: Path, *items: str) -> Path:
     """Build a workspace root holding the given item files."""
-    todo = root / ".automata" / "todo"
+    todo = root / ".replen" / "todo"
     todo.mkdir(parents=True, exist_ok=True)
     for index, body in enumerate(items):
         (todo / f"X1.{index + 1}.md").write_text(body, encoding="utf-8")
@@ -108,7 +108,7 @@ def case_one_session_per_recorded_item() -> None:
         trace = json.loads(lines[1])
         assert trace["id"] == "X1.1", trace
         assert trace["skills"] == ["graph-modeling", "technical-writing"], trace
-        assert trace["paths"] == ["crates/automata-graph/src/**", "docs/**"], trace
+        assert trace["paths"] == ["crates/replen-graph/src/**", "docs/**"], trace
         assert trace["labels"] == ["kind/implement", "milestone/M1"], trace
         assert trace["task"].startswith("A recorded session"), trace
         assert "Task level:" not in trace["task"], trace
