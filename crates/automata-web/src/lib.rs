@@ -247,7 +247,7 @@ const MAX_PROMPT_CHARS: usize = 20_000;
 /// Maximum JSON body accepted by the mutating action route.
 pub const MAX_ACTION_BODY_BYTES: usize = 1024 * 1024;
 /// Default burst of mutating actions allowed per rate window.
-pub const DEFAULT_ACTION_LIMIT: u32 = 120;
+pub const DEFAULT_ACTION_LIMIT: u32 = 600;
 /// Default rate window for mutating actions.
 pub const DEFAULT_ACTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Default loopback port for the daemon-hosted web surface.
