@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic board tool for the automata work graph.
+"""Deterministic board tool for the replen work graph.
 
 This script is the coordinator. It reads the board (`todo/*.md` under the
 workspace directory), computes what can run, records reports and verdicts,
@@ -43,11 +43,11 @@ Three transitions are sealed: `merge`, `close` and `reopen`. No command may add
 a fourth path through them, because those are the three that decide whether the
 board can be trusted: a merge needs a passing verdict from a recorded reviewer,
 an item becomes done only through a merge commit that is an ancestor of
-`automata/dev` - or, for the one kind that lands no code, through the verdict on the
+`replen/dev` - or, for the one kind that lands no code, through the verdict on the
 commit it audited - and a reopen needs a finding and a reviewer.
 `SEALED_CONDITIONS` names every condition each one requires, and the refusal that
 carries it; the same three are types in
-`crates/automata-orchestrator/src/transition.rs`, and a test there holds the two
+`crates/replen-orchestrator/src/transition.rs`, and a test there holds the two
 implementations to the same conditions.
 
 One kind takes no lane: an `audit` writes nothing, so `start` refuses it. That
@@ -56,8 +56,8 @@ with no `start` and no `merge` in it. A board where every route to `in-review`
 ran through a lane would have a kind that could never produce its stated product.
 
 Graph-impact conflicts are the one question the item files cannot answer: two
-disjoint scopes can still reach one shared node. `plan` asks `automata-coord`, the
-Rust bridge in `crates/automata-coord`, over stdin - one graph read, one scheduler
+disjoint scopes can still reach one shared node. `plan` asks `replen-coord`, the
+Rust bridge in `crates/replen-coord`, over stdin - one graph read, one scheduler
 answer. The graph has four states and they are not interchangeable: absent or
 empty means the workspace was never indexed, so the question is not asked and
 the wave proceeds from the conflicts the board can compute itself - scope
@@ -82,7 +82,7 @@ Commands
     report ID --commit SHA [--evidence TEXT]
                              implementer report: state in-review. An `audit`
                              reports from `open` without a lane, and the commit
-                             it names must already be on automata/dev
+                             it names must already be on replen/dev
     report ID --blocked TEXT implementer is stuck: state open, blocked_by set
     review ID --verdict pass|fail [--findings TEXT] [--commit SHA]
                              a reviewer's verdict. --commit names the commit
@@ -111,10 +111,10 @@ Commands
     close ID --outcome cancelled|superseded [--reason TEXT]
     reconcile ID [--merge-commit SHA] [--gate CMD]
                              close an item whose reviewed work already landed;
-                             proves the commit is on automata/dev and the tree is green
+                             proves the commit is on replen/dev and the tree is green
     bootstrap ID --commit SHA
                              close the one item that created the repository;
-                             refuses once automata/dev exists
+                             refuses once replen/dev exists
     waves                    print remaining waves
     index --check|--write    compare INDEX.md's item rows to the item files, or
                              regenerate them in place; every other section is
@@ -174,7 +174,7 @@ REQUIRED_SIZE = "S"
 # An item file is `<root>/<workspace>/todo/<ID>.md`, so the checkout root is
 # three parents up from it.
 ROOT_PARENT = 3
-# The `automata-coord impact` line shapes: `graph<TAB>state`,
+# The `replen-coord impact` line shapes: `graph<TAB>state`,
 # `cut<TAB>scope<TAB>budget<TAB>matched<TAB>path...`, and
 # `<verb><TAB>item<TAB>reason`.
 GRAPH_FIELDS = 2
@@ -328,8 +328,8 @@ STATES = (STATE_OPEN, STATE_IN_PROGRESS, STATE_IN_REVIEW, STATE_CLOSED)
 KINDS = ("implement", "fix", "test", "docs", "audit", "conflict", "migrate", "epic")
 
 # The branch namespace every branch the board makes lives under. The workspace
-# is `automata`, so its branches are `automata/*`; a future rename is this one value.
-BRANCH_NAMESPACE = "automata"
+# is `replen`, so its branches are `replen/*`; a future rename is this one value.
+BRANCH_NAMESPACE = "replen"
 
 # The integration branch: the tree a lane is based on, and the tree an `audit`
 # verifies. Named once because two commands now ask "did this land?", and a
@@ -343,10 +343,10 @@ INTEGRATION_BRANCH = f"{BRANCH_NAMESPACE}/dev"
 LANE_BRANCH_PREFIX = INTEGRATION_BRANCH
 RESOLVE_BRANCH_PREFIX = f"{BRANCH_NAMESPACE}/resolve"
 
-# The workspace directory's name. H8.115e renamed the tree to `.automata` and
+# The workspace directory's name. H8.115e renamed the tree to `.replen` and
 # H8.115g removed the old-name fallback; every path the coordinator generates
 # is built from this one name.
-WORKSPACE_DIR = ".automata"
+WORKSPACE_DIR = ".replen"
 
 # The board paths a lane may change, and only when the item's scope names them:
 # every file under the board tree that is not one item's row. The design of
@@ -430,11 +430,11 @@ VERDICTS = ("pass", "fail")
 #   merge    in-review -> closed    a merge needs a passing verdict from a
 #                                   recorded reviewer
 #   close    any live -> closed     an item becomes done only through a merge
-#                                   commit that is an ancestor of automata/dev
+#                                   commit that is an ancestor of replen/dev
 #   reopen   closed -> in-progress  a reopen needs a finding and a reviewer,
 #                                   never a bare state edit
 #
-# `crates/automata-orchestrator/src/transition.rs` carries the same three as types an
+# `crates/replen-orchestrator/src/transition.rs` carries the same three as types an
 # extension surface cannot express, and it names these conditions in this
 # vocabulary. Two implementations of one rule drift apart in silence unless
 # something reads both, so a test in that crate reads this table: renaming a
@@ -1515,7 +1515,7 @@ def glob_overlaps(left: str, right: str) -> bool:
     often enough to have hidden a real disagreement, because it does not ask
     whether the *matcher* would put the two patterns on one path. So the
     matcher is asked first, in both directions: `crates/*/src/**` against the
-    path another item names, `crates/automata-budget/src/x.rs`, is a conflict
+    path another item names, `crates/replen-budget/src/x.rs`, is a conflict
     precisely because the first pattern reaches the second's path. A scheduler
     whose conflict rule and whose scope rule are two different languages lets a
     wave be dispatched onto files only one lane named, which is the defect this
@@ -1551,7 +1551,7 @@ def glob_matches(pattern: str, path: str) -> bool:
     """Whether a repo-relative path is inside one scope pattern.
 
     The scope language is a directory tree (`crates/x/**`), a wildcard in the
-    last segment (`crates/automata-tools/src/fs*.rs`), a bare name that matches at
+    last segment (`crates/replen-tools/src/fs*.rs`), a bare name that matches at
     any depth (`Cargo.toml`), or an exact path.
 
     # Why the part before `/**` is a glob and not a prefix
@@ -1720,14 +1720,14 @@ def carried_paths(
 # record was short of what the Work required - A6.19 needed the permissions
 # action and the shipped-skill list, H8.140 needed the fields table its own test
 # parses, H9.2b needed the conformance suite and two dispatchers, X7.5b needed
-# `automata-sandbox` and `automata-tools`, S5.4c needed the gate script and the documented
+# `replen-sandbox` and `replen-tools`, S5.4c needed the gate script and the documented
 # test - and every one of them was discoverable before dispatch. Each cost a
 # merge-gate refusal or a review round.
 #
 # The table below is the one machine-readable copy. Three documents carry the
 # same rows in their own voice - `scripts/coord/fields.md` (the table of
 # record, beside the code), `docs/runbook-coordinator.md` and the item template
-# in `.automata/todo/SPEC.md` - and a test compares all four, so a row that is
+# in `.replen/todo/SPEC.md` - and a test compares all four, so a row that is
 # corrected in one place and not the others reddens rather than drifting.
 #
 # The mechanical half is deliberately narrow, and the narrowness is the design.
@@ -1812,7 +1812,7 @@ FORCED_FILES = (
         trigger="a display or wire kind",
         paths=(),
         code=None,
-        applies=("crates/automata-tui/src/**", "crates/automata-proto/src/**"),
+        applies=("crates/replen-tui/src/**", "crates/replen-proto/src/**"),
         why=(
             "every file that renders it, or the item says which one it is not "
             "changing and why"
@@ -1842,9 +1842,9 @@ ITEM_ID = re.compile(r"\b[A-Z][A-Z0-9]*\d+\.[0-9]+[a-z]?\b")
 
 GATE_STEP_PATHS = ("scripts/gates/offline.sh", "scripts/gates/exit_codes_test.sh")
 
-# A scope claim that names one installed skill: `.automata/skills/<name>/**` or
-# `.automata/skills/<name>/SKILL.toml`. The name segment is literal, so the wildcard
-# claim `.automata/skills/**` names no skill and the rule does not guess at one, the
+# A scope claim that names one installed skill: `.replen/skills/<name>/**` or
+# `.replen/skills/<name>/SKILL.toml`. The name segment is literal, so the wildcard
+# claim `.replen/skills/**` names no skill and the rule does not guess at one, the
 # same way a wildcard crate segment names no crate.
 SKILL_CLAIM = re.compile(
     rf"^{re.escape(WORKSPACE_DIR)}/skills/([^/*?\[\]]+)/(?:\*\*|SKILL\.toml)$"
@@ -1855,11 +1855,11 @@ SKILL_CLAIM = re.compile(
 # the index the same test's crate doc requires in that commit. Both are read
 # from the workspace marker, so the flip that renames the directory moves them.
 SKILL_REGISTRATION_PATHS = (
-    "crates/automata-skills/tests/shipped.rs",
+    "crates/replen-skills/tests/shipped.rs",
     f"{WORKSPACE_DIR}/skills/README.md",
 )
 
-# A scope claim that names one crate: `crates/automata-x/src/**`. The segment is a
+# A scope claim that names one crate: `crates/replen-x/src/**`. The segment is a
 # literal, so a wildcard claim (`crates/*/Cargo.toml`) names no crate and the
 # rule that asks whether that crate exists does not guess at one.
 CRATE_SCOPE = re.compile(r"^crates/([A-Za-z0-9_.-]+)(?:/|$)")
@@ -1890,7 +1890,7 @@ FORCED_PATH_CODES = (
 # Every code `skill_registration_problems` can emit. It is a second set rather
 # than an entry in `FORCED_PATH_CODES` because that tuple is pinned by a loop
 # over three documents - `fields.md`, `docs/runbook-coordinator.md` and the item
-# template in `.automata/todo/SPEC.md` - and the other two are outside a skill lane's
+# template in `.replen/todo/SPEC.md` - and the other two are outside a skill lane's
 # scope. The row this code documents lives in `fields.md` alone, in the
 # subsection that says why it has not been promoted into the compared table.
 # The agreement test compares that row with this tuple and with the code the
@@ -1934,7 +1934,7 @@ def claims_another_item(item: Item, path: str, items: dict[str, Item]) -> bool:
 
     H8.2's amended Work is the model sentence: "The **rank** half of that
     sentence is H8.2b's: `first_difference` lives in
-    `crates/automata-knowledge/tests/golden.rs`, which this item's scope excludes, so
+    `crates/replen-knowledge/tests/golden.rs`, which this item's scope excludes, so
     this item cannot complete it and the record names where it went." A record
     that names the path and the item that owns it has said where the work went;
     a record that names neither has lost the path, which is the defect.
@@ -1962,7 +1962,7 @@ def item_tree(item: Item) -> Path | None:
     """Resolve the checkout the item's paths are relative to.
 
     `item.path` is `<root>/<workspace>/todo/<id>.md`, so two levels up is the
-    tree the board was read from - the coordinator worktree on `automata/dev` when the
+    tree the board was read from - the coordinator worktree on `replen/dev` when the
     coordinator validates, which is the tree the lane is cut from. A board
     directory handed to `--todo-dir` outside that shape yields None, and the
     rule then judges nothing: a check that cannot see the tree must not invent
@@ -2124,10 +2124,10 @@ def forced_path_problems(item: Item, items: dict[str, Item]) -> list[str]:
 
 # ------------------------------------------------------ a new skill
 #
-# Installing a skill moves the catalog count. `crates/automata-skills/tests/shipped.rs`
+# Installing a skill moves the catalog count. `crates/replen-skills/tests/shipped.rs`
 # pins `SHIPPED` and its `every_shipped_skill_parses` fails with "the catalog
 # installs a skill the shipped list does not name: left: 51, right: 50", and the
-# same test's crate doc requires `.automata/skills/README.md` in that commit. Both
+# same test's crate doc requires `.replen/skills/README.md` in that commit. Both
 # files sit outside a skill item's obvious scope, so five items - U1a to U1e -
 # carried the same short record, and the first lane to reach the defect blocked
 # rather than widen its own scope.
@@ -2148,11 +2148,11 @@ def forced_path_problems(item: Item, items: dict[str, Item]) -> list[str]:
 def skill_registration_problems(item: Item, items: dict[str, Item]) -> list[str]:
     """Refusals for a scope that installs a skill without its registration.
 
-    A scope claim naming `.automata/skills/<name>/**` or `.automata/skills/<name>/SKILL.toml`
+    A scope claim naming `.replen/skills/<name>/**` or `.replen/skills/<name>/SKILL.toml`
     for a name the tree does not have is the item that installs that skill. The
     catalog then holds one more skill than `SHIPPED` names, and
-    `crates/automata-skills/tests/shipped.rs` fails on the count. Both that file and
-    `.automata/skills/README.md` travel with the skill, or the Work names the item
+    `crates/replen-skills/tests/shipped.rs` fails on the count. Both that file and
+    `.replen/skills/README.md` travel with the skill, or the Work names the item
     that registers them.
 
     The refusal names both paths and the assertion that fails without them, so
@@ -2187,7 +2187,7 @@ def skill_registration_problems(item: Item, items: dict[str, Item]) -> list[str]
             f"{item.id}: BOARD_SCOPE_MISSING_SKILL_REGISTRATION: `{claim}` "
             f"names the skill `{name}`, which the tree does not have, so this "
             "item installs it - and installing a skill moves the catalog count, "
-            "so `crates/automata-skills/tests/shipped.rs` (which pins `SHIPPED` and "
+            "so `crates/replen-skills/tests/shipped.rs` (which pins `SHIPPED` and "
             'fails with "the catalog installs a skill the shipped list does not '
             f'name") and `{WORKSPACE_DIR}/skills/README.md` travel with it; '
             "`scope` does "
@@ -2294,7 +2294,7 @@ def scope_head(pattern: str) -> str:
 
     `crates/*/src/**` yields `crates`, because the wildcard may stand for any
     crate and only `crates` itself is a path the pattern promises exists.
-    `crates/automata-budget/src/**` yields `crates/automata-budget/src`, and an entry with
+    `crates/replen-budget/src/**` yields `crates/replen-budget/src`, and an entry with
     no wildcard at all yields the whole path.
     """
     text = pattern.rstrip("/").removesuffix("/**")
@@ -2344,7 +2344,7 @@ def dead_scope_entries(item: Item, root: Path, ref: str) -> list[str]:
     a claim, so `scope_problems` looks like it is enforcing a rule it can never
     fire on, and `glob_overlaps` lets two lanes be dispatched onto files only
     one of them named. H8.127 lost a merge to the matcher half of this bug; the
-    record half is any typo, such as `crates/automata-budgte/src/**`, which matches
+    record half is any typo, such as `crates/replen-budgte/src/**`, which matches
     nothing and silently conflicts with nothing.
 
     # Why the test is "under an existing directory", not "matches no path"
@@ -2357,7 +2357,7 @@ def dead_scope_entries(item: Item, root: Path, ref: str) -> list[str]:
     routes around.
 
     What a typo cannot imitate is the *shape* of the miss. `crates` is a
-    directory in the tree and `crates/automata-budgte` is not, so the entry claims a
+    directory in the tree and `crates/replen-budgte` is not, so the entry claims a
     child of something that exists and is absent: the item either misspelled a
     sibling or kept a stale claim, and both are record defects worth a refusal.
 
@@ -2403,14 +2403,14 @@ def merge_paths(root: Path) -> list[str] | None:
 
     That was the rule, and it is wrong for the commonest case on this board. A
     lane whose tip is a single commit has one parent and the rule happens to
-    hold, which is why it survived. But a lane that brought `automata/dev` up to date
+    hold, which is why it survived. But a lane that brought `replen/dev` up to date
     - which the brief instructs, and which 25-commits-behind lanes must - has a
     **merge commit** as its tip, and `MERGE_HEAD^1` is then the lane's
-    pre-merge tip, not `automata/dev`. The diff becomes the `automata/dev` work the lane
+    pre-merge tip, not `replen/dev`. The diff becomes the `replen/dev` work the lane
     pulled in, and the item's own files never appear in it.
 
-    Reproduced in a four-commit repository: lane work `laneonly.txt`, `automata/dev`
-    work `devonly.txt`, lane merges `automata/dev` in. The old rule reported
+    Reproduced in a four-commit repository: lane work `laneonly.txt`, `replen/dev`
+    work `devonly.txt`, lane merges `replen/dev` in. The old rule reported
     `devonly.txt`; the rule below reports `laneonly.txt`.
 
     The failure mode is worse than a false refusal. A lane-merged branch whose
@@ -2509,7 +2509,7 @@ def running_conflict(
     (`scope=True`), that lane is the only evidence the next candidate would
     share the tree with it, so the declared scope is compared as well. When the
     graph answered, `scope=False`: its silence on a pair is the answer, so the
-    scope text must not override it. R2.30b held `python/automata_runtime/**` while
+    scope text must not override it. R2.30b held `python/replen_runtime/**` while
     the graph was absent and `plan` offered R2.31 under its `ai/**`; that is
     the case `scope=True` exists for. `running` is the set `compute_plan`
     already builds for the impact call: an in-progress item that holds a lane,
@@ -2543,14 +2543,14 @@ def machine_headroom() -> tuple[int, float, int]:
     """Cores, one-minute load and available memory in GiB.
 
     This is the only place the process asks the machine anything, and it is
-    injectable on purpose: `AUTOMATA_CORES`, `AUTOMATA_LOAD` and `AUTOMATA_MEM_GIB` override it,
+    injectable on purpose: `REPLEN_CORES`, `REPLEN_LOAD` and `REPLEN_MEM_GIB` override it,
     so a test can assert the lane arithmetic without depending on whatever else
     the host is doing. A test that reads real load passes on an idle machine and
     fails on a busy one, which is a test that measures the wrong thing.
     """
-    cores_raw = os.environ.get("AUTOMATA_CORES") or ""
-    load_raw = os.environ.get("AUTOMATA_LOAD") or ""
-    mem_raw = os.environ.get("AUTOMATA_MEM_GIB") or ""
+    cores_raw = os.environ.get("REPLEN_CORES") or ""
+    load_raw = os.environ.get("REPLEN_LOAD") or ""
+    mem_raw = os.environ.get("REPLEN_MEM_GIB") or ""
     try:
         cores = int(cores_raw) if cores_raw else (os.cpu_count() or 1)
     except ValueError:
@@ -2600,13 +2600,13 @@ def total_memory_gib() -> int:
 def available_memory_gib() -> int:
     """Free plus reclaimable memory, which is the transient pressure number.
 
-    `AUTOMATA_FREE_MEM_GIB` overrides it, beside the cores and total-memory
+    `REPLEN_FREE_MEM_GIB` overrides it, beside the cores and total-memory
     overrides `machine_headroom` honours, so a test can drive the free-memory
     floor without depending on what the host has left. A value that is not an
     integer reads as `0`, the same "the host will not tell us" answer
     `meminfo` gives, rather than as a full machine.
     """
-    raw = os.environ.get("AUTOMATA_FREE_MEM_GIB") or ""
+    raw = os.environ.get("REPLEN_FREE_MEM_GIB") or ""
     if raw:
         try:
             return int(raw)
@@ -2765,17 +2765,17 @@ def lane_report(max_subagents: int, already_running: int = 0) -> dict[str, Any]:
 
 
 def impact_helper() -> Path:
-    """Find the `automata-coord` binary that answers the graph-impact question.
+    """Find the `replen-coord` binary that answers the graph-impact question.
 
-    `AUTOMATA_COORD` overrides it for tests. The default is the binary beside the
+    `REPLEN_COORD` overrides it for tests. The default is the binary beside the
     board's own checkout, not `repo_root()`: a linked worktree builds its own
     `target/`, and the hint the refusal prints tells the caller to build in the
     tree the board runs from.
     """
-    override = os.environ.get("AUTOMATA_COORD") or ""
+    override = os.environ.get("REPLEN_COORD") or ""
     if override:
         return Path(override)
-    return board_script_root() / "target" / "debug" / "automata-coord"
+    return board_script_root() / "target" / "debug" / "replen-coord"
 
 
 def board_script_root() -> Path:
@@ -2824,7 +2824,7 @@ class CutScope:
 def cut_reason(cuts: list[CutScope]) -> str:
     """Write the one sentence that names what a cut graph could not close.
 
-    The words are `GraphState::reason`'s in `crates/automata-coord/src/impact.rs`:
+    The words are `GraphState::reason`'s in `crates/replen-coord/src/impact.rs`:
     the helper sends the facts and both sides render the same sentence, so the
     plan and the TUI name the same closure. A cut with no closure facts is the
     whole-workspace fallback, which keeps the page's own wording.
@@ -2857,7 +2857,7 @@ def impact_reason(other: str, where: str, cut: str | None) -> str:
 
 
 def read_impact(running: list[Item], candidates: list[Item]) -> ImpactAnswer:
-    """Ask `automata-coord` which of these items reach a shared graph node.
+    """Ask `replen-coord` which of these items reach a shared graph node.
 
     One subprocess, one graph read, one scheduler answer: the helper owns the
     graph query and the scheduler owns the rule, so the board does not grow a
@@ -2896,7 +2896,7 @@ def read_impact(running: list[Item], candidates: list[Item]) -> ImpactAnswer:
             msg,
             f"the graph impact helper {binary} is missing or not executable, "
             "so this wave cannot be checked for graph-impact conflicts",
-            "cargo build -p automata-coord --locked",
+            "cargo build -p replen-coord --locked",
         )
     lines = [f"{item.id}\t{pattern}" for item in participants for pattern in item.scope]
     proc = subprocess.run(
@@ -3134,8 +3134,8 @@ def compute_plan(
         # override it. When it did not answer (unasked, absent or empty), the
         # running lane is the only evidence the candidate would share the tree
         # with it, so the scope is compared too. R2.30b held
-        # `python/automata_runtime/**` while the graph was absent and `plan`
-        # offered R2.31 under `python/automata_runtime/ai/**`; nothing else looked
+        # `python/replen_runtime/**` while the graph was absent and `plan`
+        # offered R2.31 under `python/replen_runtime/ai/**`; nothing else looked
         # at the running lane. `running` excludes in-review work on purpose: it
         # holds no lane, and treating it as a partner would over-hold the
         # queue. A chosen candidate below keeps its own check.
@@ -3290,7 +3290,7 @@ def repo_root() -> Path:
 def board_dir(root: Path) -> Path:
     """Return the board's todo directory under `root`.
 
-    `.automata/todo`. The flip (H8.115e) renamed the tree and H8.115g removed the
+    `.replen/todo`. The flip (H8.115e) renamed the tree and H8.115g removed the
     old-name fallback, so a checkout before the flip is out of scope: its board
     is not found and the caller reports a cannot-run rather than reading a tree
     the migration left behind. The name is resolved by `workspace.py`, the one
@@ -3337,7 +3337,7 @@ def worktrees_dir(root: Path) -> Path:
     The container holds the coordinator worktree and the lanes and is ignored.
     It lives under the workspace directory, so it follows the one name rather
     than a constant of its own; the coordinator's re-home moves the existing
-    checkouts under `.automata/worktrees` after this slice merges.
+    checkouts under `.replen/worktrees` after this slice merges.
     """
     workspace = (
         workspace_dir(root, "worktrees") or workspace_dir(root) or root / WORKSPACE_DIR
@@ -3481,7 +3481,7 @@ def default_gate(root: Path) -> str:
     """
     # The landing runs in the coordinator worktree, which is where the tree's
     # own gate scripts live: `repo_root()` is the main checkout and its HEAD may
-    # lag behind `automata/dev`, so asking it would answer about the wrong tree.
+    # lag behind `replen/dev`, so asking it would answer about the wrong tree.
     for base in (coord_worktree(root), root):
         if (base / "scripts" / "gates" / "scoped.sh").is_file():
             return SCOPED_GATE
@@ -4103,7 +4103,7 @@ def cleanup_resources(item: Item, items: dict[str, Item]) -> int:
 # lane that reported nothing at all still leaves a cache. One function, read by
 # the teardown, the sweep and `doctor`, is the one place the name is decided.
 
-# Where the lanes' build caches live. `AUTOMATA_LANE_CACHE_ROOT` moves it, the same
+# Where the lanes' build caches live. `REPLEN_LANE_CACHE_ROOT` moves it, the same
 # shape `TMPDIR` moves the scratch container: two suites' fixtures must never
 # derive one path, or one run's merge deletes the other's cache mid-test - the
 # concurrency defect the resource test already hit with a fixed `/tmp` name.
@@ -4112,7 +4112,7 @@ DEFAULT_LANE_CACHE_ROOT = Path("/var/tmp")  # noqa: S108 (approved scratch root)
 
 def lane_cache_root() -> Path:
     """Return the directory the lanes' build caches live under."""
-    return Path(os.environ.get("AUTOMATA_LANE_CACHE_ROOT") or DEFAULT_LANE_CACHE_ROOT)
+    return Path(os.environ.get("REPLEN_LANE_CACHE_ROOT") or DEFAULT_LANE_CACHE_ROOT)
 
 
 def lane_build_cache(item: Item) -> Path:
@@ -4178,8 +4178,8 @@ def commit_checker(root: Path) -> Path | None:
     """Find the message checker the commit is held to, when the tree carries one.
 
     The checker lives in `scripts/` on whichever branch holds it: the board's
-    worktree when that is on `automata/dev`, or the main worktree when the board is
-    read there instead (a fixture, or a repository before `automata/dev` exists). The
+    worktree when that is on `replen/dev`, or the main worktree when the board is
+    read there instead (a fixture, or a repository before `replen/dev` exists). The
     first present wins, because the branch being committed to is the one whose
     rule applies.
 
@@ -4187,7 +4187,7 @@ def commit_checker(root: Path) -> Path | None:
     writes the row and says the commit was skipped, because a commit whose
     message no gate judged is what this command exists to prevent. Every
     repository that runs the coordinator's loop carries the checker. One that
-    does not is a repository before `automata/dev` exists, or one that has not
+    does not is a repository before `replen/dev` exists, or one that has not
     installed the hook; the daemon's proof fixture is not such a tree, because
     it copies `scripts/check-commit-msg` and commits its transitions.
     """
@@ -4210,7 +4210,7 @@ def check_board_message(root: Path, checker: Path, command: str, message: str) -
     refused can be closed by a later command. A tree with no checker has no
     message rule, and the caller has already said so.
     """
-    holding = Path(tempfile.mkdtemp(prefix="automata-message-"))
+    holding = Path(tempfile.mkdtemp(prefix="replen-message-"))
     try:
         message_path = holding / "message.txt"
         message_path.write_text(message + "\n", encoding="utf-8")
@@ -4253,7 +4253,7 @@ def commit_board_rows(
     `git mv`, or still in the index after `rm`, is recorded by
     `git commit -- <paths>` itself.
     """
-    holding = Path(tempfile.mkdtemp(prefix="automata-message-"))
+    holding = Path(tempfile.mkdtemp(prefix="replen-message-"))
     try:
         message_path = holding / "message.txt"
         message_path.write_text(message + "\n", encoding="utf-8")
@@ -5140,7 +5140,7 @@ def cmd_kinds(items: dict[str, Item], args: argparse.Namespace) -> int:
 # below, so every file outside it may state any number it likes and stay green.
 # The design renders under `docs/design/**` do, in all four of their formats, as
 # does the note beside them that quotes a sample of the `census` step's output;
-# so does the session screen under `crates/automata-tui/**`, whose committed
+# so does the session screen under `crates/replen-tui/**`, whose committed
 # snapshots and the rendering code behind them carry that same sample; so do the
 # item records, which quote the number their own run printed; and so do the test
 # fixtures that plant a number on purpose, to prove a check reads it. Those are
@@ -5157,8 +5157,8 @@ CRATE_COUNT_FILES = (
     "README.md",
     "scripts/coord/dispatch.py",
     "scripts/check_commit_msg_test.py",
-    "crates/automata-tui-demo/src/mock.rs",
-    "crates/automata-tui-demo/tests/snapshots/session-200x60.txt",
+    "crates/replen-tui-demo/src/mock.rs",
+    "crates/replen-tui-demo/tests/snapshots/session-200x60.txt",
 )
 
 # `N crates` or `N crate` in prose. The census is `scripts/scaffold.py --list`;
@@ -5295,7 +5295,7 @@ def lane_payload(items: dict[str, Item], max_subagents: int) -> dict[str, Any]:
 
     It is not a verb of its own: `plan --lanes-read` serves it, because a new
     `cmd_*` would be a new dispatch verb and the orchestrator's census of those
-    (`crates/automata-orchestrator/tests/policy/executor.rs`) is another item's to
+    (`crates/replen-orchestrator/tests/policy/executor.rs`) is another item's to
     widen. A read-only question is a mode of the safe plan verb, not a second
     writer the graph step guard would have to classify.
     """
@@ -5665,7 +5665,7 @@ def cmd_start(items: dict[str, Item], args: argparse.Namespace) -> int:
             )
         # A lane cut from the integration branch can be hundreds of commits
         # behind it and still be this item's work: H8.137's lane was 529 behind
-        # automata/dev. `merge-base --is-ancestor automata/dev <branch>` would call that
+        # replen/dev. `merge-base --is-ancestor replen/dev <branch>` would call that
         # "not descended" and refuse the very lane this command exists to
         # rescue, so the test is that the two branches share history at all.
         base = run(["git", "merge-base", INTEGRATION_BRANCH, branch], root, check=False)
@@ -5786,7 +5786,7 @@ def cmd_abandon(items: dict[str, Item], args: argparse.Namespace) -> int:
     it can only know the lane left no mark. `doctor` names such a lane, and this
     is the command it names.
 
-    It refuses to discard work. A lane with a commit ahead of `automata/dev` or with
+    It refuses to discard work. A lane with a commit ahead of `replen/dev` or with
     uncommitted changes is not abandoned - it is someone's work that has not
     reported - so this refuses and says so. `--force` is deliberately absent:
     losing an unreported commit is worse than a stale row, and a person who
@@ -5834,7 +5834,7 @@ def cmd_abandon(items: dict[str, Item], args: argparse.Namespace) -> int:
     if branch is not None:
         # `-D`, not `-d`: the branch has no commits of its own, so git's
         # "not fully merged" guard would refuse a branch that is exactly at
-        # `automata/dev`. The work check above is what protects real work.
+        # `replen/dev`. The work check above is what protects real work.
         proc = run(["git", "branch", "-D", branch], root, check=False)
         if proc.returncode != 0:
             present = run(
@@ -6018,7 +6018,7 @@ def cmd_report(items: dict[str, Item], args: argparse.Namespace) -> int:
     #
     # A kind that takes no lane has no lane branch to check against, and does not
     # want one: an audit verifies work that already landed, so the commit it
-    # names must be an ancestor of automata/dev. That is a stricter test than the lane
+    # names must be an ancestor of replen/dev. That is a stricter test than the lane
     # one, not a looser one - it refuses a lane commit that has not merged yet,
     # which is exactly the work an audit has nothing to say about.
     root = repo_root()
@@ -6532,10 +6532,10 @@ def _generated_drift(coord: Path, paths: tuple[str, ...]) -> str | None:
 
 
 def _landed_head(coord: Path, commit: str) -> str:
-    """Find the commit on automata/dev that carried `commit` into the branch.
+    """Find the commit on replen/dev that carried `commit` into the branch.
 
     A `--no-ff` landing leaves a merge whose second parent is the reviewed
-    commit, and that merge is what `merge_commit` records. A commit on automata/dev's
+    commit, and that merge is what `merge_commit` records. A commit on replen/dev's
     first-parent line was not merged at all - it landed by fast-forward or was
     committed there directly, which is how the coordinator writes the board -
     so it is its own landing, the way `bootstrap` records the commit that
@@ -6612,7 +6612,7 @@ def _retire_lane_worktree(item: Item, root: Path, worktree: Path, branch: str) -
     2. `git worktree remove --force`, **only** when the worktree holds no edit
        to a tracked file. What it discards is untracked and ignored - a build
        cache, a captured log - and the commit this landing recorded is already
-       on `automata/dev`, so nothing reviewed is lost. This is the attempt that makes
+       on `replen/dev`, so nothing reviewed is lost. This is the attempt that makes
        the common case work: before it, one stray file in a lane kept a
        twenty-five gigabyte worktree alive forever;
     3. no third attempt. A worktree with a modified tracked file is left alone,
@@ -6656,9 +6656,9 @@ def _retire_lane_branch(item: Item, coord: Path, branch: str) -> bool:
     """Delete a merged lane branch. Whether it is gone.
 
     `-d` is the guard against deleting unreported work: it refuses a branch
-    that is not an ancestor of `automata/dev`. The branch is only reached after the
+    that is not an ancestor of `replen/dev`. The branch is only reached after the
     worktree is gone, so nothing else can hold it, and a merge that landed has
-    put the reviewed commit on `automata/dev` by construction - which is why `-d` is
+    put the reviewed commit on `replen/dev` by construction - which is why `-d` is
     enough here and `-D` is never needed.
 
     A survivor is refused by name: the landing is the fact and it is recorded,
@@ -6693,7 +6693,7 @@ def _retire_lanes(
     """Remove the lane's worktree, build cache and branch once the row is closed.
 
     Shared by a landing that performed a merge and one that recorded a landing
-    already in automata/dev, so the cleanup cannot differ between the two. The two
+    already in replen/dev, so the cleanup cannot differ between the two. The two
     halves are `_retire_lane_worktree` and `_retire_lane_branch`, which
     `reconcile` also calls: one rule for every path that closes a landed item.
 
@@ -6972,14 +6972,14 @@ def cmd_merge(items: dict[str, Item], args: argparse.Namespace) -> int:
             "landing and its paths prove nothing here",
         )
 
-    # A reviewed commit already on automata/dev has no landing left to perform. The
+    # A reviewed commit already on replen/dev has no landing left to perform. The
     # old refusal made the state unreachable by command: `close --outcome done`
     # refuses a kind that takes a lane, and `reconcile` needs a merge commit
     # that a fast-forwarded board change never has. H8.64a is that case - its
-    # whole deliverable is the board tree, its commit is on automata/dev, and the row sat
+    # whole deliverable is the board tree, its commit is on replen/dev, and the row sat
     # in-review with a passing verdict. The proof is ancestry; the record is the
     # merge that carried the commit when one did, the commit itself when it
-    # landed on automata/dev's own line; and the gate still runs, because a close
+    # landed on replen/dev's own line; and the gate still runs, because a close
     # without a merge is still a close.
     landed_target = reviewed or target
     landed_sha = run(
@@ -7130,7 +7130,7 @@ def cmd_merge(items: dict[str, Item], args: argparse.Namespace) -> int:
     # the scope says.
     #
     # `A...B` is the diff from the merge base to B, so the lane is the right
-    # side: this asks "what did the lane change", not "what did automata/dev change".
+    # side: this asks "what did the lane change", not "what did replen/dev change".
     # For a resolution, B is the reviewed resolution commit, because that is
     # what the landing carries. The pathspec comes from the board resolver, so
     # a merge that runs after the flip still names the tree it is judging.
@@ -7441,10 +7441,10 @@ def cmd_merge(items: dict[str, Item], args: argparse.Namespace) -> int:
 def cmd_bootstrap(items: dict[str, Item], args: argparse.Namespace) -> int:
     """Close the one item that creates the repository.
 
-    Every other item runs in a worktree on `automata/dev`, which means `automata/dev` must
+    Every other item runs in a worktree on `replen/dev`, which means `replen/dev` must
     already exist. The item that creates the repository cannot satisfy that, so
     it is the single legal exception, and the exception is provable: this
-    command refuses once `automata/dev` exists. It is not a general escape hatch.
+    command refuses once `replen/dev` exists. It is not a general escape hatch.
     """
     _refuse_mid_merge("bootstrap")
     item = items.get(args.id)
@@ -7512,7 +7512,7 @@ def cmd_bootstrap(items: dict[str, Item], args: argparse.Namespace) -> int:
 
 
 def cmd_reconcile(items: dict[str, Item], args: argparse.Namespace) -> int:
-    """Close an item whose reviewed work is already on automata/dev.
+    """Close an item whose reviewed work is already on replen/dev.
 
     This exists for one situation: a merge landed but the board did not record
     it, so the item sits in review while its code is in the branch. That is a
@@ -7521,7 +7521,7 @@ def cmd_reconcile(items: dict[str, Item], args: argparse.Namespace) -> int:
     a state.
 
     The proof is mechanical and it is the whole command: the reviewed commit
-    must be an ancestor of automata/dev, and the merge commit named must have it as a
+    must be an ancestor of replen/dev, and the merge commit named must have it as a
     parent. If either fails, nothing is written.
     """
     _refuse_mid_merge("reconcile")
@@ -7580,7 +7580,7 @@ def cmd_reconcile(items: dict[str, Item], args: argparse.Namespace) -> int:
 
     merge = args.merge_commit
     if not merge:
-        # Name the merge that carried it: the first merge commit on automata/dev whose
+        # Name the merge that carried it: the first merge commit on replen/dev whose
         # second parent is the reviewed commit.
         found = run(
             [
@@ -7686,7 +7686,7 @@ def cmd_attest(items: dict[str, Item], args: argparse.Namespace) -> int:
     So this command exists, and it is deliberately narrow:
 
     - the item must be closed, or in-progress with a `merge_commit`;
-    - the named commit must be an **ancestor** of `automata/dev` - the work really
+    - the named commit must be an **ancestor** of `replen/dev` - the work really
       landed, and this is not a way to close unmerged work;
     - the reviewer and the finding are both required, so an attestation always
       has an author and a sentence explaining it.
@@ -8318,7 +8318,7 @@ def cmd_clean(items: dict[str, Item], args: argparse.Namespace) -> int:
     The rule is the one `_retire_lane_worktree` applies to a landing: a lane's
     uncommitted edit to a tracked file is unreviewed work, so the lane is left
     exactly as it is and the command exits 2; untracked and ignored derivations
-    are what a forced removal may discard. A lane whose work is not in `automata/dev`
+    are what a forced removal may discard. A lane whose work is not in `replen/dev`
     is not this command's to throw away either: its commits are work to report,
     which `doctor` names. Only a closed item's lane whose tip is already an
     ancestor of the integration branch is retired.
@@ -8330,7 +8330,7 @@ def cmd_clean(items: dict[str, Item], args: argparse.Namespace) -> int:
     the build caches of closed items are reaped from the cache root - a cache is
     the largest thing a lane leaves behind, and the 428 GB was almost entirely
     made of them. That is the backlog sweep, and it lives here rather than in a
-    subcommand of its own because `crates/automata-orchestrator` classifies every
+    subcommand of its own because `crates/replen-orchestrator` classifies every
     `dispatch.py` verb and a new one is a second change this item does not
     scope; `clean` is already the command that reclaims what a lane leaves.
 
@@ -8358,8 +8358,8 @@ def cmd_clean(items: dict[str, Item], args: argparse.Namespace) -> int:
     dry_run = bool(args.dry_run)
     root = repo_root()
     require_git(root)
-    # `git branch -d` proves containment against HEAD, not against `automata/dev`, so
-    # the delete runs where `automata/dev` is checked out: the coordinator worktree.
+    # `git branch -d` proves containment against HEAD, not against `replen/dev`, so
+    # the delete runs where `replen/dev` is checked out: the coordinator worktree.
     coord = coord_worktree(root)
     branch_base = coord if coord.is_dir() else root
     left: list[str] = []
@@ -8578,12 +8578,12 @@ def close_board(items: dict[str, Item]) -> int:
 def suspend_host() -> None:
     """Ask the host to suspend, and refuse by name when the tool cannot.
 
-    `AUTOMATA_SYSTEMCTL_BIN` names the binary, the same shape `AUTOMATA_COORD` gives the
+    `REPLEN_SYSTEMCTL_BIN` names the binary, the same shape `REPLEN_COORD` gives the
     graph helper: a test can prove the request is made without suspending the
     machine that runs it, and an operator on a host with `loginctl` can point it
     there. It is only reached with `--suspend`.
     """
-    binary = os.environ.get("AUTOMATA_SYSTEMCTL_BIN", "systemctl")
+    binary = os.environ.get("REPLEN_SYSTEMCTL_BIN", "systemctl")
     if shutil.which(binary) is None:
         msg = f"{binary} is not on PATH, so `--suspend` cannot suspend the host"
         raise CannotRunError(msg)
@@ -8767,13 +8767,13 @@ STALE_LANE_SECONDS = 45 * 60
 
 
 def landed_lane_branch(item: Item, root: Path, first_parent: set[str]) -> str | None:
-    """Return the item's lane branch when its work already landed on automata/dev.
+    """Return the item's lane branch when its work already landed on replen/dev.
 
     `merge` deletes the branch after it closes the item, so a surviving branch
-    whose tip is in `automata/dev` is the mark of a merge that landed behind the
+    whose tip is in `replen/dev` is the mark of a merge that landed behind the
     board's back - the state `reconcile` repairs. "The tip is an ancestor of
-    `automata/dev`" alone would call every untouched lane merged: a branch that has
-    not committed sits on `automata/dev`'s first-parent line, and only a `--no-ff`
+    `replen/dev`" alone would call every untouched lane merged: a branch that has
+    not committed sits on `replen/dev`'s first-parent line, and only a `--no-ff`
     merge leaves the lane tip as a second parent. That difference is the check.
     """
     branch = item.branch or f"{INTEGRATION_BRANCH}-{item.id}"
@@ -8861,7 +8861,7 @@ def cmd_doctor(items: dict[str, Item], _args: argparse.Namespace) -> int:
                 )
                 continue
             # A lane past `STALE_LANE_SECONDS` is dead in one of three ways, and
-            # each has a different repair. Commits ahead of `automata/dev` are work
+            # each has a different repair. Commits ahead of `replen/dev` are work
             # that was finished and never reported - P1.8k sat that way for
             # three hours - so the message names the tip and the `report`
             # command. No commit and no uncommitted file is an empty lane that
@@ -8962,7 +8962,7 @@ def cmd_doctor(items: dict[str, Item], _args: argparse.Namespace) -> int:
                     continue
             problems.append(f"{entry.name}: worktree with no matching item")
     # A branch that landed while its item is still in flight is the third drift
-    # the command exists for: the work is on automata/dev and the board says it is
+    # the command exists for: the work is on replen/dev and the board says it is
     # not done. `merge` normally closes the item and deletes the branch in one
     # command, so this is what a merge that stopped halfway leaves behind, and
     # `reconcile` is the repair. Closed items are skipped: a cancelled item's
@@ -9005,7 +9005,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser every subcommand is dispatched from."""
     parser = argparse.ArgumentParser(
         prog="dispatch.py",
-        description="Deterministic board tool for the automata work graph.",
+        description="Deterministic board tool for the replen work graph.",
     )
     parser.add_argument(
         "--todo-dir",

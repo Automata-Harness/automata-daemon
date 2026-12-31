@@ -20,7 +20,7 @@ per-class reach set can pass.
 
 The copy is built from `git archive HEAD`, never from the working tree, so the
 mutation is applied to the commit under review and nothing in the checkout is
-touched. `cargo clean -p automata-skills` runs before every Rust mutation because a
+touched. `cargo clean -p replen-skills` runs before every Rust mutation because a
 stale artifact can green a mutation falsely.
 
 Usage
@@ -51,7 +51,7 @@ ROOT = HERE.parent.parent
 MUT = Path("/tmp/opencode/A6.24-mut")  # noqa: S108 (the lane's approved scratch path)
 CACHE = Path("/var/tmp/A6.24-mut-buildcache")  # noqa: S108 (the lane's build cache)
 
-COVERAGE = "crates/automata-skills/src/coverage.rs"
+COVERAGE = "crates/replen-skills/src/coverage.rs"
 EXPORTER = "scripts/coord/skill_coverage.py"
 RUST = "rust"
 PYTHON = "python"
@@ -217,7 +217,7 @@ def run(mutation: Mutation) -> tuple[int, str]:
     if mutation.kind == RUST:
         environment = dict(os.environ, CARGO_TARGET_DIR=str(CACHE))
         clean = subprocess.run(
-            ["cargo", "clean", "-p", "automata-skills"],
+            ["cargo", "clean", "-p", "replen-skills"],
             cwd=MUT,
             env=environment,
             capture_output=True,
@@ -227,7 +227,7 @@ def run(mutation: Mutation) -> tuple[int, str]:
             failed = f"cargo clean failed: {clean.stderr.decode()}"
             raise SystemExit(failed)
         completed = subprocess.run(
-            ["cargo", "test", "-p", "automata-skills", "--locked", "--lib"],
+            ["cargo", "test", "-p", "replen-skills", "--locked", "--lib"],
             cwd=MUT,
             env=environment,
             capture_output=True,

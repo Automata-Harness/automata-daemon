@@ -52,14 +52,14 @@ VERBOSE = False
 CASES: list[tuple[str, str, int, str, str]] = [
     # --- a real pass
     (
-        "cargo test -p automata-tools --locked",
+        "cargo test -p replen-tools --locked",
         "running 31 tests\ntest result: ok. 31 passed; 0 failed; 0 ignored\n",
         0,
         evidence.PASS,
         "a suite that ran and passed",
     ),
     (
-        "cargo test -p automata-store --locked --test replay",
+        "cargo test -p replen-store --locked --test replay",
         "running 7 tests\ntest result: ok. 7 passed; 0 failed; 1 ignored\n",
         0,
         evidence.PASS,
@@ -67,35 +67,35 @@ CASES: list[tuple[str, str, int, str, str]] = [
     ),
     # --- the three ways a green light proves nothing
     (
-        "cargo test -p automata-tools --locked -- no_such_test",
+        "cargo test -p replen-tools --locked -- no_such_test",
         "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n",
         0,
         evidence.VACUOUS,
         "a filter that matches nothing",
     ),
     (
-        "cargo run -q -p automata-cli -- records check",
-        "automata-cli: not implemented yet\n",
+        "cargo run -q -p replen-cli -- records check",
+        "replen-cli: not implemented yet\n",
         0,
         evidence.VACUOUS,
         "a stub that ignores its arguments",
     ),
     (
-        "cargo test -p automata-store --locked -- live_suite",
+        "cargo test -p replen-store --locked -- live_suite",
         "running 4 tests\ntest result: ok. 0 passed; 0 failed; 4 ignored\n",
         0,
         evidence.VACUOUS,
         "a suite that is entirely ignored",
     ),
     (
-        "cargo run -q -p automata-cli -- doctor",
+        "cargo run -q -p replen-cli -- doctor",
         "",
         0,
         evidence.VACUOUS,
         "a command that printed nothing",
     ),
     (
-        "cargo test -p automata-tools --locked",
+        "cargo test -p replen-tools --locked",
         "warning: unused\n",
         0,
         evidence.VACUOUS,
@@ -103,7 +103,7 @@ CASES: list[tuple[str, str, int, str, str]] = [
     ),
     # --- honest failures
     (
-        "cargo test -p automata-store --locked",
+        "cargo test -p replen-store --locked",
         "running 3 tests\ntest result: FAILED. 2 passed; 1 failed\n",
         101,
         evidence.FAIL,
@@ -126,7 +126,7 @@ CASES: list[tuple[str, str, int, str, str]] = [
     ),
     (
         "bash scripts/gates/live.sh",
-        "CANNOT RUN  AUTOMATA_LIVE is not 1\n",
+        "CANNOT RUN  REPLEN_LIVE is not 1\n",
         2,
         evidence.FAIL,
         "a gate that could not run is not a pass",
@@ -181,7 +181,7 @@ def kind_cases() -> tuple[int, int]:
         "a fix with no mutation is vacuous",
         vacuous,
         "fix",
-        ["cargo test -p automata-plan --locked", "bash scripts/gates/offline.sh"],
+        ["cargo test -p replen-plan --locked", "bash scripts/gates/offline.sh"],
     )
     check(
         "a docs item whose evidence is the workspace suite is vacuous",
@@ -202,13 +202,13 @@ def kind_cases() -> tuple[int, int]:
         "a docs item whose only check is cargo doc is vacuous",
         vacuous,
         "docs",
-        ["cargo doc --no-deps -p automata-cli"],
+        ["cargo doc --no-deps -p replen-cli"],
     )
     check(
         "a docs item whose only check is the doc-test runner is vacuous",
         vacuous,
         "docs",
-        ["cargo test -p automata-cli --doc"],
+        ["cargo test -p replen-cli --doc"],
     )
 
     # And the shapes that must not be condemned, because a rule that fails every
@@ -223,7 +223,7 @@ def kind_cases() -> tuple[int, int]:
         fine,
         "fix",
         [
-            "revert the guard, show test_guard red, restore it: cargo test -p automata-plan"
+            "revert the guard, show test_guard red, restore it: cargo test -p replen-plan"
         ],
     )
     check(
@@ -236,13 +236,13 @@ def kind_cases() -> tuple[int, int]:
         "an implement item needs no extra marker",
         fine,
         "implement",
-        ["cargo test -p automata-plan --locked"],
+        ["cargo test -p replen-plan --locked"],
     )
     check(
         "a migrate item needs no extra marker",
         fine,
         "migrate",
-        ["cargo test -p automata-plan --locked -- migration"],
+        ["cargo test -p replen-plan --locked -- migration"],
     )
     check(
         "an audit naming a verdict passes",
@@ -305,8 +305,8 @@ def drive(*argv: str) -> tuple[int, str]:
 def routing_cases() -> tuple[int, int]:
     """Where the tool decides to run, which is a correctness question.
 
-    An item in review has its code in its lane and not yet on automata/dev. Running its
-    evidence on automata/dev reports VACUOUS for work that is fine, which is a false
+    An item in review has its code in its lane and not yet on replen/dev. Running its
+    evidence on replen/dev reports VACUOUS for work that is fine, which is a false
     negative in the tool whose whole job is finding false positives.
 
     A kind that takes no lane is the exception: an audit lands no code, so its
@@ -325,7 +325,7 @@ def routing_cases() -> tuple[int, int]:
     failures = 0
     checks = 0
     root = Path(tempfile.mkdtemp(prefix="routing-", dir=scratch_root()))
-    lane = root / ".automata" / "worktrees" / "LANE"
+    lane = root / ".replen" / "worktrees" / "LANE"
     explicit = root / "elsewhere"
     try:
         write_routing_item(
@@ -449,7 +449,7 @@ def document_cases() -> tuple[int, int]:
         (root / "docs" / "skills.md").write_text(
             "# skills\n\nalpha\nbeta\n", encoding="utf-8"
         )
-        (root / "README").write_text("automata\n\nharness\n", encoding="utf-8")
+        (root / "README").write_text("replen\n\nharness\n", encoding="utf-8")
         write_routing_item(
             root,
             "DOCPATH",
@@ -545,7 +545,7 @@ class CannotRunError(Exception):
 def scratch_root() -> Path:
     """Where a driven routing fixture lives.
 
-    `AUTOMATA_TEST_TMPDIR` when it is set, `/tmp/opencode` otherwise: the same rule
+    `REPLEN_TEST_TMPDIR` when it is set, `/tmp/opencode` otherwise: the same rule
     `dispatch_test.py` and `skills_test.py` follow, so one variable moves every
     suite and two gates cannot share a fixed child name. A configured root must
     already exist: the variable names a directory the caller vouched for, and a
@@ -558,16 +558,16 @@ def scratch_root() -> Path:
     process temporary directory, because that honours `TMPDIR` and a lane or
     reviewer points `TMPDIR` at its checkout to prove a guard.
     """
-    configured = os.environ.get("AUTOMATA_TEST_TMPDIR") or ""
+    configured = os.environ.get("REPLEN_TEST_TMPDIR") or ""
     if configured:
         base = Path(configured)
         if not base.is_dir():
             raise CannotRunError(
-                f"AUTOMATA_TEST_TMPDIR names {base}, which is not an existing directory"
+                f"REPLEN_TEST_TMPDIR names {base}, which is not an existing directory"
             )
     else:
         base = Path("/tmp/opencode")
-    root = base / "automata-evidence-test"
+    root = base / "replen-evidence-test"
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as error:
@@ -578,7 +578,7 @@ def scratch_root() -> Path:
 
 
 def root_cases() -> tuple[int, int]:
-    """Prove the fixture root follows `AUTOMATA_TEST_TMPDIR`, not a fixed path.
+    """Prove the fixture root follows `REPLEN_TEST_TMPDIR`, not a fixed path.
 
     A hardcoded root and the configured one are the same string on an ordinary
     host, which is why this defect survived until two gates ran with different
@@ -586,16 +586,14 @@ def root_cases() -> tuple[int, int]:
     it; that is also the mutation the item asks for. A root that cannot be
     created is not a case failure: `main` returns 2 before this runs.
     """
-    base = Path(os.environ.get("AUTOMATA_TEST_TMPDIR") or "/tmp/opencode")
-    expected = base / "automata-evidence-test"
+    base = Path(os.environ.get("REPLEN_TEST_TMPDIR") or "/tmp/opencode")
+    expected = base / "replen-evidence-test"
     actual = scratch_root()
     if actual == expected:
         if VERBOSE:
-            print(
-                f"ok    root: the fixture root follows AUTOMATA_TEST_TMPDIR ({actual})"
-            )
+            print(f"ok    root: the fixture root follows REPLEN_TEST_TMPDIR ({actual})")
         return 0, 1
-    print("FAIL  root: the fixture root ignores AUTOMATA_TEST_TMPDIR")
+    print("FAIL  root: the fixture root ignores REPLEN_TEST_TMPDIR")
     print(f"      expected {expected}, got {actual}")
     return 1, 1
 
@@ -604,7 +602,7 @@ def write_routing_item(
     root: Path, item_id: str, kind: str, state: str, command: str
 ) -> None:
     """Write the smallest item the board parser accepts."""
-    todo = root / ".automata" / "todo"
+    todo = root / ".replen" / "todo"
     todo.mkdir(parents=True, exist_ok=True)
     (todo / f"{item_id}.md").write_text(
         "---\n"

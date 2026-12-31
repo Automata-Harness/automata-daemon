@@ -8,7 +8,7 @@ proving nothing:
 - `cargo test -p X -- <filter>` exits 0 when the filter matches no test. It
   printed "running 0 tests" and reported success. Two items in this tree were
   reported with exactly that, by an implementer and by the coordinator.
-- `cargo run -p automata-cli -- <verb>` exited 0 for any argv while `automata-cli` was a
+- `cargo run -p replen-cli -- <verb>` exited 0 for any argv while `replen-cli` was a
   stub, so three evidence lines in three items were vacuous at once.
 - A suite of `#[ignore]`d tests is skipped by `cargo test`, which then reports
   the run as ok.
@@ -148,9 +148,9 @@ VACUOUS_PATTERNS = (
 
 # Output that means the binary is a stub rather than the command asked for.
 STUB_PATTERNS = (
-    re.compile(r"^automata-cli: not implemented yet$", re.MULTILINE),
-    re.compile(r"^automata: unknown verb", re.MULTILINE),
-    re.compile(r"^automatad: not implemented yet$", re.MULTILINE),
+    re.compile(r"^replen-cli: not implemented yet$", re.MULTILINE),
+    re.compile(r"^replen: unknown verb", re.MULTILINE),
+    re.compile(r"^replend: not implemented yet$", re.MULTILINE),
 )
 
 # --------------------------------------------------------------- kind rules
@@ -307,18 +307,18 @@ def _git_output(root: Path, *argv: str) -> str | None:
 
 
 def lane_changed_paths(root: Path) -> frozenset[str]:
-    """List the repo-relative paths this checkout changed against `automata/dev`.
+    """List the repo-relative paths this checkout changed against `replen/dev`.
 
     An accepted source grep is tied to the item: the file has to be inside the
     item's `scope`, or be a path its lane changed. The second half is the diff
-    from the merge base to the working tree, so a lane that brought `automata/dev` up
-    to date does not claim every file `automata/dev` changed - the same rule
+    from the merge base to the working tree, so a lane that brought `replen/dev` up
+    to date does not claim every file `replen/dev` changed - the same rule
     `merge_paths` follows, for the same reason. The working tree is included
     because evidence is also run before the last commit; untracked files are
     included because a file created by the lane and not yet added is still the
     lane's work.
 
-    A root that is not a repository, or a repository with no `automata/dev`, has no
+    A root that is not a repository, or a repository with no `replen/dev`, has no
     lane to compare against. The empty set keeps the scope check as the only
     claim, which is the narrow answer.
     """
@@ -722,7 +722,7 @@ def main(argv: list[str]) -> int:
 
     # Where to run depends on what is being reviewed, and getting it
     # wrong is silent: an item in review has its code in its lane and
-    # not yet on automata/dev, so running its evidence on automata/dev reports
+    # not yet on replen/dev, so running its evidence on replen/dev reports
     # VACUOUS for work that is fine. That is a false negative in the
     # tool whose whole job is to find false positives.
     #

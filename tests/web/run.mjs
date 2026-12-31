@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const target = process.env.AUTOMATA_TARGET_DIR || path.join(root, 'target');
+const target = process.env.REPLEN_TARGET_DIR || path.join(root, 'target');
 const artifacts = path.join(root, 'tests/web/artifacts');
 mkdirSync(artifacts, { recursive: true });
 const workdir = path.join(artifacts, 'workspace');
@@ -24,7 +24,7 @@ async function freePort() {
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 const server = spawn(
-  path.join(target, 'debug/automata-web'),
+  path.join(target, 'debug/replen-web'),
   ['--port', String(port), '--step-ms', '150'],
   { stdio: ['ignore', 'pipe', 'pipe'], cwd: workdir },
 );
@@ -77,7 +77,7 @@ function assert(condition, message) {
 async function reset(scenario = 'showcase') {
   const response = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'reset', scenario }),
   });
   const body = await response.text();
@@ -119,7 +119,7 @@ await page.goto(base, { waitUntil: 'domcontentloaded' });
 await test('showcase opens with title, sessions, transcript and inspector', async () => {
   await fresh('showcase');
   await page.getByTestId('session-title').waitFor();
-  assert((await page.title()) === 'Automata', 'document title');
+  assert((await page.title()) === 'Replen', 'document title');
   assert(
     (await page.getByTestId('session-title').innerText()) === 'Fix streamed parser',
     'session title',
@@ -134,7 +134,7 @@ await test('showcase opens with title, sessions, transcript and inspector', asyn
   assert((await page.locator('.session-item').count()) === 5, 'five sessions');
   assert(await page.getByTestId('inspector').isVisible(), 'inspector visible');
   assert(
-    (await page.locator('.topbar-brand').innerText()).toLowerCase().includes('automata'),
+    (await page.locator('.topbar-brand').innerText()).toLowerCase().includes('replen'),
     'brand',
   );
   await showView(page, 'terminals');
@@ -229,10 +229,10 @@ await test('plugin control document patches appear in the shared snapshot', asyn
   await fresh('showcase');
   const apply = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'plugin_control',
-      plugin: 'automata-ui',
+      plugin: 'replen-ui',
       action: { type: 'apply', style: 'pulse', theme: 'dracula' },
     }),
   });
@@ -243,10 +243,10 @@ await test('plugin control document patches appear in the shared snapshot', asyn
   assert(applied.ui_document.schema_version === 1, 'shared document remains in snapshot');
   const restore = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'plugin_control',
-      plugin: 'automata-ui',
+      plugin: 'replen-ui',
       action: { type: 'apply', style: 'pulse', theme: 'signal' },
     }),
   });
@@ -260,13 +260,13 @@ await test('plugin commands run from slash, palette and keybinding with validate
   await input.press('Enter');
   await page.getByTestId('notice-toast').waitFor();
   assert(
-    (await page.getByTestId('notice-toast').innerText()).includes('automata-ui plugin active'),
+    (await page.getByTestId('notice-toast').innerText()).includes('replen-ui plugin active'),
     'slash command notify effect: ' + (await page.getByTestId('notice-toast').innerText()),
   );
   await page.getByTestId('topbar-palette').click();
   await page.getByTestId('command-palette').waitFor();
-  await page.getByTestId('palette-input').fill('Show automata-ui status');
-  const paletteCommand = page.getByTestId('palette-item-automata-ui.status');
+  await page.getByTestId('palette-input').fill('Show replen-ui status');
+  const paletteCommand = page.getByTestId('palette-item-replen-ui.status');
   await paletteCommand.waitFor();
   await paletteCommand.click();
   await page.getByTestId('notice-toast').waitFor();
@@ -279,14 +279,14 @@ await test('plugin commands run from slash, palette and keybinding with validate
     () =>
       document
         .querySelector('[data-testid="notice-toast"]')
-        ?.textContent?.includes('automata-ui plugin active') === true,
+        ?.textContent?.includes('replen-ui plugin active') === true,
   );
 });
 
 await test('automation inspector manages durable automation rows', async () => {
   const created = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'automation_create',
       now_ms: 5000,
@@ -326,7 +326,7 @@ await test('automation inspector manages durable automation rows', async () => {
   );
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'automation_delete', id: 'ui-auto' }),
   });
 });
@@ -547,12 +547,12 @@ await test('inspector tabs switch content', async () => {
   assert(
     (await page.locator('.inspector-panel').innerText())
       .toLowerCase()
-      .includes('automata ui plugins'),
+      .includes('replen ui plugins'),
     'plugins panel',
   );
   const pluginText = await page.getByTestId('plugin-pane').innerText();
   assert(
-    pluginText.includes('Automata UI') && pluginText.includes('Plugin card block'),
+    pluginText.includes('Replen UI') && pluginText.includes('Plugin card block'),
     'Go plugin pane consumed: ' + pluginText,
   );
   await page.getByTestId('inspector-tab-context').click();
@@ -584,11 +584,11 @@ await test('command palette opens, filters, runs and closes with keyboard', asyn
   assert((await page.getByTestId('command-palette').count()) === 0, 'palette closed');
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'set_style', style: 'pulse' }),
   });
   await page.waitForFunction(() => document.documentElement.dataset.style === 'pulse');
-  await page.evaluate(() => localStorage.removeItem('automata.style'));
+  await page.evaluate(() => localStorage.removeItem('replen.style'));
 });
 
 await test('help dialog opens from button, close button and Escape/F1', async () => {
@@ -832,7 +832,7 @@ await test('security headers, marker and origin guards', async () => {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Automata-UI': '1',
+      'X-Replen-UI': '1',
       Origin: 'https://evil.example',
     },
     body: JSON.stringify({ type: 'refresh' }),
@@ -842,7 +842,7 @@ await test('security headers, marker and origin guards', async () => {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Automata-UI': '1',
+      'X-Replen-UI': '1',
       'Sec-Fetch-Site': 'cross-site',
     },
     body: JSON.stringify({ type: 'refresh' }),
@@ -1183,12 +1183,12 @@ await test('operator question scenario answers options and records the answer', 
 await test('i18n override catalog and lang readiness apply to rendered labels', async () => {
   await fresh('showcase');
   await page.evaluate(() => {
-    window.__automataI18n = { commands: 'Actions', send: 'Submit now' };
-    window.__automataLocale = 'fr';
+    window.__replenI18n = { commands: 'Actions', send: 'Submit now' };
+    window.__replenLocale = 'fr';
   });
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'refresh' }),
   });
   await page.waitForFunction(() =>
@@ -1200,12 +1200,12 @@ await test('i18n override catalog and lang readiness apply to rendered labels', 
     'translated composer label',
   );
   await page.evaluate(() => {
-    window.__automataI18n = {};
-    window.__automataLocale = 'en';
+    window.__replenI18n = {};
+    window.__replenLocale = 'en';
   });
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'refresh' }),
   });
   await page.waitForFunction(() =>
@@ -1485,7 +1485,7 @@ await test('presence reports multiple connected clients and returns to one after
   await second.waitForFunction(() => document.documentElement.dataset.stream === 'open');
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'refresh' }),
   });
   await page.waitForFunction(() =>
@@ -1503,7 +1503,7 @@ await test('presence reports multiple connected clients and returns to one after
   await second.close();
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'refresh' }),
   });
   await page.waitForFunction(() =>
@@ -1519,7 +1519,7 @@ await test('duplicate action ids replay one result and refuse conflicting payloa
   const before = await (await fetch(`${base}/api/state`)).json();
   const first = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'new_session',
       title: 'Idempotent session',
@@ -1530,7 +1530,7 @@ await test('duplicate action ids replay one result and refuse conflicting payloa
   const firstBody = await first.json();
   const replay = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'new_session',
       title: 'Idempotent session',
@@ -1548,7 +1548,7 @@ await test('duplicate action ids replay one result and refuse conflicting payloa
   );
   const conflict = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'new_session',
       title: 'Different payload',
@@ -1577,7 +1577,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   );
   const create = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'share_create', ttl_seconds: 60, redact: true }),
   });
   assert(create.ok, `share_create failed ${create.status}`);
@@ -1610,7 +1610,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   assert(!JSON.stringify(state).includes('sk-canary-share-secret'), 'share state leaks secret');
   const list = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'share_list' }),
   });
   const listed = await list.json();
@@ -1626,7 +1626,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   );
   const revoke = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'share_revoke', id: share.id }),
   });
   assert(revoke.ok, 'share_revoke status');
@@ -1637,7 +1637,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   const listedAfter = await (
     await fetch(`${base}/api/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
       body: JSON.stringify({ type: 'share_list' }),
     })
   ).json();
@@ -1653,7 +1653,7 @@ await test('read-only share redacts, expires/revokes and exposes no approval con
   const permShare = await (
     await fetch(`${base}/api/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
       body: JSON.stringify({ type: 'share_create', ttl_seconds: 60 }),
     })
   ).json();
@@ -1685,7 +1685,7 @@ await test('notification settings are opt-in, persistent and deep link selects s
   assert(state.notifications.enabled === true, 'notification settings persisted in backend');
   const testResponse = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'notification_test',
       event: 'test',
@@ -1786,7 +1786,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   await fresh('showcase');
   const start = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'delegation_start',
       task: 'web trace child',
@@ -1798,7 +1798,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
       program: '/bin/sh',
       args: [
         '-c',
-        'printf "web child sk-canary-shared-0123456789" > "$AUTOMATA_SUBAGENT_SUMMARY"; printf 77 > "$AUTOMATA_SUBAGENT_TOKENS"',
+        'printf "web child sk-canary-shared-0123456789" > "$REPLEN_SUBAGENT_SUMMARY"; printf 77 > "$REPLEN_SUBAGENT_TOKENS"',
       ],
       max_tokens: 1000,
     }),
@@ -1822,7 +1822,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   assert(!run.summary.includes('canary'), 'subagent summary redacted');
   const refreshed = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({ type: 'delegation_list' }),
   });
   assert(refreshed.ok, 'delegation refresh');
@@ -1838,7 +1838,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   const recipientSession = `sess_b_${sessionSuffix}`;
   await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'message_policy',
       allow_cross_session: false,
@@ -1849,7 +1849,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   });
   const denied = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'message_send',
       from: senderSession,
@@ -1860,7 +1860,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   assert(!denied.ok, 'cross-session messaging defaults to opt-in refusal');
   const policy = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'message_policy',
       allow_cross_session: true,
@@ -1873,7 +1873,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   const sent = await (
     await fetch(`${base}/api/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
       body: JSON.stringify({
         type: 'message_send',
         from: senderSession,
@@ -1886,7 +1886,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
   const inbox = await (
     await fetch(`${base}/api/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+      headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
       body: JSON.stringify({ type: 'message_inbox', session: recipientSession }),
     })
   ).json();
@@ -1903,7 +1903,7 @@ await test('subagent trace, cross-session messaging and workflow artifact show i
 
   const workflow = await fetch(`${base}/api/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
     body: JSON.stringify({
       type: 'workflow_run',
       template: {
@@ -1956,10 +1956,10 @@ await test('terminal view renders semantic cells, safe text and owner controls',
   const view = page.getByTestId('terminals-view');
   await view.waitFor();
   const terminals = [
-    { id: 'main', state: 'idle', tools: ['automata.terminal.run', 'automata.fs.edit'] },
-    { id: 'worker', state: 'running', tools: ['automata.knowledge.search'] },
-    { id: 'build', state: 'exited', tools: ['automata.terminal.start'] },
-    { id: 'retired', state: 'terminated', tools: ['automata.terminal.run'] },
+    { id: 'main', state: 'idle', tools: ['replen.terminal.run', 'replen.fs.edit'] },
+    { id: 'worker', state: 'running', tools: ['replen.knowledge.search'] },
+    { id: 'build', state: 'exited', tools: ['replen.terminal.start'] },
+    { id: 'retired', state: 'terminated', tools: ['replen.terminal.run'] },
   ];
   for (const terminal of terminals) {
     await page.getByTestId('terminal-tab-' + terminal.id).click();
@@ -2138,7 +2138,7 @@ await test('observer terminal view is read-only, receives live output and refuse
     ]) {
       const response = await fetch(base + '/api/action?observer=1', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
+        headers: { 'Content-Type': 'application/json', 'X-Replen-UI': '1' },
         body: JSON.stringify(action),
       });
       const body = await response.json();
@@ -2211,10 +2211,10 @@ await test('pulse style exposes statusline, session pin/filter and Agent Hub', a
   await page.waitForFunction(() => document.documentElement.getAttribute('data-style') === 'pulse');
   await page.getByTestId('welcome-banner').waitFor();
   assert(
-    (await page.getByTestId('welcome-banner').innerText()).includes('automata'),
+    (await page.getByTestId('welcome-banner').innerText()).includes('replen'),
     'welcome banner',
   );
-  await page.evaluate(() => localStorage.removeItem('automata.style'));
+  await page.evaluate(() => localStorage.removeItem('replen.style'));
   await fresh('showcase');
   consoleErrors.splice(
     0,
