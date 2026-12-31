@@ -7,7 +7,9 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use automata_proto::method::QueueDispatchView;
@@ -168,6 +170,7 @@ impl PromptQueue {
     ///
     /// # Errors
     /// Returns a message when the state cannot be persisted.
+    #[cfg(test)]
     pub fn enqueue(&self, text: impl Into<String>, now_ms: i64) -> Result<QueuedPrompt, String> {
         self.enqueue_with_mode(text, QueueMode::Queue, now_ms)
     }
@@ -199,6 +202,7 @@ impl PromptQueue {
         };
         inner.items.push(prompt.clone());
         self.persist(&inner)?;
+        drop(inner);
         Ok(prompt)
     }
 
@@ -237,6 +241,7 @@ impl PromptQueue {
         };
         let prompt = inner.items.remove(position);
         self.persist(&inner)?;
+        drop(inner);
         Ok(prompt)
     }
 
@@ -276,6 +281,7 @@ impl PromptQueue {
         }
         let updated = item.clone();
         self.persist(&inner)?;
+        drop(inner);
         Ok(updated)
     }
 
@@ -290,7 +296,9 @@ impl PromptQueue {
             .map_err(|_| String::from("queue lock poisoned"))?;
         inner.items.clear();
         inner.paused = None;
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Pause dispatch with a human-readable reason.
@@ -303,7 +311,9 @@ impl PromptQueue {
             .lock()
             .map_err(|_| String::from("queue lock poisoned"))?;
         inner.paused = Some(reason.into());
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Lift the pause so `claim_next` may dispatch again.
@@ -316,7 +326,9 @@ impl PromptQueue {
             .lock()
             .map_err(|_| String::from("queue lock poisoned"))?;
         inner.paused = None;
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Claim the oldest unclaimed prompt, persisting the claim before returning.
@@ -343,6 +355,7 @@ impl PromptQueue {
         inner.items[position].claim = Some(claim.clone());
         let prompt = inner.items[position].clone();
         self.persist(&inner)?;
+        drop(inner);
         Ok(Some(Claim { prompt, claim }))
     }
 
@@ -373,6 +386,7 @@ impl PromptQueue {
         if !claims.is_empty() {
             self.persist(&inner)?;
         }
+        drop(inner);
         Ok(claims)
     }
 
@@ -412,7 +426,9 @@ impl PromptQueue {
             return Err(format!("no claimed prompt for {claim}"));
         };
         item.dispatch = Some(dispatch);
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Finish a claim. `Completed` removes the item and keeps draining; `Failed`
@@ -446,7 +462,9 @@ impl PromptQueue {
                 inner.paused = Some(reason);
             }
         }
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Recover after daemon restart: pausing every non-empty queue and returning
@@ -473,7 +491,9 @@ impl PromptQueue {
         } else {
             String::from("daemon restarted; review the queue before resuming")
         });
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 }
 
@@ -568,6 +588,7 @@ fn parse(text: &str) -> Result<Inner, String> {
 
 /// Ensure a path is absolute and directed at a per-session queue file.
 #[must_use]
+#[cfg(test)]
 pub fn queue_path(state_root: &Path, session: &str) -> PathBuf {
     state_root
         .join("sessions")

@@ -37,10 +37,11 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(test)]
+use automata_config::ChangeSet;
 use automata_config::socket::{RunDirError, SocketError};
-use automata_config::{
-    ChangeSet, ConfigWatcher, Layers, Resolved, WatchSettings, WatchWait, resolve,
-};
+use automata_config::{ConfigWatcher, Layers, Resolved, WatchSettings, WatchWait, resolve};
+#[cfg(test)]
 use automata_proto::event::PendingEvent;
 use automata_proto::handshake::ServerIdentity;
 use automata_proto::server::{Backend, Disconnect, Hub, Limits, Publisher};
@@ -536,38 +537,11 @@ fn trust_opening(
     }
 }
 
-/// Resolve the configuration, bind the socket and serve until the listener
-/// fails.
-///
-/// This blocks: a daemon is a process whose lifetime is the workspace's.
-pub fn start(root: &Path, socket: Option<&Path>, ask_policy: AskPolicy) -> Result<(), ServeError> {
-    start_with_web_port(root, socket, None, ask_policy)
-}
-
-/// Start the daemon with a chosen embedded web port.
-///
-/// # Errors
-///
-/// Returns the same typed refusals as [`start`].
-pub fn start_with_web_port(
-    root: &Path,
-    socket: Option<&Path>,
-    web_port: Option<u16>,
-    ask_policy: AskPolicy,
-) -> Result<(), ServeError> {
-    start_with_trust(
-        root,
-        socket,
-        automata_config::default_trust_path().as_deref(),
-        ask_policy,
-        web_port,
-    )
-}
-
 /// The same start, with the trust record named by the caller.
 ///
-/// The production path is [`start`]'s, from `$HOME`/`$XDG_CONFIG_HOME`; a test
-/// names a temporary file so it never reads or writes the operator's record.
+/// A test names a temporary file so it never reads or writes the operator's
+/// record.
+#[cfg(test)]
 fn start_with_trust(
     root: &Path,
     socket: Option<&Path>,
@@ -592,7 +566,7 @@ pub struct WorkspaceBuild {
 ///
 /// # Errors
 ///
-/// Returns the same typed refusals as [`start_with_trust`].
+/// Returns the same typed refusals as `start_with_trust`.
 pub fn build_workspace(
     root: &Path,
     socket: Option<&Path>,
@@ -843,127 +817,166 @@ fn served_provider_build(
     broker: &Broker,
 ) -> Result<Option<crate::generation::ProviderBuild>, String> {
     for name in &resolved.routing.approved {
-        if !resolved.managed.allows_provider(name) {
-            eprintln!("automatad: provider {name} is refused by managed policy");
+        if !provider_trusted(root, trust_path, resolved, name) {
             continue;
         }
-        match automata_config::provider_refusal(root, trust_path, name) {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
-                eprintln!("automatad: provider {name} is not trusted: {refusal}");
-                continue;
-            }
-            Err(error) => {
-                eprintln!(
-                    "automatad: cannot check provider {name} against the trust record: {error}"
-                );
-                continue;
-            }
+        if let Some(build) = provider_build_for(resolved, state_dir, broker, name)? {
+            return Ok(Some(build));
         }
-        let entry = resolved.providers.catalog.get(name);
-        let Ok(admitted) = automata_cli::admit_entry(name, entry, &resolved.routing.approved)
-        else {
-            continue;
-        };
-        let Some(entry) = entry else { continue };
-        if admitted.kind == AdapterKind::Mock {
-            let model = entry
-                .default_model
-                .as_deref()
-                .filter(|model| !model.is_empty())
-                .unwrap_or(MOCK_MODEL)
-                .to_owned();
-            if !resolved.managed.allows_model(&model) {
-                eprintln!(
-                    "automatad: model {model} for provider {name} is refused by managed policy"
-                );
-                continue;
-            }
-            let capabilities = provider_capabilities(resolved, name, &model, &admitted);
-            let provider =
-                Routed::with_capabilities(&admitted, MockTransport, MOCK_BASE_URL, capabilities);
-            return Ok(Some(crate::generation::ProviderBuild {
-                name: name.clone(),
-                model,
-                base_url: MOCK_BASE_URL.to_owned(),
-                credential_resolved: false,
-                provider: Arc::new(provider),
-                on_close: None,
-            }));
-        }
-        let Some(model) = entry
-            .default_model
-            .as_deref()
-            .filter(|model| !model.is_empty())
-        else {
-            eprintln!("automatad: provider {name} names no default_model; trying the next one");
-            continue;
-        };
-        if !resolved.managed.allows_model(model) {
-            eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
-            continue;
-        }
-        let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.is_empty()) else {
-            eprintln!("automatad: provider {name} names no base_url; trying the next one");
-            continue;
-        };
-        let credential = if admitted.kind == AdapterKind::Local {
-            None
-        } else {
-            match broker.resolve(&automata_cli::credential_entry(name, Some(entry))) {
-                Ok(resolved) => Some(resolved),
-                Err(error) => {
-                    eprintln!("automatad: provider {name} has no usable credential: {error}");
-                    continue;
-                }
-            }
-        };
-        let credential_resolved = credential.is_some();
-        let timeout = Duration::from_millis(resolved.providers.timeout_ms.max(1));
-        let mut net = NetTransport::new(base_url, NetworkMode::On, state_dir.to_path_buf())
-            .map_err(|error| format!("provider {name} has no usable endpoint: {error}"))?
-            .with_deadline(timeout);
-        if admitted.kind == AdapterKind::Local {
-            net = net.with_loopback();
-        }
-        let net = match credential {
-            Some(credential) => {
-                let auth =
-                    automata_cli::provider_auth(admitted.kind, entry).unwrap_or_else(Auth::bearer);
-                let secret = Arc::new(credential);
-                net.with_credential(auth, move |client| {
-                    let registered = client.with_credential(secret.secret());
-                    let reader = {
-                        let secret = Arc::clone(&secret);
-                        Box::new(move || secret.secret().expose().to_owned())
-                    };
-                    (registered, reader)
-                })
-            }
-            None => net,
-        };
-        let capabilities = provider_capabilities(resolved, name, model, &admitted);
-        let routed = Arc::new(Routed::with_capabilities(
-            &admitted,
-            net,
-            base_url,
-            capabilities,
-        ));
-        let marked: Arc<dyn Provider + Send + Sync> = Arc::new(
-            automata_cli::spend::LiveProvider::new(routed, name.to_owned(), base_url.to_owned()),
-        );
-        return Ok(Some(crate::generation::ProviderBuild {
-            name: name.clone(),
-            model: model.to_owned(),
-            base_url: base_url.to_owned(),
-            credential_resolved,
-            provider: marked,
-            on_close: None,
-        }));
     }
     Ok(None)
 }
 
+fn provider_trusted(
+    root: &Path,
+    trust_path: Option<&Path>,
+    resolved: &automata_config::Effective,
+    name: &str,
+) -> bool {
+    if !resolved.managed.allows_provider(name) {
+        eprintln!("automatad: provider {name} is refused by managed policy");
+        return false;
+    }
+    match automata_config::provider_refusal(root, trust_path, name) {
+        Ok(None) => true,
+        Ok(Some(refusal)) => {
+            eprintln!("automatad: provider {name} is not trusted: {refusal}");
+            false
+        }
+        Err(error) => {
+            eprintln!("automatad: cannot check provider {name} against the trust record: {error}");
+            false
+        }
+    }
+}
+
+fn provider_build_for(
+    resolved: &automata_config::Effective,
+    state_dir: &Path,
+    broker: &Broker,
+    name: &str,
+) -> Result<Option<crate::generation::ProviderBuild>, String> {
+    let entry = resolved.providers.catalog.get(name);
+    let Ok(admitted) = automata_cli::admit_entry(name, entry, &resolved.routing.approved) else {
+        return Ok(None);
+    };
+    let Some(entry) = entry else { return Ok(None) };
+    if admitted.kind == AdapterKind::Mock {
+        return Ok(mock_provider_build(resolved, name, entry, &admitted));
+    }
+    live_provider_build(resolved, state_dir, broker, name, entry, &admitted)
+}
+
+fn mock_provider_build(
+    resolved: &automata_config::Effective,
+    name: &str,
+    entry: &automata_config::ProviderEntry,
+    admitted: &Admitted,
+) -> Option<crate::generation::ProviderBuild> {
+    let model = entry
+        .default_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(MOCK_MODEL)
+        .to_owned();
+    if !resolved.managed.allows_model(&model) {
+        eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
+        return None;
+    }
+    let capabilities = provider_capabilities(resolved, name, &model, admitted);
+    let provider = Routed::with_capabilities(admitted, MockTransport, MOCK_BASE_URL, capabilities);
+    Some(crate::generation::ProviderBuild {
+        name: name.to_owned(),
+        model,
+        base_url: MOCK_BASE_URL.to_owned(),
+        credential_resolved: false,
+        provider: Arc::new(provider),
+        on_close: None,
+    })
+}
+
+fn live_provider_build(
+    resolved: &automata_config::Effective,
+    state_dir: &Path,
+    broker: &Broker,
+    name: &str,
+    entry: &automata_config::ProviderEntry,
+    admitted: &Admitted,
+) -> Result<Option<crate::generation::ProviderBuild>, String> {
+    let Some(model) = entry
+        .default_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+    else {
+        eprintln!("automatad: provider {name} names no default_model; trying the next one");
+        return Ok(None);
+    };
+    if !resolved.managed.allows_model(model) {
+        eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
+        return Ok(None);
+    }
+    let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.is_empty()) else {
+        eprintln!("automatad: provider {name} names no base_url; trying the next one");
+        return Ok(None);
+    };
+    let credential = if admitted.kind == AdapterKind::Local {
+        None
+    } else {
+        match broker.resolve(&automata_cli::credential_entry(name, Some(entry))) {
+            Ok(resolved) => Some(resolved),
+            Err(error) => {
+                eprintln!("automatad: provider {name} has no usable credential: {error}");
+                return Ok(None);
+            }
+        }
+    };
+    let credential_resolved = credential.is_some();
+    let timeout = Duration::from_millis(resolved.providers.timeout_ms.max(1));
+    let mut net = NetTransport::new(base_url, NetworkMode::On, state_dir.to_path_buf())
+        .map_err(|error| format!("provider {name} has no usable endpoint: {error}"))?
+        .with_deadline(timeout);
+    if admitted.kind == AdapterKind::Local {
+        net = net.with_loopback();
+    }
+    let net = match credential {
+        Some(credential) => {
+            let auth =
+                automata_cli::provider_auth(admitted.kind, entry).unwrap_or_else(Auth::bearer);
+            let secret = Arc::new(credential);
+            net.with_credential(auth, move |client| {
+                let registered = client.with_credential(secret.secret());
+                let reader = {
+                    let secret = Arc::clone(&secret);
+                    Box::new(move || secret.secret().expose().to_owned())
+                };
+                (registered, reader)
+            })
+        }
+        None => net,
+    };
+    let capabilities = provider_capabilities(resolved, name, model, admitted);
+    let routed = Arc::new(Routed::with_capabilities(
+        admitted,
+        net,
+        base_url,
+        capabilities,
+    ));
+    let marked: Arc<dyn Provider + Send + Sync> = Arc::new(automata_cli::spend::LiveProvider::new(
+        routed,
+        name.to_owned(),
+        base_url.to_owned(),
+    ));
+    Ok(Some(crate::generation::ProviderBuild {
+        name: name.to_owned(),
+        model: model.to_owned(),
+        base_url: base_url.to_owned(),
+        credential_resolved,
+        provider: marked,
+        on_close: None,
+    }))
+}
+
+#[cfg(test)]
 fn served_provider(
     root: &Path,
     trust_path: Option<&Path>,
@@ -1001,6 +1014,7 @@ fn served_full_registry_with_generations(
     .with_generations(generations)
 }
 
+#[cfg(test)]
 fn served_full_registry(
     root: &Path,
     layers: Layers,
@@ -1048,6 +1062,7 @@ fn session_run_limits() -> automata_agent::Limits {
 /// `workspace.trust.request` from the same record the start gate read.
 /// `Registry::with_layers` deliberately leaves the trust path empty (a unit
 /// registry reads no host file), so the production path is set here, once.
+#[cfg(test)]
 fn served_registry(
     root: &Path,
     layers: Layers,
@@ -1157,6 +1172,7 @@ pub const MAX_CONSECUTIVE_ACCEPT_FAILURES: u32 = 8;
 ///
 /// A failure to serve one connection is logged and forgotten: the daemon's job
 /// is the workspace, and one client's bad luck is not the workspace's problem.
+#[cfg(test)]
 pub fn serve(config: &ServeConfig, backend: Arc<dyn Backend>) -> Result<(), ServeError> {
     serve_with_options(config, backend, true, true)
 }
@@ -1310,6 +1326,7 @@ fn run_config_watcher(
     }
 }
 
+#[cfg(test)]
 fn emit_reload_update(publisher: &Arc<dyn Publisher>, generation: u64, changes: ChangeSet) {
     use automata_proto::serde_json::json;
     emit_reload_kind(
@@ -1338,6 +1355,7 @@ fn emit_reload_update(publisher: &Arc<dyn Publisher>, generation: u64, changes: 
     }
 }
 
+#[cfg(test)]
 fn emit_config_diagnostic(publisher: &Arc<dyn Publisher>, generation: u64, message: &str) {
     use automata_proto::serde_json::json;
     emit_reload_kind(
@@ -1352,6 +1370,7 @@ fn emit_config_diagnostic(publisher: &Arc<dyn Publisher>, generation: u64, messa
     );
 }
 
+#[cfg(test)]
 fn emit_reload_kind(
     publisher: &Arc<dyn Publisher>,
     kind: &str,
@@ -3980,6 +3999,7 @@ history = \"merge\"
                 .as_str()
                 .is_some_and(|message| message.contains("bad TOML"))
         );
+        drop(events);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use automata_app::CONTROL_ACTION;
-use automata_app::apps::{Apps, Clock, Denial, Gate, SystemClock};
+use automata_app::apps::{Apps, Denial, Gate};
 use automata_app::artifact::ArtifactStore;
 use automata_app::browser::BrowserAdapter;
 use automata_app::browser::policy::{NetworkPolicy, PolicyError};
@@ -84,7 +84,6 @@ pub struct AppHost {
     apps: Apps,
     root: PathBuf,
     layers: Layers,
-    clock: Arc<dyn Clock>,
 }
 
 impl AppHost {
@@ -103,12 +102,7 @@ impl AppHost {
         let store = ArtifactStore::new(&root, root.join(artifact_dir()))?;
         let mut apps = Apps::new();
         apps.register(Arc::new(DesktopAdapter::new(bus, store)));
-        Ok(Self {
-            apps,
-            root,
-            layers,
-            clock: Arc::new(SystemClock),
-        })
+        Ok(Self { apps, root, layers })
     }
 
     /// A host whose desktop adapter has no session bus.

@@ -6,8 +6,6 @@
 //! of them learned a new fixture. Everything here is test-only and holds no
 //! host state it did not create.
 
-#![allow(dead_code)]
-
 use std::error::Error;
 use std::fs;
 use std::io;

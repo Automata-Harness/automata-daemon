@@ -33,7 +33,7 @@
 //!
 //! # What is deliberately not here
 //!
-//! No transport. The provider arrives by injection ([`Registry::with_provider`])
+//! No transport. The provider arrives by injection (`Registry::with_provider`)
 //! and this module never constructs an adapter, a `ScriptedTransport` or a
 //! socket for one: that seam is `R2.15`'s. The tests build a scripted provider
 //! and inject it, which is the only way the wiring and the transport can fail
@@ -72,12 +72,14 @@ use automata_bridge::{
     NativeHandler, ValueKind,
 };
 use automata_budget::{Attribution, BudgetError, Ledger};
+#[cfg(test)]
+use automata_config::default_trust_path;
 use automata_config::workflow::{
     BUILTIN_AUDIT, BUILTIN_BOARD, WorkflowLayer, WorkflowLayers, WorkflowSource,
 };
 use automata_config::{
     Layers, Origin, Resolved, STARTUP_ONLY, SettingValue, TRUST_WINDOW_MS, TrustGate, Verdict,
-    WriteError, Writer, default_trust_path, inventory, resolve,
+    WriteError, Writer, inventory, resolve,
 };
 use automata_context::CatalogEntry;
 use automata_context::{ContextPart, DataBlock, ModulePrompt};
@@ -632,6 +634,68 @@ impl PythonKernelLauncher {
                 )
             })?,
         };
+        let (workspace, skills, module_prompts) =
+            self.launch_workspace_and_skills(session_state)?;
+        let tool_catalog = automata_repl_tools::Catalog::load(
+            &automata_repl_tools::Discovery::for_workspace(&self.root),
+        );
+        let tool_roots: Vec<PathBuf> = tool_catalog
+            .list()
+            .into_iter()
+            .map(|package| package.directory().to_path_buf())
+            .collect();
+        let mut read_roots: Vec<&Path> = self.runtime.iter().map(PathBuf::as_path).collect();
+        read_roots.extend(tool_roots.iter().map(PathBuf::as_path));
+        read_roots.extend(workspace.read_roots().iter().map(PathBuf::as_path));
+        if let Some(skills) = &skills {
+            read_roots.push(skills.root());
+        }
+        let env: Vec<_> = std::env::vars_os().collect();
+        let mut profile = Profile::kernel_with_roots(&self.root, session_state, &read_roots)
+            .and_then(|profile| profile.grant_user_environment(&env))
+            .map_err(|error| {
+                LaunchError::new(
+                    ErrorCode::KernelNotRunning,
+                    format!("the sandbox profile for session {session}: {error}"),
+                )
+            })?;
+        // The kernel spawns each Python terminal through the same launcher
+        // under a stricter terminal profile. Landlock must let it execute the
+        // launcher itself before the child applies its own ruleset.
+        profile = profile
+            .grant_if_present(&launcher, Access::ReadExecute)
+            .map_err(|error| {
+                LaunchError::new(
+                    ErrorCode::KernelNotRunning,
+                    format!("the sandbox launcher grant for session {session}: {error}"),
+                )
+            })?;
+        // The audit record is outside the workspace on purpose, so the profile
+        // must grant its directory explicitly; without the grant the runtime's
+        // open of `AUTOMATA_AUDIT_LOG` fails under landlock and the session refuses
+        // to start at `ready`. The grant is the directory, not the file: the
+        // runtime creates the file with `O_CREAT` and appends to it.
+        if let Some(directory) = audit_dir {
+            profile = profile
+                .grant(directory, Access::ReadWrite)
+                .map_err(|error| {
+                    LaunchError::new(
+                        ErrorCode::KernelNotRunning,
+                        format!(
+                            "the audit record's sandbox grant {}: {error}",
+                            directory.display()
+                        ),
+                    )
+                })?;
+        }
+        Ok((launcher, workspace, skills, profile, module_prompts))
+    }
+
+    /// Build the workspace, module prompts and skill overlays for one launch.
+    fn launch_workspace_and_skills(
+        &self,
+        session_state: &Path,
+    ) -> Result<(Workspace, Option<PreparedOverlays>, String), LaunchError> {
         // The catalog is read once, before the kernel starts: the names the
         // prompt is about to disclose, the roots `ai.fs` resolves those names
         // against, and the overlays the kernel installs are one list. A catalog
@@ -722,59 +786,7 @@ impl PythonKernelLauncher {
             }
             None => None,
         };
-        let tool_catalog = automata_repl_tools::Catalog::load(
-            &automata_repl_tools::Discovery::for_workspace(&self.root),
-        );
-        let tool_roots: Vec<PathBuf> = tool_catalog
-            .list()
-            .into_iter()
-            .map(|package| package.directory().to_path_buf())
-            .collect();
-        let mut read_roots: Vec<&Path> = self.runtime.iter().map(PathBuf::as_path).collect();
-        read_roots.extend(tool_roots.iter().map(PathBuf::as_path));
-        read_roots.extend(workspace.read_roots().iter().map(PathBuf::as_path));
-        if let Some(skills) = &skills {
-            read_roots.push(skills.root());
-        }
-        let env: Vec<_> = std::env::vars_os().collect();
-        let mut profile = Profile::kernel_with_roots(&self.root, session_state, &read_roots)
-            .and_then(|profile| profile.grant_user_environment(&env))
-            .map_err(|error| {
-                LaunchError::new(
-                    ErrorCode::KernelNotRunning,
-                    format!("the sandbox profile for session {session}: {error}"),
-                )
-            })?;
-        // The kernel spawns each Python terminal through the same launcher
-        // under a stricter terminal profile. Landlock must let it execute the
-        // launcher itself before the child applies its own ruleset.
-        profile = profile
-            .grant_if_present(&launcher, Access::ReadExecute)
-            .map_err(|error| {
-                LaunchError::new(
-                    ErrorCode::KernelNotRunning,
-                    format!("the sandbox launcher grant for session {session}: {error}"),
-                )
-            })?;
-        // The audit record is outside the workspace on purpose, so the profile
-        // must grant its directory explicitly; without the grant the runtime's
-        // open of `AUTOMATA_AUDIT_LOG` fails under landlock and the session refuses
-        // to start at `ready`. The grant is the directory, not the file: the
-        // runtime creates the file with `O_CREAT` and appends to it.
-        if let Some(directory) = audit_dir {
-            profile = profile
-                .grant(directory, Access::ReadWrite)
-                .map_err(|error| {
-                    LaunchError::new(
-                        ErrorCode::KernelNotRunning,
-                        format!(
-                            "the audit record's sandbox grant {}: {error}",
-                            directory.display()
-                        ),
-                    )
-                })?;
-        }
-        Ok((launcher, workspace, skills, profile, module_prompts))
+        Ok((workspace, skills, module_prompts))
     }
 
     /// The spawn spec one kernel starts from, with its stderr log wired in.
@@ -837,6 +849,54 @@ impl PythonKernelLauncher {
                 .to_string()
                 .into(),
         ));
+        spec.env_set.extend(self.terminal_environment(
+            &launcher,
+            &pythonpath,
+            &tool_catalog,
+            environment,
+        ));
+        spec.env_set
+            .push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+        spec.env_set
+            .push(("AUTOMATA_REPL_WORKER".into(), "1".into()));
+        // The one variable the runtime appends every audited event through.
+        // The path is absolute and outside the workspace, and the profile above
+        // granted its directory; a value here that the runtime refuses is a
+        // start failure, never a silently unaudited session.
+        if let Some(path) = environment.audit {
+            spec.env_set
+                .push(("AUTOMATA_AUDIT_LOG".into(), path.as_os_str().to_os_string()));
+        }
+        spec.env_set.push((
+            "UV_CACHE_DIR".into(),
+            environment
+                .session_state
+                .join("cache")
+                .join("uv")
+                .into_os_string(),
+        ));
+        #[cfg(test)]
+        for (name, value) in &self.env {
+            spec.env_set
+                .push((name.clone().into(), value.clone().into()));
+        }
+        spec.stderr_log = stderr.path().to_path_buf();
+        spec.stderr_file = Some(Arc::new(stderr.into_file()));
+        spec = spec.launcher(Launcher {
+            program: launcher,
+            args: profile.launcher_args(),
+        });
+        Ok(spec)
+    }
+    /// The terminal sandbox environment entries one kernel spawn carries.
+    fn terminal_environment(
+        &self,
+        launcher: &Path,
+        pythonpath: &[PathBuf],
+        tool_catalog: &automata_repl_tools::Catalog,
+        environment: &SpawnEnvironment<'_>,
+    ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let mut entries = Vec::new();
         // A Python terminal runs under its own sandbox profile: no workspace
         // grant, no network route and a seccomp process lock. The kernel only
         // needs the launcher path and the profile argv; the worker itself
@@ -851,7 +911,7 @@ impl PythonKernelLauncher {
                         std::fs::write(&rpc, b"")
                             .map_err(|error| format!("terminal rpc placeholder: {error}"))?;
                     }
-                    let mut read_roots: Vec<PathBuf> = pythonpath.clone();
+                    let mut read_roots: Vec<PathBuf> = pythonpath.to_vec();
                     read_roots.extend(
                         tool_catalog
                             .list()
@@ -891,56 +951,24 @@ impl PythonKernelLauncher {
                         .into_iter()
                         .map(|arg| arg.to_string_lossy().into_owned())
                         .collect();
-                    spec.env_set.push((
+                    entries.push((
                         "AUTOMATA_TERMINAL_LAUNCHER".into(),
-                        launcher.clone().into_os_string(),
+                        launcher.as_os_str().to_os_string(),
                     ));
-                    spec.env_set.push((
+                    entries.push((
                         "AUTOMATA_TERMINAL_PROFILE".into(),
                         serde_json::to_string(&args).unwrap_or_default().into(),
                     ));
-                    spec.env_set
-                        .push(("AUTOMATA_TERMINAL_SCRATCH".into(), scratch.into_os_string()));
+                    entries.push(("AUTOMATA_TERMINAL_SCRATCH".into(), scratch.into_os_string()));
                 }
                 Err(error) => {
-                    spec.env_set
-                        .push(("AUTOMATA_TERMINAL_UNAVAILABLE".into(), error.into()));
+                    entries.push(("AUTOMATA_TERMINAL_UNAVAILABLE".into(), error.into()));
                 }
             }
         }
-        spec.env_set
-            .push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
-        spec.env_set
-            .push(("AUTOMATA_REPL_WORKER".into(), "1".into()));
-        // The one variable the runtime appends every audited event through.
-        // The path is absolute and outside the workspace, and the profile above
-        // granted its directory; a value here that the runtime refuses is a
-        // start failure, never a silently unaudited session.
-        if let Some(path) = environment.audit {
-            spec.env_set
-                .push(("AUTOMATA_AUDIT_LOG".into(), path.as_os_str().to_os_string()));
-        }
-        spec.env_set.push((
-            "UV_CACHE_DIR".into(),
-            environment
-                .session_state
-                .join("cache")
-                .join("uv")
-                .into_os_string(),
-        ));
-        #[cfg(test)]
-        for (name, value) in &self.env {
-            spec.env_set
-                .push((name.clone().into(), value.clone().into()));
-        }
-        spec.stderr_log = stderr.path().to_path_buf();
-        spec.stderr_file = Some(Arc::new(stderr.into_file()));
-        spec = spec.launcher(Launcher {
-            program: launcher,
-            args: profile.launcher_args(),
-        });
-        Ok(spec)
+        entries
     }
+
     /// A launcher rooted at `root`, finding the runtime the way `automata run` does.
     ///
     /// `AUTOMATA_PYTHON_PATH` names a runtime outside the workspace. There is no
@@ -1833,6 +1861,7 @@ impl SessionKernel {
                     state.cancel = Some(kernel.cancel_handle());
                     state.kernel = Some(kernel);
                     state.state = String::from("running");
+                    drop(state);
                     return;
                 }
                 Err(error) => {
@@ -2419,13 +2448,15 @@ impl HarnessControl {
     }
 
     fn wait_while_paused(&self, cancel: &Cancel) {
-        let mut paused = lock(&self.paused);
-        while *paused && !cancel.is_cancelled() {
-            let (next, _) = self
+        loop {
+            let paused = lock(&self.paused);
+            if !*paused || cancel.is_cancelled() {
+                break;
+            }
+            let _ = self
                 .wake
                 .wait_timeout(paused, Duration::from_millis(50))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            paused = next;
         }
     }
 
@@ -2489,8 +2520,8 @@ fn artifact_key(source: &WorkflowSource, root: &Path) -> String {
 ///
 /// The registry owns what a session is, what a run is, and the two injected
 /// seams a run needs: the provider and the kernel launcher. It constructs
-/// neither; [`Registry::new`] takes the launcher, and a provider arrives only
-/// through [`Registry::with_provider`], so a daemon with no provider admitted
+/// neither; `Registry::new` takes the launcher, and a provider arrives only
+/// through `Registry::with_provider`, so a daemon with no provider admitted
 /// refuses a prompt rather than reaching for one.
 ///
 /// It also owns the workspace's configuration. `config.explain` and
@@ -2583,8 +2614,8 @@ pub struct Registry {
     workflow_runs: Shared<BTreeMap<SessionId, RunTrace>>,
     /// The skill layer set the workflow vocabulary reads.
     ///
-    /// Empty in [`Registry::with_layers`], where a test named the layers and
-    /// must not read the host's `~/.config`; [`Registry::with_root`] fills it
+    /// Empty in `Registry::with_layers`, where a test named the layers and
+    /// must not read the host's `~/.config`; `Registry::with_root` fills it
     /// from the workspace the daemon serves.
     workflow_skills: SkillLayers,
     /// The report the executor wrote, per session.
@@ -2680,6 +2711,33 @@ fn route_profile(
     let model = route.model.as_deref().unwrap_or(key);
     automata_cli::models::stored_profile(config, provider, model)
 }
+/// The provider, lease, attribution and attachment store a prompt run starts with.
+type ProviderPreflight = (
+    Arc<dyn Provider + Send + Sync>,
+    Option<ProviderLease>,
+    Attribution,
+    Option<Arc<crate::attachments::AttachmentStore>>,
+);
+
+/// The shared handles of an in-flight run.
+type RunHandles = (
+    RunId,
+    Cancel,
+    Arc<Mutex<Option<CancelHandle>>>,
+    Arc<RunJobs>,
+);
+
+/// The provider name and base URL carried by one provider lease.
+fn provider_endpoints(lease: Option<&ProviderLease>) -> (Option<String>, Option<String>) {
+    (
+        lease.map(|lease| lease.metadata().name.clone()),
+        lease.map(|lease| lease.metadata().base_url.clone()),
+    )
+}
+
+/// The attachment action's record, data and upload offset.
+type AttachmentActionResult = (Option<AttachmentView>, Option<String>, Option<u64>);
+
 impl Registry {
     /// Claim the session's in-flight slot for one run, or refuse.
     fn claim_run(
@@ -2909,6 +2967,7 @@ impl Registry {
     /// The layer set is empty: a test that never calls `config.explain` must
     /// not read the host's `~/.config/automata`, and the production daemon builds
     /// its registry with [`Registry::with_root`] instead.
+    #[cfg(test)]
     #[must_use]
     pub fn new(launcher: Arc<dyn KernelLauncher>) -> Self {
         Self::with_layers(launcher, PathBuf::new(), Layers::new())
@@ -2997,6 +3056,7 @@ impl Registry {
     ///
     /// This is what `automatad serve` builds: the daemon answers `config.explain`
     /// and `config.set` from the same layers a CLI `automata config check` reads.
+    #[cfg(test)]
     #[must_use]
     pub fn with_root(launcher: Arc<dyn KernelLauncher>, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -3027,6 +3087,7 @@ impl Registry {
     /// exists for a caller that names the workflow layers explicitly, the way
     /// the proof uses the compiled-in board without reading the host's
     /// `~/.config`.
+    #[cfg(test)]
     #[must_use]
     pub fn with_workflow_layers(mut self, layers: WorkflowLayers) -> Self {
         self.workflow_layers = layers;
@@ -3034,6 +3095,7 @@ impl Registry {
     }
 
     /// The same registry reading workflow skills from `layers`.
+    #[cfg(test)]
     #[must_use]
     pub fn with_workflow_skills(mut self, layers: SkillLayers) -> Self {
         self.workflow_skills = layers;
@@ -3079,6 +3141,7 @@ impl Registry {
     }
 
     /// The report the executor wrote for `session`, when it has one.
+    #[cfg(test)]
     #[must_use]
     pub fn workflow_report(&self, session: SessionId) -> Option<RunReport> {
         lock(&self.workflow_reports).get(&session).cloned()
@@ -3087,7 +3150,7 @@ impl Registry {
     /// The same registry reading its decisions from `path`.
     ///
     /// A test passes a temporary file: the production answer is
-    /// [`default_trust_path`], which reads `$XDG_CONFIG_HOME` or `$HOME`. There
+    /// `automata_config::default_trust_path`, which reads `$XDG_CONFIG_HOME` or `$HOME`. There
     /// is no environment variable that names this path directly, so a checkout
     /// cannot redirect the check that protects it.
     #[must_use]
@@ -3097,6 +3160,7 @@ impl Registry {
     }
 
     /// The same registry with a provider admitted.
+    #[cfg(test)]
     #[must_use]
     pub fn with_provider(mut self, provider: Arc<dyn Provider + Send + Sync>) -> Self {
         self.provider = Some(provider);
@@ -3111,6 +3175,7 @@ impl Registry {
     }
 
     /// The same registry reading time through `clock`.
+    #[cfg(test)]
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock + Send + Sync>) -> Self {
         self.clock = clock;
@@ -3123,6 +3188,7 @@ impl Registry {
     /// only reads it. Replacing a session's trace is how a live run advances:
     /// the executor is the one writer, and this is the daemon holding the
     /// report it was given, not a second writer.
+    #[cfg(test)]
     pub fn record_workflow_run(&self, session: SessionId, trace: RunTrace) {
         lock(&self.workflow_runs).insert(session, trace);
     }
@@ -3134,6 +3200,7 @@ impl Registry {
     }
 
     /// The same registry naming `model` in every request.
+    #[cfg(test)]
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
@@ -3141,6 +3208,7 @@ impl Registry {
     }
 
     /// The same registry reserving `reserve` weighted tokens per model call.
+    #[cfg(test)]
     #[must_use]
     pub fn with_reserve(mut self, reserve: u64) -> Self {
         self.reserve = reserve;
@@ -3163,13 +3231,6 @@ impl Registry {
     #[must_use]
     pub fn with_ask_policy(mut self, policy: AskPolicy) -> Self {
         self.ask_policy = policy;
-        self
-    }
-
-    /// The same registry sharing an ask log, so a test can read the facts.
-    #[must_use]
-    pub fn with_asks(mut self, asks: Arc<AskHub>) -> Self {
-        self.asks = asks;
         self
     }
 
@@ -3206,6 +3267,7 @@ impl Registry {
     /// A test points this at a fixture credentials file so `budget.get` never
     /// reads the host's `~/.config/automata`; production leaves it at
     /// [`automata_secrets::Broker::new`].
+    #[cfg(test)]
     #[must_use]
     pub fn with_secrets(mut self, broker: automata_secrets::Broker) -> Self {
         self.secrets = Arc::new(broker);
@@ -3213,6 +3275,7 @@ impl Registry {
     }
 
     /// Whether a provider is admitted, which is what a prompt checks first.
+    #[cfg(test)]
     #[must_use]
     pub fn has_provider(&self) -> bool {
         if let Some(generations) = &self.generations {
@@ -3227,6 +3290,7 @@ impl Registry {
     /// admission decision and not a second question: a registry left at the
     /// default `"default"` refuses every call with `provider.unknown_model`
     /// naming a model nobody configured.
+    #[cfg(test)]
     #[must_use]
     pub fn model(&self) -> String {
         self.current_model()
@@ -3900,18 +3964,74 @@ fn merge_money(
     }
 }
 
+/// The hidden-spend rows with positive totals.
+fn budget_hidden(report: &automata_budget::Report) -> Vec<automata_proto::method::HiddenSpend> {
+    report
+        .hidden
+        .iter()
+        .filter(|(_, totals)| totals.turns > 0)
+        .map(|(kind, totals)| automata_proto::method::HiddenSpend {
+            kind: kind.label().to_owned(),
+            totals: totals_view(*totals),
+            money: totals.money.map(|money| Money {
+                currency: automata_budget::Money::CURRENCY.to_owned(),
+                micros: money.micros,
+                priced_turns: totals.priced_turns,
+                unpriced_turns: totals.unpriced_turns,
+            }),
+        })
+        .collect()
+}
+
+/// The context-window view for one model against the routing table.
+fn budget_context(
+    config: &automata_config::Effective,
+    model: &str,
+    used: u64,
+) -> Option<ContextView> {
+    let routing = &config.routing;
+    routing
+        .models
+        .get_key_value(model)
+        .or_else(|| {
+            routing
+                .models
+                .iter()
+                .find(|(_, route)| route.model.as_deref() == Some(model))
+        })
+        .and_then(|(key, route)| {
+            let window = route_profile(config, key, route).map_or(route.context, |profile| {
+                profile.context.effective(route.context).value
+            })?;
+            Some(ContextView {
+                used,
+                window: u64::from(window),
+                model: model.to_owned(),
+            })
+        })
+}
+
 fn session_children_spend(
     sessions: &Shared<BTreeMap<SessionId, SessionRow>>,
     session: SessionId,
 ) -> Vec<automata_proto::method::ChildSpend> {
-    let rows = lock(sessions);
-    let Some(row) = rows.get(&session) else {
-        return Vec::new();
+    let children: Vec<_> = {
+        let rows = lock(sessions);
+        let Some(row) = rows.get(&session) else {
+            return Vec::new();
+        };
+        let children = row
+            .children
+            .iter()
+            .map(|(child, state)| (*child, Arc::clone(state)))
+            .collect();
+        drop(rows);
+        children
     };
-    row.children
-        .iter()
+    children
+        .into_iter()
         .filter_map(|(child, state)| {
-            let state = lock(state);
+            let state = lock(&state);
             (state.spend_totals.turns > 0).then(|| automata_proto::method::ChildSpend {
                 session: child.to_string(),
                 role: state.role.clone(),
@@ -4620,10 +4740,11 @@ fn trust_view(
         }
         match artifact.id().kind() {
             automata_config::ArtifactKind::Workflow => restricted.workflows = true,
-            automata_config::ArtifactKind::Skill => restricted.skills = true,
+            automata_config::ArtifactKind::Skill | automata_config::ArtifactKind::ReplTool => {
+                restricted.skills = true;
+            }
             automata_config::ArtifactKind::Prompt => restricted.prompts = true,
             automata_config::ArtifactKind::Lsp => restricted.servers = true,
-            automata_config::ArtifactKind::ReplTool => restricted.skills = true,
             automata_config::ArtifactKind::Plugin => restricted.plugins = true,
             automata_config::ArtifactKind::Provider => restricted.providers = true,
             automata_config::ArtifactKind::Route => restricted.routes = true,
@@ -4707,6 +4828,7 @@ fn agent_switch_notice(
         return None;
     }
     row.reported_agent = Some(current.to_owned());
+    drop(sessions);
     let previous_label = agent_label(&previous);
     let current_label = agent_label(current);
     Some(format!(
@@ -4974,6 +5096,7 @@ fn generate_first_prompt_title(
                     current.replacen("New session", &topic, 1)
                 };
                 row.title = Some(title.clone());
+                drop(rows);
                 title
             };
             let data = serde_json::json!({
@@ -5141,6 +5264,821 @@ fn queue_view(
     })
 }
 
+impl Registry {
+    /// Pre-flight validation, provider admission, image capability and attribution.
+    fn prompt_preflight(
+        &self,
+        params: &SessionPrompt,
+        session_model: Option<&str>,
+        skills: &Shared<SessionSkills>,
+        agent_name: &str,
+    ) -> Result<ProviderPreflight, Refusal> {
+        let resolved = self.resolved()?;
+        let selected_model = session_model.map_or_else(|| self.current_model(), str::to_owned);
+        if !resolved.config().managed.allows_model(&selected_model) {
+            return Err(Refusal::permission_denied(
+                "model.call",
+                &selected_model,
+                "model is refused by managed policy; add it to managed.allowed_models",
+            ));
+        }
+        if self.control_for(params.session).paused() {
+            return Err(Refusal::invalid_request(
+                "the harness is paused; resume it before sending a prompt",
+            ));
+        }
+        // The launcher is what knows the layers the kernel installs from, so
+        // the prompt reads the same catalog the cell can call. A launcher that
+        // installs no skills answers `None` and the prompt carries none.
+        if let Some(layers) = self.launcher.skill_layers() {
+            lock(skills).reload(layers);
+        }
+        let (provider, provider_lease) = self
+            .current_provider_lease()
+            .ok_or_else(Refusal::provider_not_admitted)?;
+        let attachment_store = self.attachments_for(params.session).ok();
+        if has_prompt_images_with(&params.text, |id| {
+            attachment_store
+                .as_ref()
+                .and_then(|store| store.metadata(id).ok())
+                .map(|record| record.mime)
+        }) {
+            let model_name = session_model.map_or_else(|| self.current_model(), str::to_owned);
+            let capability = provider.capabilities(&model_name).map_err(|error| {
+                Refusal::invalid_params(format!(
+                    "cannot check image input support for model {model_name}: {error}"
+                ))
+            })?;
+            if !capability.supports(Feature::ImageInput) {
+                return Err(Refusal::invalid_params(format!(
+                    "model {model_name} does not accept image input; remove image attachments or choose a vision-capable model"
+                )));
+            }
+        }
+        let who = Attribution::new(params.session, agent_name).map_err(|error| {
+            Refusal::internal(format!("the run's attribution was refused: {error}"))
+        })?;
+        Ok((provider, provider_lease, who, attachment_store))
+    }
+
+    /// Insert the session's run row and return the run's shared handles.
+    fn claim_run_row(&self, session: SessionId) -> Result<RunHandles, Refusal> {
+        let session_lock = self.prompt_session_lock(session)?;
+        let run = RunId::generate();
+        let cancel = Cancel::new();
+        let kernel: Arc<Mutex<Option<CancelHandle>>> = Arc::new(Mutex::new(None));
+        let jobs = Arc::new(RunJobs::default());
+        {
+            // The in-flight check and the insert share one critical section, so
+            // two prompts racing on one session cannot both start a run. A
+            // settled run stays in the map until its terminal event is
+            // published, so a prompt arriving in that window is refused too.
+            // The row is inserted before the budget probe: a probe that takes
+            // longer than the wake's backstop must not leave a live prompt
+            // invisible while it holds the flock.
+            let mut runs = lock(&self.runs);
+            if runs.values().any(|row| row.session == session) {
+                return Err(Refusal::invalid_request(
+                    "a run is already in flight for this session: cancel it or wait for it to settle",
+                ));
+            }
+            runs.insert(
+                run,
+                RunRow {
+                    session,
+                    cancel: cancel.clone(),
+                    kernel: Arc::clone(&kernel),
+                    process: Arc::new(Mutex::new(None)),
+                    jobs: Arc::clone(&jobs),
+                    lock: session_lock,
+                    settled: false,
+                },
+            );
+        }
+        Ok((run, cancel, kernel, jobs))
+    }
+
+    /// The run events and completion wake sink for a prompted run.
+    fn prompt_events_and_wakes(
+        &self,
+        session: SessionId,
+        handles: &RunHandles,
+        publisher: Arc<dyn Publisher>,
+    ) -> (RunEvents, Arc<WakeSink>) {
+        let run = handles.0;
+        let events = RunEvents {
+            publisher,
+            sessions: Arc::clone(&self.sessions),
+            session,
+            run,
+            clock: Arc::clone(&self.clock),
+            batch: Arc::new(Mutex::new(DeltaBatch::default())),
+            context_root: Some(self.root.clone()),
+        };
+        // The run's completion window: terminal jobs are delivered at the turn
+        // boundary, grouped and policy-filtered by the session's book.
+        let wakes = Arc::new(WakeSink::new(
+            events.clone(),
+            Arc::clone(&self.completions),
+            handles.1.clone(),
+            Arc::clone(&handles.2),
+            Arc::clone(&handles.3),
+        ));
+        (events, wakes)
+    }
+
+    /// Claim the session's run row, probe the budget and bill the run.
+    fn claim_prompt_run(
+        &self,
+        session: SessionId,
+        who: &Attribution,
+    ) -> Result<RunHandles, Refusal> {
+        let (run, cancel, kernel, jobs) = self.claim_run_row(session)?;
+        // The probe is a real reservation that is released immediately. It
+        // runs with the row already visible, so the wake's stale refusal sees
+        // this prompt; a failed probe takes the row back out and releases the
+        // session lock with it.
+        if let Err(refusal) = self.probe_budget(who) {
+            lock(&self.runs).remove(&run);
+            return Err(refusal);
+        }
+        // The ledger bills this run to the daemon's configured model, so no
+        // routing reason is recorded. Prices are installed first: a turn is
+        // priced at settlement.
+        self.bill_run(who.clone());
+        Ok((run, cancel, kernel, jobs))
+    }
+
+    /// Claim the placeholder title and generate it in the background.
+    fn claim_and_generate_title(
+        &self,
+        session: SessionId,
+        text: &str,
+        provider: &Arc<dyn Provider + Send + Sync>,
+        model_name: &str,
+        who: &Attribution,
+        publisher: &Arc<dyn Publisher>,
+    ) {
+        let title_claimed = {
+            let mut sessions = lock(&self.sessions);
+            sessions.get_mut(&session).is_some_and(|row| {
+                if row.title_requested {
+                    return false;
+                }
+                let placeholder = row
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.contains("New session"));
+                if placeholder {
+                    row.title_requested = true;
+                }
+                placeholder
+            })
+        };
+        if !title_claimed {
+            return;
+        }
+        let live_topic = provider.requires_spend_gate();
+        let topic_provider: Option<Arc<dyn Provider + Send + Sync>> = if live_topic {
+            let metadata = provider
+                .spend_endpoint()
+                .map(|(name, url)| (name.to_owned(), url.to_owned()));
+            match (metadata, permission_workspace(&self.root, &self.layers)) {
+                (Some((name, base_url)), Ok(workspace)) => {
+                    let sink_publisher = Arc::clone(publisher);
+                    let sink_session = session;
+                    let gate = automata_cli::spend::SpendGate::new(workspace, name, base_url)
+                        .with_sink(Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
+                            let data =
+                                serde_json::from_str(&audit.to_json()).unwrap_or(Value::Null);
+                            let _ = sink_publisher.publish(
+                                PendingEvent::session(sink_session, "spend.checked")
+                                    .with_data(data),
+                            );
+                        }));
+                    Some(Arc::new(automata_cli::spend::GatedProvider::new(
+                        Arc::clone(provider),
+                        gate,
+                    )))
+                }
+                _ => None,
+            }
+        } else {
+            Some(Arc::clone(provider))
+        };
+        let topic_budget = live_topic.then(|| (Arc::clone(&self.ledger), who.clone()));
+        generate_first_prompt_title(
+            topic_provider,
+            topic_budget,
+            model_name.to_owned(),
+            session,
+            text.to_owned(),
+            Arc::clone(&self.sessions),
+            Arc::clone(publisher),
+            Arc::clone(&self.event_log),
+            Arc::clone(&self.clock),
+            self.root.clone(),
+        );
+    }
+
+    /// The routing table's model options, with stored profiles applied.
+    fn model_options(config: &automata_config::Effective) -> Vec<ModelOption> {
+        config
+            .routing
+            .models
+            .iter()
+            .map(|(key, route)| {
+                let profile = route_profile(config, key, route);
+                let context_effective = profile
+                    .as_ref()
+                    .map(|profile| profile.context.effective(route.context));
+                let efforts_effective = profile
+                    .as_ref()
+                    .map(|profile| profile.efforts.effective(route.efforts.clone()));
+                let vision_effective = profile
+                    .as_ref()
+                    .map(|profile| profile.vision.effective(route.vision));
+                ModelOption {
+                    id: key.clone(),
+                    provider: route.provider.clone().unwrap_or_default(),
+                    context: context_effective
+                        .as_ref()
+                        .and_then(|fact| fact.value)
+                        .or(route.context),
+                    context_source: context_effective.map(|fact| fact.source.label().to_owned()),
+                    max_output: profile
+                        .as_ref()
+                        .and_then(|profile| profile.max_output.value),
+                    efforts: efforts_effective
+                        .as_ref()
+                        .and_then(|fact| fact.value.clone())
+                        .or_else(|| route.efforts.clone())
+                        .unwrap_or_default(),
+                    efforts_source: efforts_effective.map(|fact| fact.source.label().to_owned()),
+                    default_effort: profile
+                        .as_ref()
+                        .and_then(|profile| profile.default_effort_value().map(str::to_owned)),
+                    vision: vision_effective
+                        .as_ref()
+                        .and_then(|fact| fact.value)
+                        .or(route.vision)
+                        .unwrap_or(false),
+                    capabilities: profile.as_ref().map_or_else(Vec::new, |profile| {
+                        automata_cli::models::profile_capabilities(profile)
+                    }),
+                    conflicts: profile.as_ref().map_or_else(Vec::new, |profile| {
+                        automata_cli::models::profile_conflicts(profile, route)
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// Apply one `session.goal` action to the session row.
+    fn apply_goal_action(
+        row: &mut SessionRow,
+        action: &str,
+        params: &SessionGoal,
+    ) -> Result<Option<GoalView>, Refusal> {
+        match action {
+            "get" => Ok(row.goal.clone()),
+            "set" => {
+                let objective = params
+                    .objective
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|objective| !objective.is_empty())
+                    .ok_or_else(|| {
+                        Refusal::invalid_request("session.goal set needs a non-empty objective")
+                    })?
+                    .to_owned();
+                let goal = GoalView {
+                    objective,
+                    status: String::from("active"),
+                    tokens_used: 0,
+                    token_budget: params.tokens.unwrap_or(2_000_000).max(1),
+                    turns_used: 0,
+                    turn_budget: params.turns.unwrap_or(24).max(1),
+                    evidence: None,
+                };
+                row.goal = Some(goal.clone());
+                Ok(Some(goal))
+            }
+            "pause" => {
+                let goal = row
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| Refusal::invalid_request("there is no goal to pause"))?;
+                if goal.status == "complete" {
+                    return Err(Refusal::invalid_request(
+                        "a completed goal cannot be paused",
+                    ));
+                }
+                goal.status = String::from("paused");
+                Ok(row.goal.clone())
+            }
+            "resume" => {
+                let goal = row
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| Refusal::invalid_request("there is no goal to resume"))?;
+                if goal.status == "complete" {
+                    return Err(Refusal::invalid_request(
+                        "a completed goal cannot be resumed",
+                    ));
+                }
+                if goal.tokens_used >= goal.token_budget || goal.turns_used >= goal.turn_budget {
+                    return Err(Refusal::invalid_request(
+                        "the goal budget is exhausted; set a new goal or raise its budgets",
+                    ));
+                }
+                goal.status = String::from("active");
+                Ok(row.goal.clone())
+            }
+            "complete" => {
+                let evidence = params
+                    .evidence
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|evidence| !evidence.is_empty())
+                    .ok_or_else(|| {
+                        Refusal::invalid_request("session.goal complete needs non-empty evidence")
+                    })?
+                    .to_owned();
+                let goal = row
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| Refusal::invalid_request("there is no goal to complete"))?;
+                goal.status = String::from("complete");
+                goal.evidence = Some(evidence);
+                Ok(row.goal.clone())
+            }
+            "clear" => {
+                row.goal = None;
+                Ok(None)
+            }
+            other => Err(Refusal::invalid_request(format!(
+                "unknown session.goal action `{other}`; use get, set, pause, resume, complete or clear"
+            ))),
+        }
+    }
+
+    /// Clone one session's skills and injected context handles.
+    fn session_skills_and_injected(
+        &self,
+        session: SessionId,
+    ) -> Result<(Shared<SessionSkills>, Shared<Vec<ContextPart>>), Refusal> {
+        let sessions = lock(&self.sessions);
+        let row = sessions
+            .get(&session)
+            .ok_or_else(|| Refusal::unknown_session(session))?;
+        let skills = Arc::clone(&row.skills);
+        let injected = Arc::clone(&row.injected);
+        drop(sessions);
+        Ok((skills, injected))
+    }
+
+    /// Run one `session.attachment` action against the session's store.
+    fn attachment_action(
+        &self,
+        store: &crate::attachments::AttachmentStore,
+        params: SessionAttachment,
+    ) -> Result<AttachmentActionResult, Refusal> {
+        let mut offset = None;
+        let (attachment, data) = match params.action.as_str() {
+            "list" => (None, None),
+            "put" => {
+                let name = params.name.unwrap_or_else(|| String::from("attachment"));
+                let encoded = params
+                    .data
+                    .ok_or_else(|| Refusal::invalid_params("attachment put needs base64 data"))?;
+                let bytes =
+                    crate::attachments::base64_decode(&encoded).map_err(Refusal::invalid_params)?;
+                let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
+                let record = store
+                    .put(&bytes, &name, now_ms)
+                    .map_err(Refusal::invalid_params)?;
+                (Some(attachment_view(record)), None)
+            }
+            "get" => {
+                let id = params
+                    .id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| Refusal::invalid_params("attachment get needs an id"))?;
+                let bytes = store.get(&id).map_err(Refusal::invalid_params)?;
+                let record = store.metadata(&id).map_err(Refusal::invalid_params)?;
+                (
+                    Some(attachment_view(record)),
+                    Some(crate::attachments::base64_encode(&bytes)),
+                )
+            }
+            "upload_begin" => {
+                let upload_id = params
+                    .upload_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        Refusal::invalid_params("attachment upload_begin needs upload_id")
+                    })?;
+                let name = params.name.unwrap_or_else(|| String::from("attachment"));
+                let staged = store
+                    .upload_begin(&upload_id, &name)
+                    .map_err(Refusal::invalid_params)?;
+                offset = Some(staged);
+                (None, None)
+            }
+            "upload_chunk" => {
+                let upload_id = params
+                    .upload_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        Refusal::invalid_params("attachment upload_chunk needs upload_id")
+                    })?;
+                let chunk_offset = params.offset.ok_or_else(|| {
+                    Refusal::invalid_params("attachment upload_chunk needs offset")
+                })?;
+                let encoded = params
+                    .data
+                    .ok_or_else(|| Refusal::invalid_params("attachment upload_chunk needs data"))?;
+                let bytes =
+                    crate::attachments::base64_decode(&encoded).map_err(Refusal::invalid_params)?;
+                let staged = store
+                    .upload_chunk(&upload_id, chunk_offset, &bytes)
+                    .map_err(Refusal::invalid_params)?;
+                offset = Some(staged);
+                (None, None)
+            }
+            "upload_commit" => {
+                let upload_id = params
+                    .upload_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        Refusal::invalid_params("attachment upload_commit needs upload_id")
+                    })?;
+                let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
+                let record = store
+                    .upload_commit(&upload_id, params.expected_id.as_deref(), now_ms)
+                    .map_err(Refusal::invalid_params)?;
+                (Some(attachment_view(record)), None)
+            }
+            "gc" => {
+                self.attachment_gc(store, params.session, params.keep)?;
+                (None, None)
+            }
+            "upload_abort" => {
+                let upload_id = params
+                    .upload_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        Refusal::invalid_params("attachment upload_abort needs upload_id")
+                    })?;
+                store
+                    .upload_abort(&upload_id)
+                    .map_err(Refusal::invalid_params)?;
+                (None, None)
+            }
+            other => {
+                return Err(Refusal::invalid_params(format!(
+                    "unknown attachment action {other:?}"
+                )));
+            }
+        };
+        Ok((attachment, data, offset))
+    }
+
+    /// Garbage-collect attachment blobs while keeping queued and conversational ones.
+    fn attachment_gc(
+        &self,
+        store: &crate::attachments::AttachmentStore,
+        session: SessionId,
+        keep: Vec<String>,
+    ) -> Result<(), Refusal> {
+        let mut keep: std::collections::BTreeSet<String> = keep.into_iter().collect();
+        if let Some(queue) = self.queue_for(session).ok()
+            && let Ok((items, _)) = queue.list()
+        {
+            for item in items {
+                keep.extend(item.attachments);
+            }
+        }
+        if let Some(row) = lock(&self.sessions).get(&session) {
+            let conversation = lock(&row.conversation);
+            for message in conversation.messages() {
+                if let Some(automata_provider::Content::Parts(parts)) = Some(&message.content) {
+                    for part in parts {
+                        if let automata_provider::Part::Image { url } = part
+                            && let Some(encoded) = url
+                                .strip_prefix("data:")
+                                .and_then(|rest| rest.split_once(";base64,"))
+                                .map(|(_, data)| data)
+                            && let Ok(bytes) = crate::attachments::base64_decode(encoded)
+                        {
+                            keep.insert(blake3::hash(&bytes).to_hex().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        store
+            .garbage_collect(&keep)
+            .map_err(Refusal::invalid_params)?;
+        Ok(())
+    }
+
+    /// Apply a confirmed `rewind` to the session's conversation and queue.
+    fn apply_rewind_to(
+        &self,
+        params: &SessionRewind,
+        store: &crate::rewind::RewindStore,
+    ) -> Result<(), Refusal> {
+        let busy = lock(&self.runs)
+            .values()
+            .any(|row| row.session == params.session && !row.settled);
+        if busy {
+            return Err(Refusal::invalid_request(
+                "stop the active run before rewinding the conversation",
+            ));
+        }
+        let kept_id = params
+            .kept_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| Refusal::invalid_params("rewind needs a kept message id"))?
+            .to_owned();
+        let hidden = usize::try_from(params.hidden.unwrap_or(0)).unwrap_or(usize::MAX);
+        let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
+        let expected_revision = params
+            .expected_revision
+            .as_deref()
+            .filter(|revision| !revision.trim().is_empty())
+            .ok_or_else(|| {
+                Refusal::invalid_params(
+                    "rewind needs the conversation revision the confirmation was based on",
+                )
+            })?
+            .to_owned();
+        let conversation = {
+            let sessions = lock(&self.sessions);
+            sessions
+                .get(&params.session)
+                .map(|row| Arc::clone(&row.conversation))
+        };
+        let actual_revision = conversation.as_ref().map_or_else(
+            || crate::event_log::conversation_revision(&Conversation::new()),
+            |conversation| crate::event_log::conversation_revision(&lock(conversation)),
+        );
+        if expected_revision != actual_revision {
+            return Err(Refusal::invalid_request(
+                "conversation changed since the rewind was confirmed; reload and try again",
+            ));
+        }
+        let (undo_messages, rewound_revision, trimmed_conversation) =
+            conversation.as_ref().map_or_else(
+                || (None, None, None),
+                |conversation| {
+                    let conversation = lock(conversation);
+                    let undo_messages = Some(crate::event_log::conversation_to_json(
+                        conversation.messages(),
+                    ));
+                    let keep = conversation.messages().len().saturating_sub(hidden);
+                    let trimmed = conversation.rewind_boundary(keep);
+                    drop(conversation);
+                    let rewound_revision = Some(crate::event_log::conversation_revision(&trimmed));
+                    (undo_messages, rewound_revision, Some(trimmed))
+                },
+            );
+        store
+            .mark_with_undo(
+                kept_id.clone(),
+                hidden,
+                now_ms,
+                undo_messages,
+                rewound_revision,
+            )
+            .map_err(Refusal::internal)?;
+        // Append the rewind fact and trim the in-memory conversation so the
+        // next model request and compaction rebuild see only the kept prefix.
+        let hidden_u64 = u64::try_from(hidden).unwrap_or(u64::MAX);
+        self.event_log
+            .record_rewind(
+                params.session,
+                0,
+                hidden_u64,
+                &kept_id,
+                &expected_revision,
+                now_ms,
+            )
+            .map_err(Refusal::internal)?;
+        if let (Some(conversation), Some(trimmed)) = (conversation, trimmed_conversation) {
+            *lock(&conversation) = trimmed;
+        }
+        let queue = self.queue_for(params.session)?;
+        let (items, _) = queue.list().map_err(Refusal::internal)?;
+        if !items.is_empty() {
+            queue
+                .pause("paused after conversation rewind")
+                .map_err(Refusal::internal)?;
+        }
+        Ok(())
+    }
+
+    /// Fork the retained prefix of a session into a new session.
+    fn apply_rewind_fork(
+        &self,
+        ctx: &CallContext<'_>,
+        params: &SessionRewind,
+    ) -> Result<SessionId, Refusal> {
+        let kept_id = params
+            .kept_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| Refusal::invalid_params("fork needs a kept message id"))?
+            .to_owned();
+        let hidden = usize::try_from(params.hidden.unwrap_or(0)).unwrap_or(usize::MAX);
+        let expected_revision = params
+            .expected_revision
+            .as_deref()
+            .filter(|revision| !revision.trim().is_empty())
+            .ok_or_else(|| {
+                Refusal::invalid_params(
+                    "fork needs the conversation revision the confirmation was based on",
+                )
+            })?
+            .to_owned();
+        let (
+            actual_revision,
+            forked_conversation,
+            source_title,
+            source_agent,
+            source_model,
+            source_effort,
+        ) = {
+            let sessions = lock(&self.sessions);
+            let row = sessions
+                .get(&params.session)
+                .ok_or_else(|| Refusal::unknown_session(params.session))?;
+            let conversation = lock(&row.conversation);
+            let actual = crate::event_log::conversation_revision(&conversation);
+            let keep = conversation.messages().len().saturating_sub(hidden);
+            let trimmed = conversation.rewind_boundary(keep);
+            drop(conversation);
+            let fields = (
+                actual,
+                trimmed,
+                row.title.clone(),
+                row.agent.clone(),
+                row.model.clone(),
+                row.effort,
+            );
+            drop(sessions);
+            fields
+        };
+        if expected_revision != actual_revision {
+            return Err(Refusal::invalid_request(
+                "conversation changed since the fork was confirmed; reload and try again",
+            ));
+        }
+        let title = format!(
+            "{} (fork from {})",
+            source_title.as_deref().unwrap_or("Session"),
+            kept_id
+        );
+        let created = self.session_create(
+            ctx,
+            SessionCreate {
+                title: Some(title),
+                agent: source_agent,
+            },
+        )?;
+        let new_session = created.session;
+        if let Some(row) = lock(&self.sessions).get_mut(&new_session) {
+            row.model = source_model;
+            row.effort = source_effort;
+            *lock(&row.conversation) = forked_conversation.clone();
+        }
+        let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
+        self.event_log.record_conversation(
+            new_session,
+            RunId::generate(),
+            &crate::event_log::conversation_to_json(forked_conversation.messages()),
+            now_ms,
+        );
+        Ok(new_session)
+    }
+
+    /// Dispatch a queued prompt, settling the previous claim first.
+    fn dispatch_queue(
+        &self,
+        ctx: &CallContext<'_>,
+        params: &SessionQueue,
+        queue: &crate::prompt_queue::PromptQueue,
+    ) -> Result<(), Refusal> {
+        let succeeded = params.finished.as_deref().is_none_or(|stop| {
+            matches!(
+                stop,
+                "stop.answer" | "answer" | "stop.completed" | "completed"
+            )
+        });
+        let finish_reason = format!(
+            "paused after {}",
+            params.finished.as_deref().unwrap_or("run ended")
+        );
+        if params.finished.is_none() && lock(&self.queue_claims).contains_key(&params.session) {
+            return Err(Refusal::invalid_request(
+                "a queue dispatch is already in flight for this session",
+            ));
+        }
+        let removed_claim = lock(&self.queue_claims).remove(&params.session);
+        if let Some(claim) = removed_claim {
+            let outcome = if succeeded {
+                crate::prompt_queue::ClaimOutcome::Completed
+            } else {
+                crate::prompt_queue::ClaimOutcome::Failed(finish_reason)
+            };
+            queue
+                .finish_claim(&claim, outcome)
+                .map_err(Refusal::internal)?;
+        } else if !succeeded {
+            // A client prompt that failed or was cancelled outside the queue
+            // must still pause prompts queued behind it.
+            let (items, _) = queue.list().map_err(Refusal::internal)?;
+            if !items.is_empty() {
+                queue.pause(finish_reason).map_err(Refusal::internal)?;
+            }
+        }
+        if succeeded
+            && queue
+                .has_undelivered_next_round()
+                .map_err(Refusal::internal)?
+        {
+            queue
+                .pause("next-round prompt was not delivered before the run ended")
+                .map_err(Refusal::internal)?;
+        }
+        if let Some(claim) = queue.claim_next().map_err(Refusal::internal)? {
+            let dispatch = queue_dispatch_view(self, params.session);
+            queue
+                .annotate_dispatch(&claim.claim, dispatch)
+                .map_err(Refusal::internal)?;
+            match self.session_prompt(
+                ctx,
+                SessionPrompt {
+                    session: params.session,
+                    text: claim.prompt.text.clone(),
+                },
+            ) {
+                Ok(_) => {
+                    lock(&self.queue_claims).insert(params.session, claim.claim);
+                }
+                Err(_) => {
+                    queue
+                        .finish_claim(
+                            &claim.claim,
+                            crate::prompt_queue::ClaimOutcome::NotStarted(String::from(
+                                "dispatch refused by the daemon",
+                            )),
+                        )
+                        .map_err(Refusal::internal)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The ledger's configured route prices as wire entries.
+    fn budget_pricing(&self) -> Vec<automata_proto::method::PricingEntry> {
+        self.ledger
+            .prices()
+            .iter()
+            .map(|(model, price)| automata_proto::method::PricingEntry {
+                model: model.clone(),
+                source: price.source.to_owned(),
+                input: price.input,
+                cache_read: price.cache_read,
+                cache_write: price.cache_write,
+                output: price.output,
+            })
+            .collect()
+    }
+
+    /// The provider catalogue view with key presence resolved by the daemon.
+    fn budget_providers(&self, config: &automata_config::Effective) -> Vec<ProviderView> {
+        config
+            .providers
+            .catalog
+            .iter()
+            .map(|(name, entry)| ProviderView {
+                name: name.clone(),
+                kind: entry.kind.map_or("-", provider_kind).to_owned(),
+                default_model: entry
+                    .default_model
+                    .clone()
+                    .unwrap_or_else(|| "-".to_owned()),
+                key: crate::key_presence::presence_with_entry(&self.secrets, name, Some(entry)),
+            })
+            .collect()
+    }
+}
+
 impl Backend for Registry {
     fn session_create(
         &self,
@@ -5272,221 +6210,41 @@ impl Backend for Registry {
             session_model,
             allow_ask,
         ) = prompt_identity(&self.sessions, params.session)?;
-        let resolved = self.resolved()?;
-        let selected_model = session_model
-            .clone()
-            .unwrap_or_else(|| self.current_model());
-        if !resolved.config().managed.allows_model(&selected_model) {
-            return Err(Refusal::permission_denied(
-                "model.call",
-                &selected_model,
-                "model is refused by managed policy; add it to managed.allowed_models",
-            ));
-        }
-        if self.control_for(params.session).paused() {
-            return Err(Refusal::invalid_request(
-                "the harness is paused; resume it before sending a prompt",
-            ));
-        }
-        // The launcher is what knows the layers the kernel installs from, so
-        // the prompt reads the same catalog the cell can call. A launcher that
-        // installs no skills answers `None` and the prompt carries none.
-        if let Some(layers) = self.launcher.skill_layers() {
-            lock(&skills).reload(layers);
-        }
-        let (provider, provider_lease) = self
-            .current_provider_lease()
-            .ok_or_else(Refusal::provider_not_admitted)?;
-        let attachment_store = self.attachments_for(params.session).ok();
-        if has_prompt_images_with(&params.text, |id| {
-            attachment_store
-                .as_ref()
-                .and_then(|store| store.metadata(id).ok())
-                .map(|record| record.mime)
-        }) {
-            let model_name = session_model
-                .clone()
-                .unwrap_or_else(|| self.current_model());
-            let capability = provider.capabilities(&model_name).map_err(|error| {
-                Refusal::invalid_params(format!(
-                    "cannot check image input support for model {model_name}: {error}"
-                ))
-            })?;
-            if !capability.supports(Feature::ImageInput) {
-                return Err(Refusal::invalid_params(format!(
-                    "model {model_name} does not accept image input; remove image attachments or choose a vision-capable model"
-                )));
-            }
-        }
-        let who = Attribution::new(params.session, &agent_name).map_err(|error| {
-            Refusal::internal(format!("the run's attribution was refused: {error}"))
-        })?;
-
-        let session_lock = self.prompt_session_lock(params.session)?;
-
-        let run = RunId::generate();
-        let cancel = Cancel::new();
-        let kernel: Arc<Mutex<Option<CancelHandle>>> = Arc::new(Mutex::new(None));
-        let jobs = Arc::new(RunJobs::default());
-        {
-            // The in-flight check and the insert share one critical section, so
-            // two prompts racing on one session cannot both start a run. A
-            // settled run stays in the map until its terminal event is
-            // published, so a prompt arriving in that window is refused too.
-            // The row is inserted before the budget probe: a probe that takes
-            // longer than the wake's backstop must not leave a live prompt
-            // invisible while it holds the flock.
-            let mut runs = lock(&self.runs);
-            if runs.values().any(|row| row.session == params.session) {
-                return Err(Refusal::invalid_request(
-                    "a run is already in flight for this session: cancel it or wait for it to settle",
-                ));
-            }
-            runs.insert(
-                run,
-                RunRow {
-                    session: params.session,
-                    cancel: cancel.clone(),
-                    kernel: Arc::clone(&kernel),
-                    process: Arc::new(Mutex::new(None)),
-                    jobs: Arc::clone(&jobs),
-                    lock: session_lock,
-                    settled: false,
-                },
-            );
-        }
-        // The probe is a real reservation that is released immediately. It
-        // runs with the row already visible, so the wake's stale refusal sees
-        // this prompt; a failed probe takes the row back out and releases the
-        // session lock with it.
-        if let Err(refusal) = self.probe_budget(&who) {
-            lock(&self.runs).remove(&run);
-            return Err(refusal);
-        }
-        // The ledger bills this run to the daemon's configured model, so no
-        // routing reason is recorded. Prices are installed first: a turn is
-        // priced at settlement.
-        self.bill_run(who.clone());
-
+        let (provider, provider_lease, who, attachment_store) =
+            self.prompt_preflight(&params, session_model.as_deref(), &skills, &agent_name)?;
+        let handles = self.claim_prompt_run(params.session, &who)?;
         let publisher: Arc<dyn Publisher> = Arc::new(DurablePublisher::new(
             Arc::clone(&ctx.events),
             Arc::clone(&self.event_log),
-            run,
+            handles.0,
             Arc::clone(&self.clock),
         ));
         let model_name = session_model.unwrap_or_else(|| self.current_model());
-        let title_claimed = {
-            let mut sessions = lock(&self.sessions);
-            sessions.get_mut(&params.session).is_some_and(|row| {
-                if row.title_requested {
-                    return false;
-                }
-                let placeholder = row
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| title.contains("New session"));
-                if placeholder {
-                    row.title_requested = true;
-                }
-                placeholder
-            })
-        };
-        if title_claimed {
-            let live_topic = provider.requires_spend_gate();
-            let topic_provider: Option<Arc<dyn Provider + Send + Sync>> = if live_topic {
-                let metadata = provider
-                    .spend_endpoint()
-                    .map(|(name, url)| (name.to_owned(), url.to_owned()));
-                match (metadata, permission_workspace(&self.root, &self.layers)) {
-                    (Some((name, base_url)), Ok(workspace)) => {
-                        let sink_publisher = Arc::clone(&publisher);
-                        let sink_session = params.session;
-                        let gate = automata_cli::spend::SpendGate::new(workspace, name, base_url)
-                            .with_sink(Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
-                                let data =
-                                    serde_json::from_str(&audit.to_json()).unwrap_or(Value::Null);
-                                let _ = sink_publisher.publish(
-                                    PendingEvent::session(sink_session, "spend.checked")
-                                        .with_data(data),
-                                );
-                            }));
-                        Some(Arc::new(automata_cli::spend::GatedProvider::new(
-                            Arc::clone(&provider),
-                            gate,
-                        )))
-                    }
-                    _ => None,
-                }
-            } else {
-                Some(Arc::clone(&provider))
-            };
-            let topic_budget = live_topic.then(|| (Arc::clone(&self.ledger), who.clone()));
-            generate_first_prompt_title(
-                topic_provider,
-                topic_budget,
-                model_name.clone(),
-                params.session,
-                params.text.clone(),
-                Arc::clone(&self.sessions),
-                Arc::clone(&publisher),
-                Arc::clone(&self.event_log),
-                Arc::clone(&self.clock),
-                self.root.clone(),
-            );
-        }
-        let events = RunEvents {
-            publisher,
-            sessions: Arc::clone(&self.sessions),
-            session: params.session,
-            run,
-            clock: Arc::clone(&self.clock),
-            batch: Arc::new(Mutex::new(DeltaBatch::default())),
-            context_root: Some(self.root.clone()),
-        };
-        // The run's completion window: terminal jobs are delivered at the turn
-        // boundary, grouped and policy-filtered by the session's book.
-        let wakes = Arc::new(WakeSink::new(
-            events.clone(),
-            Arc::clone(&self.completions),
-            cancel.clone(),
-            Arc::clone(&kernel),
-            Arc::clone(&jobs),
-        ));
+        self.claim_and_generate_title(
+            params.session,
+            &params.text,
+            &provider,
+            &model_name,
+            &who,
+            &publisher,
+        );
+        let (events, wakes) = self.prompt_events_and_wakes(params.session, &handles, publisher);
+        let (run, cancel, kernel, jobs) = handles;
         // `prompt.submitted` is published by the run thread, as its first act.
 
         // Expand @attachment:<digest> mentions into image data URLs before the
         // run thread reads the prompt, so the turn loop can split them into
         // provider image parts. Unknown ids stay as text.
-        let (caption, images) = split_prompt_attachments(&params.text, |id| {
-            let store = attachment_store.as_ref()?;
-            let bytes = store.get(id).ok()?;
-            let meta = store.metadata(id).ok()?;
-            Some((
-                meta.mime,
-                crate::attachments::base64_encode(&bytes),
-                meta.name,
-                Some(
-                    store
-                        .root()
-                        .join(format!("{id}.blob"))
-                        .display()
-                        .to_string(),
-                ),
-            ))
-        });
+        let (caption, images) =
+            expand_prompt_attachments(&params.text, attachment_store.as_deref());
         let interpreter = self.session_kernel(params.session);
         let round_queue = self.queue_for(params.session).ok();
         let control = self.control_for(params.session);
         control.reset_stop();
-        let provider_name = provider_lease
-            .as_ref()
-            .map(|lease| lease.metadata().name.clone());
-        let provider_url = provider_lease
-            .as_ref()
-            .map(|lease| lease.metadata().base_url.clone());
+        let (provider_name, provider_url) = provider_endpoints(provider_lease.as_ref());
         let input = RunInput {
             provider,
-            provider_lease,
+            _provider_lease: provider_lease,
             ledger: Arc::clone(&self.ledger),
             clock: Arc::clone(&self.clock),
             launcher: Arc::clone(&self.launcher),
@@ -5521,7 +6279,6 @@ impl Backend for Registry {
             event_log: Arc::clone(&self.event_log),
             asks: Arc::clone(&self.asks),
             ask_policy: self.ask_policy.clone(),
-            layers: self.layers.clone(),
             allow_ask,
             round_queue,
             control,
@@ -5615,6 +6372,7 @@ impl Backend for Registry {
             {
                 row.effort = None;
             }
+            drop(sessions);
         }
         let selected = lock(&self.sessions)
             .get(&params.session)
@@ -5622,54 +6380,7 @@ impl Backend for Registry {
             .unwrap_or_else(|| self.current_model());
         let route = lookup(&selected);
         let provider = route.as_ref().and_then(|(_, route)| route.provider.clone());
-        let offered = routing
-            .models
-            .iter()
-            .map(|(key, route)| {
-                let profile = route_profile(config, key, route);
-                let context_effective = profile
-                    .as_ref()
-                    .map(|profile| profile.context.effective(route.context));
-                let efforts_effective = profile
-                    .as_ref()
-                    .map(|profile| profile.efforts.effective(route.efforts.clone()));
-                let vision_effective = profile
-                    .as_ref()
-                    .map(|profile| profile.vision.effective(route.vision));
-                ModelOption {
-                    id: key.clone(),
-                    provider: route.provider.clone().unwrap_or_default(),
-                    context: context_effective
-                        .as_ref()
-                        .and_then(|fact| fact.value)
-                        .or(route.context),
-                    context_source: context_effective.map(|fact| fact.source.label().to_owned()),
-                    max_output: profile
-                        .as_ref()
-                        .and_then(|profile| profile.max_output.value),
-                    efforts: efforts_effective
-                        .as_ref()
-                        .and_then(|fact| fact.value.clone())
-                        .or_else(|| route.efforts.clone())
-                        .unwrap_or_default(),
-                    efforts_source: efforts_effective.map(|fact| fact.source.label().to_owned()),
-                    default_effort: profile
-                        .as_ref()
-                        .and_then(|profile| profile.default_effort_value().map(str::to_owned)),
-                    vision: vision_effective
-                        .as_ref()
-                        .and_then(|fact| fact.value)
-                        .or(route.vision)
-                        .unwrap_or(false),
-                    capabilities: profile.as_ref().map_or_else(Vec::new, |profile| {
-                        automata_cli::models::profile_capabilities(profile)
-                    }),
-                    conflicts: profile.as_ref().map_or_else(Vec::new, |profile| {
-                        automata_cli::models::profile_conflicts(profile, route)
-                    }),
-                }
-            })
-            .collect();
+        let offered = Self::model_options(config);
         let selected_id = route.map(|(key, _)| key).unwrap_or(selected);
         Ok(SessionModelView {
             session: params.session,
@@ -5695,6 +6406,7 @@ impl Backend for Registry {
                 .get_mut(&params.session)
                 .ok_or_else(|| Refusal::unknown_session(params.session))?;
             row.agent = Some(agent.to_owned());
+            drop(sessions);
         }
         let current = lock(&self.sessions)
             .get(&params.session)
@@ -5741,92 +6453,9 @@ impl Backend for Registry {
             let row = sessions
                 .get_mut(&params.session)
                 .ok_or_else(|| Refusal::unknown_session(params.session))?;
-            match action {
-                "get" => row.goal.clone(),
-                "set" => {
-                    let objective = params
-                        .objective
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|objective| !objective.is_empty())
-                        .ok_or_else(|| {
-                            Refusal::invalid_request("session.goal set needs a non-empty objective")
-                        })?
-                        .to_owned();
-                    let goal = GoalView {
-                        objective,
-                        status: String::from("active"),
-                        tokens_used: 0,
-                        token_budget: params.tokens.unwrap_or(2_000_000).max(1),
-                        turns_used: 0,
-                        turn_budget: params.turns.unwrap_or(24).max(1),
-                        evidence: None,
-                    };
-                    row.goal = Some(goal.clone());
-                    Some(goal)
-                }
-                "pause" => {
-                    let goal = row
-                        .goal
-                        .as_mut()
-                        .ok_or_else(|| Refusal::invalid_request("there is no goal to pause"))?;
-                    if goal.status == "complete" {
-                        return Err(Refusal::invalid_request(
-                            "a completed goal cannot be paused",
-                        ));
-                    }
-                    goal.status = String::from("paused");
-                    row.goal.clone()
-                }
-                "resume" => {
-                    let goal = row
-                        .goal
-                        .as_mut()
-                        .ok_or_else(|| Refusal::invalid_request("there is no goal to resume"))?;
-                    if goal.status == "complete" {
-                        return Err(Refusal::invalid_request(
-                            "a completed goal cannot be resumed",
-                        ));
-                    }
-                    if goal.tokens_used >= goal.token_budget || goal.turns_used >= goal.turn_budget
-                    {
-                        return Err(Refusal::invalid_request(
-                            "the goal budget is exhausted; set a new goal or raise its budgets",
-                        ));
-                    }
-                    goal.status = String::from("active");
-                    row.goal.clone()
-                }
-                "complete" => {
-                    let evidence = params
-                        .evidence
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|evidence| !evidence.is_empty())
-                        .ok_or_else(|| {
-                            Refusal::invalid_request(
-                                "session.goal complete needs non-empty evidence",
-                            )
-                        })?
-                        .to_owned();
-                    let goal = row
-                        .goal
-                        .as_mut()
-                        .ok_or_else(|| Refusal::invalid_request("there is no goal to complete"))?;
-                    goal.status = String::from("complete");
-                    goal.evidence = Some(evidence);
-                    row.goal.clone()
-                }
-                "clear" => {
-                    row.goal = None;
-                    None
-                }
-                other => {
-                    return Err(Refusal::invalid_request(format!(
-                        "unknown session.goal action `{other}`; use get, set, pause, resume, complete or clear"
-                    )));
-                }
-            }
+            let goal = Self::apply_goal_action(row, action, &params)?;
+            drop(sessions);
+            goal
         };
         if changed {
             let data = serde_json::json!({
@@ -6002,6 +6631,7 @@ impl Backend for Registry {
             default,
         })
     }
+
     fn session_repl(
         &self,
         ctx: &CallContext<'_>,
@@ -6010,38 +6640,8 @@ impl Backend for Registry {
         if params.code.trim().is_empty() {
             return Err(Refusal::invalid_params("`code` must not be empty"));
         }
-        let (skills, injected) = {
-            let sessions = lock(&self.sessions);
-            let row = sessions
-                .get(&params.session)
-                .ok_or_else(|| Refusal::unknown_session(params.session))?;
-            (Arc::clone(&row.skills), Arc::clone(&row.injected))
-        };
-        let session_lock = self.prompt_session_lock(params.session)?;
-        let run = RunId::generate();
-        let cancel = Cancel::new();
-        let kernel: Arc<Mutex<Option<CancelHandle>>> = Arc::new(Mutex::new(None));
-        let jobs = Arc::new(RunJobs::default());
-        {
-            let mut runs = lock(&self.runs);
-            if runs.values().any(|row| row.session == params.session) {
-                return Err(Refusal::invalid_request(
-                    "a run is already in flight for this session: cancel it or wait for it to settle",
-                ));
-            }
-            runs.insert(
-                run,
-                RunRow {
-                    session: params.session,
-                    cancel: cancel.clone(),
-                    kernel: Arc::clone(&kernel),
-                    process: Arc::new(Mutex::new(None)),
-                    jobs: Arc::clone(&jobs),
-                    lock: session_lock,
-                    settled: false,
-                },
-            );
-        }
+        let (skills, injected) = self.session_skills_and_injected(params.session)?;
+        let (run, cancel, kernel, jobs) = self.claim_run_row(params.session)?;
         let events = RunEvents {
             publisher: Arc::new(DurablePublisher::new(
                 Arc::clone(&ctx.events),
@@ -6072,7 +6672,6 @@ impl Backend for Registry {
         let started = self.clock.now();
         let code = params.code;
         let rerun_of = params.rerun_of;
-        let layers = self.layers.clone();
         let gate_cancel = cancel.clone();
         if let Err(error) = thread::Builder::new()
             .name(format!("automatad-repl-{run}"))
@@ -6092,7 +6691,6 @@ impl Backend for Registry {
                     run,
                     asks: Arc::clone(&asks),
                     ask_policy,
-                    layers,
                     allow_ask: true,
                     cancel: gate_cancel,
                     round_queue: None,
@@ -6143,155 +6741,17 @@ impl Backend for Registry {
         _ctx: &CallContext<'_>,
         params: SessionAttachment,
     ) -> Result<SessionAttachmentView, Refusal> {
-        let store = self.attachments_for(params.session)?;
-        let view = |record: crate::attachments::AttachmentRecord| AttachmentView {
-            id: record.id,
-            name: record.name,
-            mime: record.mime,
-            kind: record.kind.as_str().to_owned(),
-            bytes: record.bytes,
-            width: record.width,
-            height: record.height,
-            duration_ms: record.duration_ms,
-            created_at_ms: record.created_at_ms,
-        };
-        let mut offset = None;
-        let (attachment, data) = match params.action.as_str() {
-            "list" => (None, None),
-            "put" => {
-                let name = params.name.unwrap_or_else(|| String::from("attachment"));
-                let encoded = params
-                    .data
-                    .ok_or_else(|| Refusal::invalid_params("attachment put needs base64 data"))?;
-                let bytes =
-                    crate::attachments::base64_decode(&encoded).map_err(Refusal::invalid_params)?;
-                let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
-                let record = store
-                    .put(&bytes, &name, now_ms)
-                    .map_err(Refusal::invalid_params)?;
-                (Some(view(record)), None)
-            }
-            "get" => {
-                let id = params
-                    .id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| Refusal::invalid_params("attachment get needs an id"))?;
-                let bytes = store.get(&id).map_err(Refusal::invalid_params)?;
-                let record = store.metadata(&id).map_err(Refusal::invalid_params)?;
-                (
-                    Some(view(record)),
-                    Some(crate::attachments::base64_encode(&bytes)),
-                )
-            }
-            "upload_begin" => {
-                let upload_id = params
-                    .upload_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| {
-                        Refusal::invalid_params("attachment upload_begin needs upload_id")
-                    })?;
-                let name = params.name.unwrap_or_else(|| String::from("attachment"));
-                let staged = store
-                    .upload_begin(&upload_id, &name)
-                    .map_err(Refusal::invalid_params)?;
-                offset = Some(staged);
-                (None, None)
-            }
-            "upload_chunk" => {
-                let upload_id = params
-                    .upload_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| {
-                        Refusal::invalid_params("attachment upload_chunk needs upload_id")
-                    })?;
-                let chunk_offset = params.offset.ok_or_else(|| {
-                    Refusal::invalid_params("attachment upload_chunk needs offset")
-                })?;
-                let encoded = params
-                    .data
-                    .ok_or_else(|| Refusal::invalid_params("attachment upload_chunk needs data"))?;
-                let bytes =
-                    crate::attachments::base64_decode(&encoded).map_err(Refusal::invalid_params)?;
-                let staged = store
-                    .upload_chunk(&upload_id, chunk_offset, &bytes)
-                    .map_err(Refusal::invalid_params)?;
-                offset = Some(staged);
-                (None, None)
-            }
-            "upload_commit" => {
-                let upload_id = params
-                    .upload_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| {
-                        Refusal::invalid_params("attachment upload_commit needs upload_id")
-                    })?;
-                let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
-                let record = store
-                    .upload_commit(&upload_id, params.expected_id.as_deref(), now_ms)
-                    .map_err(Refusal::invalid_params)?;
-                (Some(view(record)), None)
-            }
-            "gc" => {
-                let mut keep: std::collections::BTreeSet<String> =
-                    params.keep.into_iter().collect();
-                if let Some(queue) = self.queue_for(params.session).ok()
-                    && let Ok((items, _)) = queue.list()
-                {
-                    for item in items {
-                        keep.extend(item.attachments);
-                    }
-                }
-                if let Some(row) = lock(&self.sessions).get(&params.session) {
-                    let conversation = lock(&row.conversation);
-                    for message in conversation.messages() {
-                        if let Some(automata_provider::Content::Parts(parts)) =
-                            Some(&message.content)
-                        {
-                            for part in parts {
-                                if let automata_provider::Part::Image { url } = part
-                                    && let Some(encoded) = url
-                                        .strip_prefix("data:")
-                                        .and_then(|rest| rest.split_once(";base64,"))
-                                        .map(|(_, data)| data)
-                                    && let Ok(bytes) = crate::attachments::base64_decode(encoded)
-                                {
-                                    keep.insert(blake3::hash(&bytes).to_hex().to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                store
-                    .garbage_collect(&keep)
-                    .map_err(Refusal::invalid_params)?;
-                (None, None)
-            }
-            "upload_abort" => {
-                let upload_id = params
-                    .upload_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| {
-                        Refusal::invalid_params("attachment upload_abort needs upload_id")
-                    })?;
-                store
-                    .upload_abort(&upload_id)
-                    .map_err(Refusal::invalid_params)?;
-                (None, None)
-            }
-            other => {
-                return Err(Refusal::invalid_params(format!(
-                    "unknown attachment action {other:?}"
-                )));
-            }
-        };
+        let session = params.session;
+        let store = self.attachments_for(session)?;
+        let (attachment, data, offset) = self.attachment_action(&store, params)?;
         let items = store
             .list()
             .map_err(Refusal::internal)?
             .into_iter()
-            .map(view)
+            .map(attachment_view)
             .collect();
         Ok(SessionAttachmentView {
-            session: params.session,
+            session,
             items,
             attachment,
             data,
@@ -6308,164 +6768,8 @@ impl Backend for Registry {
         let mut forked = None;
         match params.action.as_str() {
             "get" => {}
-            "to" => {
-                let busy = lock(&self.runs)
-                    .values()
-                    .any(|row| row.session == params.session && !row.settled);
-                if busy {
-                    return Err(Refusal::invalid_request(
-                        "stop the active run before rewinding the conversation",
-                    ));
-                }
-                let kept_id = params
-                    .kept_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| Refusal::invalid_params("rewind needs a kept message id"))?;
-                let hidden = usize::try_from(params.hidden.unwrap_or(0)).unwrap_or(usize::MAX);
-                let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
-                let expected_revision = params
-                    .expected_revision
-                    .filter(|revision| !revision.trim().is_empty())
-                    .ok_or_else(|| {
-                        Refusal::invalid_params(
-                            "rewind needs the conversation revision the confirmation was based on",
-                        )
-                    })?;
-                let conversation = {
-                    let sessions = lock(&self.sessions);
-                    sessions
-                        .get(&params.session)
-                        .map(|row| Arc::clone(&row.conversation))
-                };
-                let actual_revision = conversation.as_ref().map_or_else(
-                    || crate::event_log::conversation_revision(&Conversation::new()),
-                    |conversation| crate::event_log::conversation_revision(&lock(conversation)),
-                );
-                if expected_revision != actual_revision {
-                    return Err(Refusal::invalid_request(
-                        "conversation changed since the rewind was confirmed; reload and try again",
-                    ));
-                }
-                let (undo_messages, rewound_revision, trimmed_conversation) =
-                    conversation.as_ref().map_or_else(
-                        || (None, None, None),
-                        |conversation| {
-                            let conversation = lock(conversation);
-                            let undo_messages = Some(crate::event_log::conversation_to_json(
-                                conversation.messages(),
-                            ));
-                            let keep = conversation.messages().len().saturating_sub(hidden);
-                            let trimmed = conversation.rewind_boundary(keep);
-                            let rewound_revision =
-                                Some(crate::event_log::conversation_revision(&trimmed));
-                            (undo_messages, rewound_revision, Some(trimmed))
-                        },
-                    );
-                store
-                    .mark_with_undo(
-                        kept_id.clone(),
-                        hidden,
-                        now_ms,
-                        undo_messages,
-                        rewound_revision,
-                    )
-                    .map_err(Refusal::internal)?;
-                // Append the rewind fact and trim the in-memory conversation so
-                // the next model request and compaction rebuild see only the
-                // kept prefix.
-                let hidden_u64 = u64::try_from(hidden).unwrap_or(u64::MAX);
-                self.event_log
-                    .record_rewind(
-                        params.session,
-                        0,
-                        hidden_u64,
-                        &kept_id,
-                        &expected_revision,
-                        now_ms,
-                    )
-                    .map_err(Refusal::internal)?;
-                if let (Some(conversation), Some(trimmed)) = (conversation, trimmed_conversation) {
-                    *lock(&conversation) = trimmed;
-                }
-                let queue = self.queue_for(params.session)?;
-                let (items, _) = queue.list().map_err(Refusal::internal)?;
-                if !items.is_empty() {
-                    queue
-                        .pause("paused after conversation rewind")
-                        .map_err(Refusal::internal)?;
-                }
-            }
-            "fork" => {
-                let kept_id = params
-                    .kept_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| Refusal::invalid_params("fork needs a kept message id"))?;
-                let hidden = usize::try_from(params.hidden.unwrap_or(0)).unwrap_or(usize::MAX);
-                let expected_revision = params
-                    .expected_revision
-                    .filter(|revision| !revision.trim().is_empty())
-                    .ok_or_else(|| {
-                        Refusal::invalid_params(
-                            "fork needs the conversation revision the confirmation was based on",
-                        )
-                    })?;
-                let (
-                    actual_revision,
-                    forked_conversation,
-                    source_title,
-                    source_agent,
-                    source_model,
-                    source_effort,
-                ) = {
-                    let sessions = lock(&self.sessions);
-                    let row = sessions
-                        .get(&params.session)
-                        .ok_or_else(|| Refusal::unknown_session(params.session))?;
-                    let conversation = lock(&row.conversation);
-                    let actual = crate::event_log::conversation_revision(&conversation);
-                    let keep = conversation.messages().len().saturating_sub(hidden);
-                    let trimmed = conversation.rewind_boundary(keep);
-                    (
-                        actual,
-                        trimmed,
-                        row.title.clone(),
-                        row.agent.clone(),
-                        row.model.clone(),
-                        row.effort,
-                    )
-                };
-                if expected_revision != actual_revision {
-                    return Err(Refusal::invalid_request(
-                        "conversation changed since the fork was confirmed; reload and try again",
-                    ));
-                }
-                let title = format!(
-                    "{} (fork from {})",
-                    source_title.as_deref().unwrap_or("Session"),
-                    kept_id
-                );
-                let created = self.session_create(
-                    ctx,
-                    SessionCreate {
-                        title: Some(title),
-                        agent: source_agent,
-                    },
-                )?;
-                let new_session = created.session;
-                if let Some(row) = lock(&self.sessions).get_mut(&new_session) {
-                    row.model = source_model;
-                    row.effort = source_effort;
-                    *lock(&row.conversation) = forked_conversation.clone();
-                }
-                let now_ms = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
-                self.event_log.record_conversation(
-                    new_session,
-                    RunId::generate(),
-                    &crate::event_log::conversation_to_json(forked_conversation.messages()),
-                    now_ms,
-                );
-                forked = Some(new_session);
-            }
+            "to" => self.apply_rewind_to(&params, &store)?,
+            "fork" => forked = Some(self.apply_rewind_fork(ctx, &params)?),
             "undo" => {
                 let record = store
                     .get()
@@ -6539,77 +6843,7 @@ impl Backend for Registry {
                 if control.paused() {
                     return queue_view(params.session, &queue, None);
                 }
-                let succeeded = params.finished.as_deref().is_none_or(|stop| {
-                    matches!(
-                        stop,
-                        "stop.answer" | "answer" | "stop.completed" | "completed"
-                    )
-                });
-                let finish_reason = format!(
-                    "paused after {}",
-                    params.finished.as_deref().unwrap_or("run ended")
-                );
-                if params.finished.is_none()
-                    && lock(&self.queue_claims).contains_key(&params.session)
-                {
-                    return Err(Refusal::invalid_request(
-                        "a queue dispatch is already in flight for this session",
-                    ));
-                }
-                let removed_claim = lock(&self.queue_claims).remove(&params.session);
-                if let Some(claim) = removed_claim {
-                    let outcome = if succeeded {
-                        crate::prompt_queue::ClaimOutcome::Completed
-                    } else {
-                        crate::prompt_queue::ClaimOutcome::Failed(finish_reason)
-                    };
-                    queue
-                        .finish_claim(&claim, outcome)
-                        .map_err(Refusal::internal)?;
-                } else if !succeeded {
-                    // A client prompt that failed or was cancelled outside the
-                    // queue must still pause prompts queued behind it.
-                    let (items, _) = queue.list().map_err(Refusal::internal)?;
-                    if !items.is_empty() {
-                        queue.pause(finish_reason).map_err(Refusal::internal)?;
-                    }
-                }
-                if succeeded
-                    && queue
-                        .has_undelivered_next_round()
-                        .map_err(Refusal::internal)?
-                {
-                    queue
-                        .pause("next-round prompt was not delivered before the run ended")
-                        .map_err(Refusal::internal)?;
-                }
-                if let Some(claim) = queue.claim_next().map_err(Refusal::internal)? {
-                    let dispatch = queue_dispatch_view(self, params.session);
-                    queue
-                        .annotate_dispatch(&claim.claim, dispatch)
-                        .map_err(Refusal::internal)?;
-                    match self.session_prompt(
-                        ctx,
-                        SessionPrompt {
-                            session: params.session,
-                            text: claim.prompt.text.clone(),
-                        },
-                    ) {
-                        Ok(_) => {
-                            lock(&self.queue_claims).insert(params.session, claim.claim);
-                        }
-                        Err(_) => {
-                            queue
-                                .finish_claim(
-                                    &claim.claim,
-                                    crate::prompt_queue::ClaimOutcome::NotStarted(String::from(
-                                        "dispatch refused by the daemon",
-                                    )),
-                                )
-                                .map_err(Refusal::internal)?;
-                        }
-                    }
-                }
+                self.dispatch_queue(ctx, &params, &queue)?;
             }
             "enqueue" => {
                 let text = params.text.unwrap_or_default();
@@ -6981,21 +7215,8 @@ impl Backend for Registry {
         let path = budget_report_path(&self.root, params.session);
         let report = live;
         let resolved = self.resolved()?;
-        let pricing: Vec<automata_proto::method::PricingEntry> = self
-            .ledger
-            .prices()
-            .iter()
-            .map(|(model, price)| automata_proto::method::PricingEntry {
-                model: model.clone(),
-                source: price.source.to_owned(),
-                input: price.input,
-                cache_read: price.cache_read,
-                cache_write: price.cache_write,
-                output: price.output,
-            })
-            .collect();
+        let pricing = self.budget_pricing();
         let config = resolved.config();
-        let routing = &config.routing;
 
         // The model of the last settled request is the model whose window the
         // next request is measured against: `usage.input` is the prompt the
@@ -7010,29 +7231,10 @@ impl Backend for Registry {
             .and_then(|turn| turn.model.clone())
             .or(session_model)
             .unwrap_or_else(|| self.current_model());
-        let context = routing
-            .models
-            .get_key_value(&model)
-            .or_else(|| {
-                routing
-                    .models
-                    .iter()
-                    .find(|(_, route)| route.model.as_deref() == Some(model.as_str()))
-            })
-            .and_then(|(key, route)| {
-                let window = route_profile(config, key, route)
-                    .map_or(route.context, |profile| {
-                        profile.context.effective(route.context).value
-                    })?;
-                let used = last_turn
-                    .filter(|turn| turn.model.as_deref() == Some(model.as_str()))
-                    .map_or(0, |turn| turn.usage.input);
-                Some(ContextView {
-                    used,
-                    window: u64::from(window),
-                    model: model.clone(),
-                })
-            });
+        let used = last_turn
+            .filter(|turn| turn.model.as_deref() == Some(model.as_str()))
+            .map_or(0, |turn| turn.usage.input);
+        let context = budget_context(config, &model, used);
 
         let (models, agents) = spend_views(&report);
         let (turns, routes) = turn_views(&report);
@@ -7040,21 +7242,7 @@ impl Backend for Registry {
         // file the client reads. The answer is present/absent/unknown and the
         // source; `Resolved::expose` is never called, so no value can reach the
         // wire, a frame or a log.
-        let providers: Vec<ProviderView> = resolved
-            .config()
-            .providers
-            .catalog
-            .iter()
-            .map(|(name, entry)| ProviderView {
-                name: name.clone(),
-                kind: entry.kind.map_or("-", provider_kind).to_owned(),
-                default_model: entry
-                    .default_model
-                    .clone()
-                    .unwrap_or_else(|| "-".to_owned()),
-                key: crate::key_presence::presence_with_entry(&self.secrets, name, Some(entry)),
-            })
-            .collect();
+        let providers = self.budget_providers(config);
         let mut notes = Vec::new();
         notes.push(
             "a provider key is present or absent, never a value; presence is resolved by the \
@@ -7087,21 +7275,7 @@ impl Backend for Registry {
                 report.turns_dropped
             ));
         }
-        let hidden: Vec<automata_proto::method::HiddenSpend> = report
-            .hidden
-            .iter()
-            .filter(|(_, totals)| totals.turns > 0)
-            .map(|(kind, totals)| automata_proto::method::HiddenSpend {
-                kind: kind.label().to_owned(),
-                totals: totals_view(*totals),
-                money: totals.money.map(|money| Money {
-                    currency: automata_budget::Money::CURRENCY.to_owned(),
-                    micros: money.micros,
-                    priced_turns: totals.priced_turns,
-                    unpriced_turns: totals.unpriced_turns,
-                }),
-            })
-            .collect();
+        let hidden = budget_hidden(&report);
         let mut live_result = BudgetReport {
             session: params.session,
             pool: pool_view(report.snapshot),
@@ -7474,7 +7648,7 @@ impl Backend for Registry {
                     }
                     snapshot.resolved.clone()
                 }
-                ReloadReport::Unchanged { .. } => {
+                ReloadReport::Unchanged => {
                     let resolved = generations.resolved();
                     if let Some(cache) = &self.config_cache {
                         *cache
@@ -8358,7 +8532,9 @@ impl RunEvents {
                     now
                 }
             };
-            (now.saturating_sub(started).as_millis(), previous)
+            let elapsed = now.saturating_sub(started).as_millis();
+            drop(batch);
+            (elapsed, previous)
         };
         if let Some(previous) = previous {
             self.publish_finished(previous, now);
@@ -9291,7 +9467,7 @@ fn wake_message(batch: &Batch) -> String {
 /// Everything one run thread owns.
 struct RunInput {
     provider: Arc<dyn Provider + Send + Sync>,
-    provider_lease: Option<ProviderLease>,
+    _provider_lease: Option<ProviderLease>,
     ledger: Arc<Ledger>,
     clock: Arc<dyn Clock + Send + Sync>,
     launcher: Arc<dyn KernelLauncher>,
@@ -9353,8 +9529,6 @@ struct RunInput {
     asks: Arc<AskHub>,
     /// What this run does with an ask.
     ask_policy: AskPolicy,
-    /// The config layers the daemon resolved for this run.
-    layers: Layers,
     /// Whether the run's role may put a blocking question to the operator.
     allow_ask: bool,
     /// Durable queue used to deliver `next_round` prompts at model boundaries.
@@ -9391,8 +9565,6 @@ struct RunTooling {
     allow_ask: bool,
     /// The run's cancel token.
     cancel: Cancel,
-    /// The config layers the daemon resolved for this run.
-    layers: Layers,
     /// Durable queue for `next_round` prompts delivered inside this run.
     round_queue: Option<Arc<crate::prompt_queue::PromptQueue>>,
     /// The session's pause and explicit-stop control.
@@ -9510,7 +9682,9 @@ fn update_goal_after_run(
             }
             _ => goal.status = String::from("paused"),
         }
-        Some(goal.clone())
+        let updated = Some(goal.clone());
+        drop(sessions);
+        updated
     };
     if let Some(goal) = updated {
         let data = serde_json::json!({
@@ -9770,6 +9944,7 @@ fn closing_fact(
 
 /// Whether a prompt carries an image attachment mention or an inline image
 /// data URL, used to preflight provider image-input capability before a run.
+#[cfg(test)]
 fn has_prompt_images(text: &str) -> bool {
     has_prompt_images_with(text, |_| None)
 }
@@ -9800,6 +9975,45 @@ fn has_prompt_images_with(text: &str, mime_for: impl Fn(&str) -> Option<String>)
     false
 }
 
+/// The wire view of one stored attachment record.
+fn attachment_view(record: crate::attachments::AttachmentRecord) -> AttachmentView {
+    AttachmentView {
+        id: record.id,
+        name: record.name,
+        mime: record.mime,
+        kind: record.kind.as_str().to_owned(),
+        bytes: record.bytes,
+        width: record.width,
+        height: record.height,
+        duration_ms: record.duration_ms,
+        created_at_ms: record.created_at_ms,
+    }
+}
+
+/// Expand prompt attachment mentions into provider image data URLs.
+fn expand_prompt_attachments(
+    text: &str,
+    attachment_store: Option<&crate::attachments::AttachmentStore>,
+) -> (String, Vec<String>) {
+    split_prompt_attachments(text, |id| {
+        let store = attachment_store?;
+        let bytes = store.get(id).ok()?;
+        let meta = store.metadata(id).ok()?;
+        Some((
+            meta.mime,
+            crate::attachments::base64_encode(&bytes),
+            meta.name,
+            Some(
+                store
+                    .root()
+                    .join(format!("{id}.blob"))
+                    .display()
+                    .to_string(),
+            ),
+        ))
+    })
+}
+
 /// Split prompt attachment mentions and inline image data URLs into a caption
 /// and provider image data URLs. Attachments resolve directly to image parts;
 /// no intermediate Markdown data-URL text is produced.
@@ -9815,9 +10029,8 @@ fn split_prompt_attachments(
         let image = rest.find("![");
         let (position, is_attachment) = match (attach, image) {
             (Some(a), Some(i)) if a <= i => (a, true),
-            (Some(_), Some(i)) => (i, false),
+            (_, Some(i)) => (i, false),
             (Some(a), None) => (a, true),
-            (None, Some(i)) => (i, false),
             (None, None) => {
                 caption.push_str(rest);
                 break;
@@ -9919,86 +10132,14 @@ fn prompt_display_text(original: &str, caption: &str, has_images: bool) -> Strin
 
 fn run_one_turn(input: &mut RunInput) -> Batch {
     let run = input.run;
-    // The run exists now, so its first fact is safe to publish: the prompt that
-    // opened it, with the text as it arrived and where it came from. A wake
-    // turn says `job`, so a reader can tell the harness's message from one a
-    // person wrote. The conversation is updated on this thread rather than in
-    // `session_prompt`, so a prompt whose thread never started leaves no user
-    // message behind.
-    let display_text = prompt_display_text(&input.text, &input.caption, !input.images.is_empty());
-    let system_kind = match (input.origin, input.goal_turn) {
-        (TurnOrigin::Job, true) => "goal",
-        (TurnOrigin::Job, false) => "wake",
-        (TurnOrigin::Prompt, _) => "",
-    };
-    let injected = match input.origin {
-        TurnOrigin::Prompt => {
-            agent_switch_notice(&input.events.sessions, input.session, input.who.agent())
-        }
-        TurnOrigin::Job => None,
-    };
-    if let Some(notice) = injected.as_deref() {
-        input.events.emit(
-            "prompt.injected",
-            serde_json::json!({
-                "run": run.to_string(),
-                "text": notice,
-                "origin": "agent_switch",
-                "system_kind": "agent_switch",
-                "title": format!("Switch to {}", agent_label(input.who.agent())),
-            }),
-        );
-    }
-    input.events.emit(
-        "prompt.submitted",
-        serde_json::json!({
-            "run": run.to_string(),
-            "text": display_text,
-            "origin": input.origin.as_str(),
-            "system_kind": system_kind,
-        }),
-    );
-    {
-        let mut conversation = lock(&input.conversation);
-        let user_text = injected.as_ref().map_or_else(
-            || input.caption.clone(),
-            |notice| format!("{notice}\n\n{}", input.caption),
-        );
-        if input.images.is_empty() {
-            conversation.user(&user_text);
-        } else {
-            conversation.user_with_images(&user_text, input.images.clone());
-        }
-    }
-    input
-        .events
-        .emit("run.started", serde_json::json!({"run": run.to_string()}));
+    let display_text = announce_turn_start(input);
     let Some((tools, _skills, workspace)) = start_run_tools(
         &input.interpreter,
         &input.events,
         &input.wakes,
         &input.runs,
         &input.kernel,
-        &RunTooling {
-            provider: input.provider_name.clone(),
-            provider_url: input.provider_url.clone(),
-            model: input.model.clone(),
-            clock: RunClock {
-                started: input.started,
-                wall_clock: input.limits.wall_clock,
-            },
-            skills: Arc::clone(&input.skills),
-            injected: Arc::clone(&input.injected),
-            jobs: Arc::clone(&input.jobs),
-            run: input.run,
-            asks: Arc::clone(&input.asks),
-            ask_policy: input.ask_policy.clone(),
-            layers: input.layers.clone(),
-            allow_ask: input.allow_ask,
-            cancel: input.cancel.clone(),
-            round_queue: input.round_queue.clone(),
-            control: Arc::clone(&input.control),
-        },
+        &run_tooling(input),
     ) else {
         return abandon_launch(input);
     };
@@ -10021,36 +10162,8 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     .with_module_prompts(module_prompts);
     let counts = Mutex::new(Counts::default());
     let sink = RunSink::new(input.events.clone(), &counts);
-    let provider: Arc<dyn Provider + Send + Sync> = if input.provider.requires_spend_gate() {
-        let Some((provider_name, base_url)) = input.provider.spend_endpoint() else {
-            fail_run(
-                &input.events,
-                &input.runs,
-                &input.wakes,
-                ErrorCode::ProviderNotAdmitted,
-                "live provider has no pre-spend endpoint metadata",
-            );
-            return abandon_launch(input);
-        };
-        let events = input.events.clone();
-        let sink = Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
-            events.emit(
-                "spend.checked",
-                serde_json::from_str(&audit.to_json()).unwrap_or(serde_json::Value::Null),
-            );
-        });
-        let gate = automata_cli::spend::SpendGate::new(
-            workspace,
-            provider_name.to_owned(),
-            base_url.to_owned(),
-        )
-        .with_sink(sink);
-        Arc::new(automata_cli::spend::GatedProvider::new(
-            Arc::clone(&input.provider),
-            gate,
-        ))
-    } else {
-        Arc::clone(&input.provider)
+    let Some(provider) = turn_provider(input, workspace) else {
+        return abandon_launch(input);
     };
     let agent = Agent::new(
         &*provider,
@@ -10140,6 +10253,126 @@ fn run_one_turn(input: &mut RunInput) -> Batch {
     tools.shutdown();
     *lock(&input.kernel) = None;
     end_turn(input, boundary)
+}
+
+/// Publish the turn's opening facts and append its user message.
+fn announce_turn_start(input: &RunInput) -> String {
+    let run = input.run;
+    // The run exists now, so its first fact is safe to publish: the prompt that
+    // opened it, with the text as it arrived and where it came from. A wake
+    // turn says `job`, so a reader can tell the harness's message from one a
+    // person wrote. The conversation is updated on this thread rather than in
+    // `session_prompt`, so a prompt whose thread never started leaves no user
+    // message behind.
+    let display_text = prompt_display_text(&input.text, &input.caption, !input.images.is_empty());
+    let system_kind = match (input.origin, input.goal_turn) {
+        (TurnOrigin::Job, true) => "goal",
+        (TurnOrigin::Job, false) => "wake",
+        (TurnOrigin::Prompt, _) => "",
+    };
+    let injected = match input.origin {
+        TurnOrigin::Prompt => {
+            agent_switch_notice(&input.events.sessions, input.session, input.who.agent())
+        }
+        TurnOrigin::Job => None,
+    };
+    if let Some(notice) = injected.as_deref() {
+        input.events.emit(
+            "prompt.injected",
+            serde_json::json!({
+                "run": run.to_string(),
+                "text": notice,
+                "origin": "agent_switch",
+                "system_kind": "agent_switch",
+                "title": format!("Switch to {}", agent_label(input.who.agent())),
+            }),
+        );
+    }
+    input.events.emit(
+        "prompt.submitted",
+        serde_json::json!({
+            "run": run.to_string(),
+            "text": display_text,
+            "origin": input.origin.as_str(),
+            "system_kind": system_kind,
+        }),
+    );
+    {
+        let mut conversation = lock(&input.conversation);
+        let user_text = injected.as_ref().map_or_else(
+            || input.caption.clone(),
+            |notice| format!("{notice}\n\n{}", input.caption),
+        );
+        if input.images.is_empty() {
+            conversation.user(&user_text);
+        } else {
+            conversation.user_with_images(&user_text, input.images.clone());
+        }
+    }
+    input
+        .events
+        .emit("run.started", serde_json::json!({"run": run.to_string()}));
+    display_text
+}
+
+/// The tooling view of one run.
+fn run_tooling(input: &RunInput) -> RunTooling {
+    RunTooling {
+        provider: input.provider_name.clone(),
+        provider_url: input.provider_url.clone(),
+        model: input.model.clone(),
+        clock: RunClock {
+            started: input.started,
+            wall_clock: input.limits.wall_clock,
+        },
+        skills: Arc::clone(&input.skills),
+        injected: Arc::clone(&input.injected),
+        jobs: Arc::clone(&input.jobs),
+        run: input.run,
+        asks: Arc::clone(&input.asks),
+        ask_policy: input.ask_policy.clone(),
+        allow_ask: input.allow_ask,
+        cancel: input.cancel.clone(),
+        round_queue: input.round_queue.clone(),
+        control: Arc::clone(&input.control),
+    }
+}
+
+/// The provider for one turn, wrapped in the spend gate when it is live.
+fn turn_provider(
+    input: &RunInput,
+    workspace: Workspace,
+) -> Option<Arc<dyn Provider + Send + Sync>> {
+    if !input.provider.requires_spend_gate() {
+        return Some(Arc::clone(&input.provider));
+    }
+    let Some((provider_name, base_url)) = input.provider.spend_endpoint() else {
+        fail_run(
+            &input.events,
+            &input.runs,
+            &input.wakes,
+            ErrorCode::ProviderNotAdmitted,
+            "live provider has no pre-spend endpoint metadata",
+        );
+        return None;
+    };
+    let events = input.events.clone();
+    let sink = Arc::new(move |audit: &automata_cli::spend::SpendAudit| {
+        events.emit(
+            "spend.checked",
+            serde_json::from_str(&audit.to_json()).unwrap_or(serde_json::Value::Null),
+        );
+    });
+    let gate = automata_cli::spend::SpendGate::new(
+        workspace,
+        provider_name.to_owned(),
+        base_url.to_owned(),
+    )
+    .with_sink(sink);
+    Some(Arc::new(automata_cli::spend::GatedProvider::new(
+        Arc::clone(&input.provider),
+        gate,
+    )))
 }
 
 /// Hand a turn's reports back when the run's tools could not start.
@@ -11951,7 +12184,7 @@ fn mcp_lifecycle(workspace: &Workspace, server: &str, transport: &str, event: &s
         server.replace('"', ""),
         transport,
         event,
-        detail.replace('"', " ").replace('\n', " ")
+        detail.replace(['"', '\n'], " ")
     );
     let _ = std::fs::OpenOptions::new()
         .create(true)
@@ -12025,162 +12258,182 @@ fn mount_repl_mcp(mcp: &automata_tools::mcp::Mcp, workspace: &Workspace) -> Resu
     for server in servers {
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
-                let command = server
-                    .command()
-                    .ok_or_else(|| format!("repl-mcp server `{}` has no command", server.name()))?;
-                let program = resolve_mcp_program(workspace.root(), command)
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                let mut profile = Profile::new("mcp-server", workspace.root())
-                    .map_err(|error| format!("the MCP profile: {error}"))?;
-                for path in ["/usr", "/etc"] {
-                    profile = profile
-                        .grant_if_present(path, Access::Read)
-                        .map_err(|error| format!("the MCP profile: {error}"))?;
-                }
-                for path in [
-                    "/usr/bin",
-                    "/usr/sbin",
-                    "/usr/local",
-                    "/bin",
-                    "/sbin",
-                    "/usr/lib",
-                    "/usr/lib64",
-                    "/lib64",
-                    "/lib",
-                ] {
-                    profile = profile
-                        .grant_if_present(path, Access::ReadExecute)
-                        .map_err(|error| format!("the MCP profile: {error}"))?;
-                }
-                for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
-                    profile = profile
-                        .grant_if_present(path, Access::ReadWrite)
-                        .map_err(|error| format!("the MCP profile: {error}"))?;
-                }
-                profile = profile
-                    .grant(workspace.root(), Access::Read)
-                    .map_err(|error| format!("the MCP profile: {error}"))?;
-                if let Some(parent) = program.parent() {
-                    profile = profile
-                        .grant(parent, Access::Read)
-                        .map_err(|error| format!("the MCP profile: {error}"))?;
-                }
-                profile = profile
-                    .grant(&program, Access::ReadExecute)
-                    .map_err(|error| format!("the MCP profile: {error}"))?;
-                let log_dir = workspace.root().join(".automata").join("mcp");
-                std::fs::create_dir_all(&log_dir)
-                    .map_err(|error| format!("the MCP log directory: {error}"))?;
-                profile = profile
-                    .grant(&log_dir, Access::ReadWrite)
-                    .map_err(|error| format!("the MCP profile: {error}"))?;
-                profile
-                    .validate()
-                    .map_err(|error| format!("the MCP profile: {error}"))?;
-                let stderr = log_dir.join(format!("{}.stderr.log", server.name()));
-                let args: Vec<std::ffi::OsString> =
-                    server.args().iter().map(std::ffi::OsString::from).collect();
-                let env_names: Vec<&str> = server.env().iter().map(String::as_str).collect();
-                let plan = automata_mcp::Plan::stdio(
-                    server.name(),
-                    &launcher,
-                    profile.launcher_args(),
-                    program.as_os_str().to_owned(),
-                )
-                .and_then(|plan| plan.with_args(args))
-                .and_then(|plan| plan.with_env(&env_names))
-                .and_then(|plan| plan.with_stderr(&stderr))
-                .and_then(|plan| plan.with_cwd(workspace.root()))
-                .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                let transport = plan
-                    .transport(None, None)
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                mcp.attach(automata_tools::mcp::Route::Stdio { stderr }, transport)
-                    .map_err(|error| {
-                        mcp_lifecycle(
-                            workspace,
-                            server.name(),
-                            "stdio",
-                            "failed",
-                            &error.to_string(),
-                        );
-                        format!("repl-mcp server `{}`: {error}", server.name())
-                    })?;
-                mcp_lifecycle(workspace, server.name(), "stdio", "mounted", "");
+                mount_stdio_server(mcp, workspace, &launcher, server)?;
             }
             automata_repl_mcp::Transport::Http => {
-                let url = server
-                    .url()
-                    .ok_or_else(|| format!("repl-mcp server `{}` has no url", server.name()))?;
-                let target = automata_net::Target::parse(url)
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                let rule = automata_net::AllowRule::host(target.host())
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?
-                    .port(target.port());
-                let mut policy = automata_net::Policy::deny_all()
-                    .allow_method(automata_net::Method::Post)
-                    .allow(rule);
-                if target.scheme() == "http" {
-                    policy = policy.allow_http();
-                }
-                let request = automata_permissions::Request::parse(
-                    "net.http",
-                    &format!(
-                        "{}://{}:{}{}",
-                        target.scheme(),
-                        target.host(),
-                        target.port(),
-                        target.path()
-                    ),
-                    workspace.root(),
-                )
-                .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                let mode = if workspace.broker().decide(&request).decision()
-                    == automata_permissions::Decision::Allow
-                {
-                    automata_net::NetworkMode::On
-                } else {
-                    automata_net::NetworkMode::Off
-                };
-                let artifacts = workspace
-                    .root()
-                    .join(".automata")
-                    .join("mcp")
-                    .join("http")
-                    .join(server.name());
-                let mut client = automata_net::Client::new(policy, mode, &artifacts)
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                if target.host() == "127.0.0.1" || target.host() == "localhost" {
-                    client = client.with_ip_policy(automata_net::IpPolicy::with_loopback());
-                }
-                let mut plan = automata_mcp::Plan::http(server.name(), url)
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                if let Some(key) = server.credential() {
-                    plan = plan
-                        .with_credential(automata_mcp::Credential::new(key))
-                        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                }
-                let broker = Box::new(automata_mcp::SecretStore::new(
-                    automata_secrets::Broker::new(),
-                ));
-                let transport = plan
-                    .transport(Some(Box::new(client)), Some(broker))
-                    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
-                mcp.attach(automata_tools::mcp::Route::Http, transport)
-                    .map_err(|error| {
-                        mcp_lifecycle(
-                            workspace,
-                            server.name(),
-                            "http",
-                            "failed",
-                            &error.to_string(),
-                        );
-                        format!("repl-mcp server `{}`: {error}", server.name())
-                    })?;
-                mcp_lifecycle(workspace, server.name(), "http", "mounted", "");
+                mount_http_server(mcp, workspace, server)?;
             }
         }
     }
+    Ok(())
+}
+
+/// Mount one declared stdio MCP server behind the sandbox launcher.
+fn mount_stdio_server(
+    mcp: &automata_tools::mcp::Mcp,
+    workspace: &Workspace,
+    launcher: &automata_mcp::Launcher,
+    server: &automata_repl_mcp::Server,
+) -> Result<(), String> {
+    let command = server
+        .command()
+        .ok_or_else(|| format!("repl-mcp server `{}` has no command", server.name()))?;
+    let program = resolve_mcp_program(workspace.root(), command)
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    let mut profile = Profile::new("mcp-server", workspace.root())
+        .map_err(|error| format!("the MCP profile: {error}"))?;
+    for path in ["/usr", "/etc"] {
+        profile = profile
+            .grant_if_present(path, Access::Read)
+            .map_err(|error| format!("the MCP profile: {error}"))?;
+    }
+    for path in [
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib64",
+        "/lib",
+    ] {
+        profile = profile
+            .grant_if_present(path, Access::ReadExecute)
+            .map_err(|error| format!("the MCP profile: {error}"))?;
+    }
+    for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+        profile = profile
+            .grant_if_present(path, Access::ReadWrite)
+            .map_err(|error| format!("the MCP profile: {error}"))?;
+    }
+    profile = profile
+        .grant(workspace.root(), Access::Read)
+        .map_err(|error| format!("the MCP profile: {error}"))?;
+    if let Some(parent) = program.parent() {
+        profile = profile
+            .grant(parent, Access::Read)
+            .map_err(|error| format!("the MCP profile: {error}"))?;
+    }
+    profile = profile
+        .grant(&program, Access::ReadExecute)
+        .map_err(|error| format!("the MCP profile: {error}"))?;
+    let log_dir = workspace.root().join(".automata").join("mcp");
+    std::fs::create_dir_all(&log_dir).map_err(|error| format!("the MCP log directory: {error}"))?;
+    profile = profile
+        .grant(&log_dir, Access::ReadWrite)
+        .map_err(|error| format!("the MCP profile: {error}"))?;
+    profile
+        .validate()
+        .map_err(|error| format!("the MCP profile: {error}"))?;
+    let stderr = log_dir.join(format!("{}.stderr.log", server.name()));
+    let args: Vec<std::ffi::OsString> =
+        server.args().iter().map(std::ffi::OsString::from).collect();
+    let env_names: Vec<&str> = server.env().iter().map(String::as_str).collect();
+    let plan = automata_mcp::Plan::stdio(
+        server.name(),
+        launcher,
+        profile.launcher_args(),
+        program.as_os_str().to_owned(),
+    )
+    .and_then(|plan| plan.with_args(args))
+    .and_then(|plan| plan.with_env(&env_names))
+    .and_then(|plan| plan.with_stderr(&stderr))
+    .and_then(|plan| plan.with_cwd(workspace.root()))
+    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    let transport = plan
+        .transport(None, None)
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    mcp.attach(automata_tools::mcp::Route::Stdio { stderr }, transport)
+        .map_err(|error| {
+            mcp_lifecycle(
+                workspace,
+                server.name(),
+                "stdio",
+                "failed",
+                &error.to_string(),
+            );
+            format!("repl-mcp server `{}`: {error}", server.name())
+        })?;
+    mcp_lifecycle(workspace, server.name(), "stdio", "mounted", "");
+    Ok(())
+}
+
+/// Mount one declared HTTP MCP server behind the network policy.
+fn mount_http_server(
+    mcp: &automata_tools::mcp::Mcp,
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+) -> Result<(), String> {
+    let url = server
+        .url()
+        .ok_or_else(|| format!("repl-mcp server `{}` has no url", server.name()))?;
+    let target = automata_net::Target::parse(url)
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    let rule = automata_net::AllowRule::host(target.host())
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?
+        .port(target.port());
+    let mut policy = automata_net::Policy::deny_all()
+        .allow_method(automata_net::Method::Post)
+        .allow(rule);
+    if target.scheme() == "http" {
+        policy = policy.allow_http();
+    }
+    let request = automata_permissions::Request::parse(
+        "net.http",
+        &format!(
+            "{}://{}:{}{}",
+            target.scheme(),
+            target.host(),
+            target.port(),
+            target.path()
+        ),
+        workspace.root(),
+    )
+    .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    let mode = if workspace.broker().decide(&request).decision()
+        == automata_permissions::Decision::Allow
+    {
+        automata_net::NetworkMode::On
+    } else {
+        automata_net::NetworkMode::Off
+    };
+    let artifacts = workspace
+        .root()
+        .join(".automata")
+        .join("mcp")
+        .join("http")
+        .join(server.name());
+    let mut client = automata_net::Client::new(policy, mode, &artifacts)
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    if target.host() == "127.0.0.1" || target.host() == "localhost" {
+        client = client.with_ip_policy(automata_net::IpPolicy::with_loopback());
+    }
+    let mut plan = automata_mcp::Plan::http(server.name(), url)
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    if let Some(key) = server.credential() {
+        plan = plan
+            .with_credential(automata_mcp::Credential::new(key))
+            .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    }
+    let broker = Box::new(automata_mcp::SecretStore::new(
+        automata_secrets::Broker::new(),
+    ));
+    let transport = plan
+        .transport(Some(Box::new(client)), Some(broker))
+        .map_err(|error| format!("repl-mcp server `{}`: {error}", server.name()))?;
+    mcp.attach(automata_tools::mcp::Route::Http, transport)
+        .map_err(|error| {
+            mcp_lifecycle(
+                workspace,
+                server.name(),
+                "http",
+                "failed",
+                &error.to_string(),
+            );
+            format!("repl-mcp server `{}`: {error}", server.name())
+        })?;
+    mcp_lifecycle(workspace, server.name(), "http", "mounted", "");
     Ok(())
 }
 
@@ -12311,8 +12564,10 @@ fn agent_child_state(
     parent: SessionId,
     child: SessionId,
 ) -> Option<(Arc<Mutex<AgentChildState>>, Value)> {
-    let sessions = lock(sessions);
-    let state = sessions.get(&parent)?.children.get(&child)?.clone();
+    let state = {
+        let sessions = lock(sessions);
+        sessions.get(&parent)?.children.get(&child)?.clone()
+    };
     let snapshot = {
         let state = lock(&state);
         serde_json::json!({
@@ -12334,14 +12589,19 @@ fn agent_child_state(
 
 #[allow(clippy::too_many_arguments)]
 fn record_child_turn(ctx: &AgentCapabilityContext, child: SessionId, usage: &Value, weighted: u64) {
-    let sessions = lock(&ctx.events.sessions);
-    let Some(row) = sessions.get(&ctx.events.session) else {
-        return;
+    let state = {
+        let sessions = lock(&ctx.events.sessions);
+        let Some(row) = sessions.get(&ctx.events.session) else {
+            return;
+        };
+        let Some(state) = row.children.get(&child) else {
+            return;
+        };
+        let state = Arc::clone(state);
+        drop(sessions);
+        state
     };
-    let Some(state) = row.children.get(&child) else {
-        return;
-    };
-    let mut state = lock(state);
+    let mut state = lock(&state);
     let totals = &mut state.spend_totals;
     totals.turns = totals.turns.saturating_add(1);
     totals.input = totals
@@ -12363,17 +12623,23 @@ fn record_child_turn(ctx: &AgentCapabilityContext, child: SessionId, usage: &Val
         .reasoning
         .saturating_add(usage.get("reasoning").and_then(Value::as_u64).unwrap_or(0));
     totals.weighted = totals.weighted.saturating_add(weighted);
+    drop(state);
 }
 
 fn record_child_cost(ctx: &AgentCapabilityContext, child: SessionId, cost: &Value) {
-    let sessions = lock(&ctx.events.sessions);
-    let Some(row) = sessions.get(&ctx.events.session) else {
-        return;
+    let state = {
+        let sessions = lock(&ctx.events.sessions);
+        let Some(row) = sessions.get(&ctx.events.session) else {
+            return;
+        };
+        let Some(state) = row.children.get(&child) else {
+            return;
+        };
+        let state = Arc::clone(state);
+        drop(sessions);
+        state
     };
-    let Some(state) = row.children.get(&child) else {
-        return;
-    };
-    let mut state = lock(state);
+    let mut state = lock(&state);
     let priced = cost
         .get("priced_turns")
         .and_then(Value::as_u64)
@@ -12453,6 +12719,7 @@ fn mark_agent_child(
             row.subagents
                 .transition(child, automata_kernel::subagents::State::Acting);
         }
+        drop(sessions);
     }
     let _ = ctx.events.subagents();
 }
@@ -12558,72 +12825,21 @@ fn run_agent_child(
             text
         })
     });
-    let mut final_result: Option<Value> = None;
-    let mut stdout_text = String::new();
     let mut last_cost = String::from("unknown");
     let mut live_tokens = 0_u64;
-    if let Some(stdout) = process.stdout.take() {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if stdout_text.len() < 4096 {
-                stdout_text.push_str(&line);
-                stdout_text.push('\n');
-            }
-            let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            match event.get("type").and_then(Value::as_str) {
-                Some("turn.finished") => {
-                    if let Some(usage) = event.get("usage") {
-                        let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
-                        let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
-                        live_tokens = live_tokens.saturating_add(input).saturating_add(output);
-                        let weighted = event
-                            .get("weighted_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        record_child_turn(ctx, child, usage, weighted);
-                    }
-                    let tokens = live_tokens.to_string();
-                    mark_agent_child(
-                        ctx,
-                        child,
-                        "acting",
-                        false,
-                        "",
-                        None,
-                        &tokens,
-                        &last_cost,
-                        elapsed_millis_since(started),
-                    );
-                }
-                Some("cost") => {
-                    record_child_cost(ctx, child, &event);
-                    let label = child_cost_label(Some(&event));
-                    if label != "unknown" {
-                        last_cost = label;
-                    }
-                    let tokens = live_tokens.to_string();
-                    mark_agent_child(
-                        ctx,
-                        child,
-                        "acting",
-                        false,
-                        "",
-                        None,
-                        &tokens,
-                        &last_cost,
-                        elapsed_millis_since(started),
-                    );
-                }
-                Some("result") => {
-                    final_result = event.get("result").cloned();
-                }
-                _ => {}
-            }
-        }
-    }
+    let (final_result, stdout_text) = process.stdout.take().map_or_else(
+        || (None, String::new()),
+        |stdout| {
+            read_child_stdout(
+                ctx,
+                child,
+                stdout,
+                started,
+                &mut last_cost,
+                &mut live_tokens,
+            )
+        },
+    );
     let status = process.wait();
     let stderr = stderr_reader
         .and_then(|reader| reader.join().ok())
@@ -12640,47 +12856,8 @@ fn run_agent_child(
             .and_then(|value| value.get("ok"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-    let summary = parsed
-        .as_ref()
-        .and_then(|value| value.get("text"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            parsed
-                .as_ref()
-                .and_then(|value| value.get("error"))
-                .filter(|error| !error.is_null())
-                .map(ToString::to_string)
-                .filter(|text| !text.is_empty())
-        })
-        .unwrap_or_else(|| {
-            if ok {
-                String::from("completed")
-            } else if !stderr.trim().is_empty() {
-                stderr.trim().chars().take(2000).collect()
-            } else {
-                format!(
-                    "child exited {}",
-                    status.ok().and_then(|status| status.code()).unwrap_or(-1)
-                )
-            }
-        });
-    let tokens = parsed
-        .as_ref()
-        .and_then(|value| value.get("usage"))
-        .map_or_else(
-            || live_tokens.to_string(),
-            |usage| {
-                let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
-                let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
-                (input + output).to_string()
-            },
-        );
-    let cost = parsed.as_ref().map_or_else(
-        || last_cost.clone(),
-        |value| child_cost_label(value.get("cost")),
-    );
+    let summary = child_summary(parsed.as_ref(), status, &stderr, ok);
+    let (tokens, cost) = child_result_totals(parsed.as_ref(), live_tokens, &last_cost);
     finish_agent_child(
         ctx,
         child,
@@ -12703,6 +12880,134 @@ fn run_agent_child(
         &cost,
         elapsed_ms,
     );
+}
+
+/// Read one child's stream-json stdout, recording usage and returning its result.
+fn read_child_stdout(
+    ctx: &AgentCapabilityContext,
+    child: SessionId,
+    stdout: std::process::ChildStdout,
+    started: std::time::Instant,
+    last_cost: &mut String,
+    live_tokens: &mut u64,
+) -> (Option<Value>, String) {
+    use std::io::BufRead;
+    let mut final_result: Option<Value> = None;
+    let mut stdout_text = String::new();
+    for line in std::io::BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        if stdout_text.len() < 4096 {
+            stdout_text.push_str(&line);
+            stdout_text.push('\n');
+        }
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("turn.finished") => {
+                if let Some(usage) = event.get("usage") {
+                    let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    *live_tokens = live_tokens.saturating_add(input).saturating_add(output);
+                    let weighted = event
+                        .get("weighted_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    record_child_turn(ctx, child, usage, weighted);
+                }
+                let tokens = (*live_tokens).to_string();
+                mark_agent_child(
+                    ctx,
+                    child,
+                    "acting",
+                    false,
+                    "",
+                    None,
+                    &tokens,
+                    last_cost.as_str(),
+                    elapsed_millis_since(started),
+                );
+            }
+            Some("cost") => {
+                record_child_cost(ctx, child, &event);
+                let label = child_cost_label(Some(&event));
+                if label != "unknown" {
+                    *last_cost = label;
+                }
+                let tokens = (*live_tokens).to_string();
+                mark_agent_child(
+                    ctx,
+                    child,
+                    "acting",
+                    false,
+                    "",
+                    None,
+                    &tokens,
+                    last_cost.as_str(),
+                    elapsed_millis_since(started),
+                );
+            }
+            Some("result") => {
+                final_result = event.get("result").cloned();
+            }
+            _ => {}
+        }
+    }
+    (final_result, stdout_text)
+}
+
+/// The child's final token count and cost label.
+fn child_result_totals(
+    parsed: Option<&Value>,
+    live_tokens: u64,
+    last_cost: &str,
+) -> (String, String) {
+    let tokens = parsed.and_then(|value| value.get("usage")).map_or_else(
+        || live_tokens.to_string(),
+        |usage| {
+            let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+            let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+            (input + output).to_string()
+        },
+    );
+    let cost = parsed.map_or_else(
+        || last_cost.to_owned(),
+        |value| child_cost_label(value.get("cost")),
+    );
+    (tokens, cost)
+}
+
+/// The child's final summary, falling back to its stderr and exit status.
+fn child_summary(
+    parsed: Option<&Value>,
+    status: Result<std::process::ExitStatus, std::io::Error>,
+    stderr: &str,
+    ok: bool,
+) -> String {
+    parsed
+        .and_then(|value| value.get("text"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            parsed
+                .and_then(|value| value.get("error"))
+                .filter(|error| !error.is_null())
+                .map(ToString::to_string)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or_else(|| {
+            if ok {
+                String::from("completed")
+            } else if !stderr.trim().is_empty() {
+                stderr.trim().chars().take(2000).collect()
+            } else {
+                format!(
+                    "child exited {}",
+                    status.ok().and_then(|status| status.code()).unwrap_or(-1)
+                )
+            }
+        })
 }
 
 fn agents_spawn_schema() -> Result<CapabilitySchema, String> {
@@ -12812,187 +13117,222 @@ fn declare_agent_capabilities(
 fn agents_spawn_handler(ctx: AgentCapabilityContext) -> NativeHandler {
     Box::new(
         move |arguments: &Value, _call: &automata_kernel::capability::CallContext| {
-            let task = arguments
-                .get("task")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|task| !task.is_empty())
-                .ok_or_else(|| {
-                    ask_envelope(
-                        BridgeErrorCode::ToolInvalidArgument,
-                        "task must be a non-empty string",
-                    )
-                })?;
-            if task.len() > 16_384 || task.starts_with('-') {
-                return Err(ask_envelope(
-                    BridgeErrorCode::ToolInvalidArgument,
-                    "task must be at most 16384 bytes and must not start with a dash",
-                ));
-            }
-            if let Err(refusal) = ctx
-                .workspace
-                .authorize_action(Action::AgentSpawn, "subagent")
-            {
-                return Err(refusal.envelope());
-            }
-            let role = arguments
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("implementer")
-                .trim()
-                .to_ascii_lowercase();
-            let role = match role.as_str() {
-                "implementer" | "build" => "implementer",
-                "reviewer" => "reviewer",
-                "researcher" => "researcher",
-                "plan" | "planner" => "plan",
-                _ => {
-                    return Err(ask_envelope(
-                        BridgeErrorCode::ToolInvalidArgument,
-                        "role must be implementer, reviewer, researcher or plan",
-                    ));
-                }
-            };
-            let model = arguments
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map_or_else(|| ctx.model.clone(), str::to_owned);
-            let child = SessionId::generate();
-            let child_string = child.to_string();
-            let short = format!(
-                "sub{}",
-                &child_string[child_string.len().saturating_sub(9)..]
-            );
-            let role_owned = role.to_owned();
-            let role_brief = match role {
-                "reviewer" => {
-                    "You are a read-only reviewer subagent. Inspect the requested code or change, report findings with file:line references and severity, and never edit files."
-                }
-                "researcher" => {
-                    "You are a read-only researcher subagent. Research the requested question, cite sources, and report findings without editing files."
-                }
-                "plan" => {
-                    "You are a planning subagent. Inspect the workspace, produce a concise plan with risks and acceptance checks, and do not edit files."
-                }
-                _ => {
-                    "You are an implementation subagent. Make the requested change in the workspace, verify it with available checks, and report the result."
-                }
-            };
-            let task_owned = format!("{role_brief}\n\n{task}");
-            let model_owned = model;
-            let parent_session = ctx.events.session;
-            {
-                let mut sessions = lock(&ctx.events.sessions);
-                let Some(row) = sessions.get_mut(&parent_session) else {
-                    return Err(ask_envelope(
-                        BridgeErrorCode::ToolFailed,
-                        "parent session is no longer open",
-                    ));
-                };
-                row.subagents.spawn(
-                    child,
-                    automata_kernel::subagents::Row::new(role_owned.clone()),
-                );
-                row.subagents.set_task(child, &task_owned);
-                if !model_owned.is_empty() {
-                    row.subagents.describe(child, &model_owned);
-                }
-                row.subagents
-                    .transition(child, automata_kernel::subagents::State::Acting);
-                row.children.insert(
-                    child,
-                    Arc::new(Mutex::new(AgentChildState {
-                        task: task_owned.clone(),
-                        role: role_owned.clone(),
-                        model: model_owned.clone(),
-                        state: String::from("acting"),
-                        done: false,
-                        cancelled: false,
-                        summary: String::new(),
-                        error: None,
-                        tokens: String::from("0"),
-                        cost: String::from("unknown"),
-                        spend_totals: automata_proto::method::TotalsView::default(),
-                        spend_money: None,
-                        elapsed_ms: 0,
-                        pid: None,
-                    })),
-                );
-            }
-            let _ = ctx.events.subagents();
-            let program = agent_cli_program();
-            let root = ctx.workspace.root().display().to_string();
-            let mut args = vec![
-                String::from("run"),
-                task_owned,
-                String::from("--root"),
-                root,
-                String::from("--output"),
-                String::from("stream-json"),
-                String::from("--session"),
-                short.clone(),
-                String::from("--turns"),
-                String::from("24"),
-                String::from("--max-time"),
-                String::from("1800000"),
-            ];
-            if let Some(provider) = &ctx.provider
-                && !provider.is_empty()
-            {
-                args.push(String::from("--provider"));
-                args.push(provider.clone());
-            }
-            if !model_owned.is_empty() {
-                args.push(String::from("--model"));
-                args.push(model_owned.clone());
-            }
-            let profile = if matches!(role, "reviewer" | "researcher" | "plan") {
-                "read-only"
-            } else {
-                "workspace-write"
-            };
-            args.push(String::from("--permission-profile"));
-            args.push(String::from(profile));
-            args.push(String::from("--approver"));
-            args.push(String::from("allow"));
-            args.push(String::from("--allow"));
-            args.push(String::from("model.call:*"));
-            if let Some(url) = &ctx.provider_url
-                && let Some(pattern) = provider_net_pattern(url)
-            {
-                args.push(String::from("--allow"));
-                args.push(format!("net.http:{pattern}"));
-            }
-            let thread_ctx = ctx.clone();
-            let failure_ctx = ctx.clone();
-            if let Err(error) = thread::Builder::new()
-                .name(format!("agent-child-{short}"))
-                .spawn(move || run_agent_child(&thread_ctx, child, &program, &args))
-            {
-                finish_agent_child(
-                    &failure_ctx,
-                    child,
-                    false,
-                    &format!("child thread could not start: {error}"),
-                    Some(format!("child thread failed: {error}")),
-                    "0",
-                    "unknown",
-                    0,
-                );
-            }
-            Ok(serde_json::json!({
-                "id": child_string,
-                "session": child_string,
-                "role": role_owned,
-                "model": model_owned,
-                "state": "acting",
-            }))
+            spawn_agent_child(&ctx, arguments)
         },
     )
 }
 
+/// Validate and parse an `agents.spawn` request.
+fn parse_spawn_request(
+    ctx: &AgentCapabilityContext,
+    arguments: &Value,
+) -> Result<(String, String, String), ErrorEnvelope> {
+    let task = arguments
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|task| !task.is_empty())
+        .ok_or_else(|| {
+            ask_envelope(
+                BridgeErrorCode::ToolInvalidArgument,
+                "task must be a non-empty string",
+            )
+        })?;
+    if task.len() > 16_384 || task.starts_with('-') {
+        return Err(ask_envelope(
+            BridgeErrorCode::ToolInvalidArgument,
+            "task must be at most 16384 bytes and must not start with a dash",
+        ));
+    }
+    if let Err(refusal) = ctx
+        .workspace
+        .authorize_action(Action::AgentSpawn, "subagent")
+    {
+        return Err(refusal.envelope());
+    }
+    let role = arguments
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("implementer")
+        .trim()
+        .to_ascii_lowercase();
+    let role = match role.as_str() {
+        "implementer" | "build" => "implementer",
+        "reviewer" => "reviewer",
+        "researcher" => "researcher",
+        "plan" | "planner" => "plan",
+        _ => {
+            return Err(ask_envelope(
+                BridgeErrorCode::ToolInvalidArgument,
+                "role must be implementer, reviewer, researcher or plan",
+            ));
+        }
+    };
+    let model = arguments
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map_or_else(|| ctx.model.clone(), str::to_owned);
+    let role_brief = match role {
+        "reviewer" => {
+            "You are a read-only reviewer subagent. Inspect the requested code or change, report findings with file:line references and severity, and never edit files."
+        }
+        "researcher" => {
+            "You are a read-only researcher subagent. Research the requested question, cite sources, and report findings without editing files."
+        }
+        "plan" => {
+            "You are a planning subagent. Inspect the workspace, produce a concise plan with risks and acceptance checks, and do not edit files."
+        }
+        _ => {
+            "You are an implementation subagent. Make the requested change in the workspace, verify it with available checks, and report the result."
+        }
+    };
+    let task_owned = format!("{role_brief}\n\n{task}");
+    Ok((task_owned, role.to_owned(), model))
+}
+
+/// Record a newly spawned child in its parent session.
+fn register_agent_child(
+    ctx: &AgentCapabilityContext,
+    child: SessionId,
+    role: &str,
+    task: &str,
+    model: &str,
+) -> Result<(), ErrorEnvelope> {
+    let parent_session = ctx.events.session;
+    let mut sessions = lock(&ctx.events.sessions);
+    let Some(row) = sessions.get_mut(&parent_session) else {
+        return Err(ask_envelope(
+            BridgeErrorCode::ToolFailed,
+            "parent session is no longer open",
+        ));
+    };
+    row.subagents
+        .spawn(child, automata_kernel::subagents::Row::new(role.to_owned()));
+    row.subagents.set_task(child, task);
+    if !model.is_empty() {
+        row.subagents.describe(child, model);
+    }
+    row.subagents
+        .transition(child, automata_kernel::subagents::State::Acting);
+    row.children.insert(
+        child,
+        Arc::new(Mutex::new(AgentChildState {
+            task: task.to_owned(),
+            role: role.to_owned(),
+            model: model.to_owned(),
+            state: String::from("acting"),
+            done: false,
+            cancelled: false,
+            summary: String::new(),
+            error: None,
+            tokens: String::from("0"),
+            cost: String::from("unknown"),
+            spend_totals: automata_proto::method::TotalsView::default(),
+            spend_money: None,
+            elapsed_ms: 0,
+            pid: None,
+        })),
+    );
+    drop(sessions);
+    Ok(())
+}
+
+/// Build the child agent CLI arguments for one spawn.
+fn agent_child_args(
+    ctx: &AgentCapabilityContext,
+    task: &str,
+    role: &str,
+    model: &str,
+    short: &str,
+) -> Vec<String> {
+    let root = ctx.workspace.root().display().to_string();
+    let mut args = vec![
+        String::from("run"),
+        String::from(task),
+        String::from("--root"),
+        root,
+        String::from("--output"),
+        String::from("stream-json"),
+        String::from("--session"),
+        String::from(short),
+        String::from("--turns"),
+        String::from("24"),
+        String::from("--max-time"),
+        String::from("1800000"),
+    ];
+    if let Some(provider) = &ctx.provider
+        && !provider.is_empty()
+    {
+        args.push(String::from("--provider"));
+        args.push(provider.clone());
+    }
+    if !model.is_empty() {
+        args.push(String::from("--model"));
+        args.push(model.to_owned());
+    }
+    let profile = if matches!(role, "reviewer" | "researcher" | "plan") {
+        "read-only"
+    } else {
+        "workspace-write"
+    };
+    args.push(String::from("--permission-profile"));
+    args.push(String::from(profile));
+    args.push(String::from("--approver"));
+    args.push(String::from("allow"));
+    args.push(String::from("--allow"));
+    args.push(String::from("model.call:*"));
+    if let Some(url) = &ctx.provider_url
+        && let Some(pattern) = provider_net_pattern(url)
+    {
+        args.push(String::from("--allow"));
+        args.push(format!("net.http:{pattern}"));
+    }
+    args
+}
+
+/// Spawn a child agent run on its own thread.
+fn spawn_agent_child(
+    ctx: &AgentCapabilityContext,
+    arguments: &Value,
+) -> Result<Value, ErrorEnvelope> {
+    let (task_owned, role_owned, model_owned) = parse_spawn_request(ctx, arguments)?;
+    let child = SessionId::generate();
+    let child_string = child.to_string();
+    let short = format!(
+        "sub{}",
+        &child_string[child_string.len().saturating_sub(9)..]
+    );
+    register_agent_child(ctx, child, &role_owned, &task_owned, &model_owned)?;
+    let _ = ctx.events.subagents();
+    let program = agent_cli_program();
+    let args = agent_child_args(ctx, &task_owned, &role_owned, &model_owned, &short);
+    let thread_ctx = ctx.clone();
+    let failure_ctx = ctx.clone();
+    if let Err(error) = thread::Builder::new()
+        .name(format!("agent-child-{short}"))
+        .spawn(move || run_agent_child(&thread_ctx, child, &program, &args))
+    {
+        finish_agent_child(
+            &failure_ctx,
+            child,
+            false,
+            &format!("child thread could not start: {error}"),
+            Some(format!("child thread failed: {error}")),
+            "0",
+            "unknown",
+            0,
+        );
+    }
+    Ok(serde_json::json!({
+        "id": child_string,
+        "session": child_string,
+        "role": role_owned,
+        "model": model_owned,
+        "state": "acting",
+    }))
+}
 fn child_id(token: &Value) -> Result<SessionId, ErrorEnvelope> {
     let text = token.get("id").and_then(Value::as_str).ok_or_else(|| {
         ask_envelope(
@@ -13072,6 +13412,7 @@ fn agents_list_handler(ctx: AgentCapabilityContext) -> NativeHandler {
                     "elapsed_ms": state.elapsed_ms,
                 }));
             }
+            drop(sessions);
             Ok(serde_json::json!({"agents": agents}))
         },
     )
@@ -13098,7 +13439,10 @@ fn agents_cancel_handler(ctx: AgentCapabilityContext) -> NativeHandler {
                 let mut state = lock(state);
                 state.cancelled = true;
                 state.state = String::from("cancelled");
-                state.pid
+                let pid = state.pid;
+                drop(state);
+                drop(sessions);
+                pid
             };
             if let Some(pid) = pid {
                 let _ = nix::sys::signal::kill(
@@ -13958,15 +14302,22 @@ mod tests {
         assert!(refused.contains("suggestions"), "{refused}");
     }
 
-    #[test]
-    fn session_goal_actions_control_the_goal_and_require_evidence_to_complete()
-    -> Result<(), Box<dyn Error>> {
+    /// A publisher that accepts nothing and advances no cursor.
+    struct SilentPublisher;
+
+    impl Publisher for SilentPublisher {
+        fn publish(&self, _event: PendingEvent) -> Result<u64, Refusal> {
+            Ok(0)
+        }
+
+        fn head(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A registry with one empty session for goal tests.
+    fn goal_test_registry() -> (Registry, SessionId, Arc<Recorder>) {
         let recorder = Arc::new(Recorder::default());
-        let publisher: Arc<dyn Publisher> = recorder.clone();
-        let ctx = CallContext {
-            events: publisher,
-            client: None,
-        };
         let registry = Registry::new(Arc::new(NoKernels));
         let session = SessionId::generate();
         lock(&registry.sessions).insert(
@@ -13987,6 +14338,18 @@ mod tests {
                 goal: None,
             },
         );
+        (registry, session, recorder)
+    }
+
+    #[test]
+    fn session_goal_actions_control_the_goal_and_require_evidence_to_complete()
+    -> Result<(), Box<dyn Error>> {
+        let (registry, session, recorder) = goal_test_registry();
+        let publisher: Arc<dyn Publisher> = recorder.clone();
+        let ctx = CallContext {
+            events: publisher,
+            client: None,
+        };
         let set = registry.session_goal(
             &ctx,
             SessionGoal {
@@ -17078,6 +17441,15 @@ refused";
         assert_eq!(fact["created"], true, "the file was created");
         assert_eq!(fact["hunks"], serde_json::json!([]));
 
+        check_turn_stream_completion(events, workspace)?;
+        Ok(seqs)
+    }
+
+    /// The settled tool calls, answer and written file of a streamed turn.
+    fn check_turn_stream_completion(
+        events: &[EventEnvelope],
+        workspace: &Path,
+    ) -> Result<(), Box<dyn Error>> {
         let writes: Vec<&EventEnvelope> = events
             .iter()
             .filter(|event| event.kind == "tool_call.finished")
@@ -17119,8 +17491,7 @@ refused";
             "hello",
             "the cell really wrote the file"
         );
-
-        Ok(seqs)
+        Ok(())
     }
 
     #[test]
@@ -17297,8 +17668,18 @@ refused";
                 )
                 .is_err()
         );
+        check_model_switches(&registry, &ctx, session)?;
+        Ok(())
+    }
+
+    /// Model switch validation, persistence and effort catalogue checks.
+    fn check_model_switches(
+        registry: &Registry,
+        ctx: &CallContext<'_>,
+        session: SessionId,
+    ) -> Result<(), Box<dyn Error>> {
         let model_view = registry.session_model(
-            &ctx,
+            ctx,
             SessionModel {
                 session,
                 model: Some(String::from("opus")),
@@ -17315,7 +17696,7 @@ refused";
         assert_eq!(
             registry
                 .session_model(
-                    &ctx,
+                    ctx,
                     SessionModel {
                         session,
                         model: None,
@@ -17327,7 +17708,7 @@ refused";
         assert!(
             registry
                 .session_model(
-                    &ctx,
+                    ctx,
                     SessionModel {
                         session,
                         model: Some(String::from("missing")),
@@ -17338,7 +17719,7 @@ refused";
         assert!(
             registry
                 .session_model(
-                    &ctx,
+                    ctx,
                     SessionModel {
                         session,
                         model: Some(String::from("foreign")),
@@ -17348,7 +17729,7 @@ refused";
             "cross-provider switch is refused"
         );
         let effort_view = registry.effort(
-            &ctx,
+            ctx,
             SessionEffort {
                 session,
                 level: None,
@@ -17372,6 +17753,47 @@ refused";
             .and_then(|message| message.get("content").and_then(Value::as_str))
             .unwrap_or_default()
             .to_owned()
+    }
+
+    /// The recorded request bodies carry one agent switch notice at the right turn.
+    fn check_agent_switch_bodies(bodies: &[Value]) {
+        assert_eq!(
+            last_user_text(&bodies[0]),
+            "one",
+            "the first prompt has no switch notice"
+        );
+        assert!(
+            !bodies[0].to_string().contains("[agent switch]"),
+            "the first request carries no notice: {}",
+            bodies[0]
+        );
+        let switched = last_user_text(&bodies[1]);
+        assert!(
+            switched.starts_with(
+                "[agent switch] The user switched the session agent from Build (implementer) to Plan (plan)."
+            ),
+            "the switched prompt names both roles: {switched}"
+        );
+        assert!(
+            switched.contains("You are now the Plan agent (plan).")
+                && switched.contains("Build (implementer) agent instructions no longer apply"),
+            "the notice ends the old role: {switched}"
+        );
+        assert!(
+            switched.ends_with("\n\ntwo"),
+            "the notice precedes the user's text: {switched}"
+        );
+        assert_eq!(
+            last_user_text(&bodies[2]),
+            "three",
+            "the notice is sent once, not repeated on the next prompt"
+        );
+        assert_eq!(
+            bodies[2].to_string().matches("[agent switch]").count(),
+            1,
+            "only the earlier switch remains in the transcript: {}",
+            bodies[2]
+        );
     }
 
     #[test]
@@ -17478,45 +17900,60 @@ refused";
             .iter()
             .map(|request| request.json().ok_or("the recorded request was not JSON"))
             .collect::<Result<_, _>>()?;
-        assert_eq!(
-            last_user_text(&bodies[0]),
-            "one",
-            "the first prompt has no switch notice"
-        );
-        assert!(
-            !bodies[0].to_string().contains("[agent switch]"),
-            "the first request carries no notice: {}",
-            bodies[0]
-        );
-        let switched = last_user_text(&bodies[1]);
-        assert!(
-            switched.starts_with(
-                "[agent switch] The user switched the session agent from Build (implementer) to Plan (plan)."
-            ),
-            "the switched prompt names both roles: {switched}"
-        );
-        assert!(
-            switched.contains("You are now the Plan agent (plan).")
-                && switched.contains("Build (implementer) agent instructions no longer apply"),
-            "the notice ends the old role: {switched}"
-        );
-        assert!(
-            switched.ends_with("\n\ntwo"),
-            "the notice precedes the user's text: {switched}"
-        );
-        assert_eq!(
-            last_user_text(&bodies[2]),
-            "three",
-            "the notice is sent once, not repeated on the next prompt"
-        );
-        assert_eq!(
-            bodies[2].to_string().matches("[agent switch]").count(),
-            1,
-            "only the earlier switch remains in the transcript: {}",
-            bodies[2]
-        );
+        check_agent_switch_bodies(&bodies);
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
+        Ok(())
+    }
+
+    /// The recorded plan and build request bodies carry their role prompts.
+    fn check_plan_build_bodies(bodies: &[Value]) {
+        let plan_body = bodies[0].to_string();
+        assert!(
+            plan_body.contains("role=plan") && plan_body.contains("# Plan agent"),
+            "the plan request carries the Plan prompt: {plan_body}"
+        );
+        let build_body = bodies[2].to_string();
+        assert!(
+            build_body.contains("role=implementer") && build_body.contains("# Implementer"),
+            "the build request carries the Implementer prompt: {build_body}"
+        );
+        let build_user = last_user_text(&bodies[2]);
+        assert!(
+            build_user.starts_with(
+                "[agent switch] The user switched the session agent from Plan (plan) to Build (implementer)."
+            ),
+            "the switched prompt names both roles: {build_user}"
+        );
+    }
+
+    /// The plan agent's write is refused and the workspace stays unchanged.
+    fn check_plan_run_events(
+        workspace: &Path,
+        plan_events: &[EventEnvelope],
+    ) -> Result<(), Box<dyn Error>> {
+        assert!(
+            !workspace.join("plan.txt").exists(),
+            "the plan agent wrote plan.txt"
+        );
+        let plan_cells: Vec<&EventEnvelope> = plan_events
+            .iter()
+            .filter(|event| event.kind == "cell.finished")
+            .collect();
+        assert!(!plan_cells.is_empty(), "the plan run had no cell");
+        assert_eq!(
+            data(plan_cells[0], "ok", "plan cell")?.as_bool(),
+            Some(false),
+            "the plan agent's write was not refused: {}",
+            plan_cells[0].data
+        );
+        let refusal = data(plan_cells[0], "value", "plan cell")?
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            refusal.contains("tool.unknown") && refusal.contains("fs.write"),
+            "the plan refusal did not name fs.write: {refusal}"
+        );
         Ok(())
     }
 
@@ -17564,28 +18001,7 @@ refused";
         )?;
         let plan_events = read_run(&mut bob, 60)?;
         wait_empty();
-        assert!(
-            !workspace.join("plan.txt").exists(),
-            "the plan agent wrote plan.txt"
-        );
-        let plan_cells: Vec<&EventEnvelope> = plan_events
-            .iter()
-            .filter(|event| event.kind == "cell.finished")
-            .collect();
-        assert!(!plan_cells.is_empty(), "the plan run had no cell");
-        assert_eq!(
-            data(plan_cells[0], "ok", "plan cell")?.as_bool(),
-            Some(false),
-            "the plan agent's write was not refused: {}",
-            plan_cells[0].data
-        );
-        let refusal = data(plan_cells[0], "value", "plan cell")?
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            refusal.contains("tool.unknown") && refusal.contains("fs.write"),
-            "the plan refusal did not name fs.write: {refusal}"
-        );
+        check_plan_run_events(&workspace, &plan_events)?;
         let view: SessionAgentView = alice.call(
             Method::SessionAgent,
             &SessionAgent {
@@ -17629,23 +18045,7 @@ refused";
             .iter()
             .map(|request| request.json().ok_or("the recorded request was not JSON"))
             .collect::<Result<_, _>>()?;
-        let plan_body = bodies[0].to_string();
-        assert!(
-            plan_body.contains("role=plan") && plan_body.contains("# Plan agent"),
-            "the plan request carries the Plan prompt: {plan_body}"
-        );
-        let build_body = bodies[2].to_string();
-        assert!(
-            build_body.contains("role=implementer") && build_body.contains("# Implementer"),
-            "the build request carries the Implementer prompt: {build_body}"
-        );
-        let build_user = last_user_text(&bodies[2]);
-        assert!(
-            build_user.starts_with(
-                "[agent switch] The user switched the session agent from Plan (plan) to Build (implementer)."
-            ),
-            "the switched prompt names both roles: {build_user}"
-        );
+        check_plan_build_bodies(&bodies);
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
         Ok(())
@@ -18059,46 +18459,6 @@ refused";
         Ok(())
     }
 
-    /// The events of one turn whose cells bind four names, in order.
-    ///
-    /// Cell one binds a variable and a function, cell two a variable, cell three
-    /// rebounds the variable and binds a function, and cell four binds nothing.
-    fn binding_turn_events(directory: &Path) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
-        let workspace = directory.join("workspace");
-        fs::create_dir(&workspace)?;
-        let socket = socket_in(directory);
-        let script = scripted(vec![
-            repl_turn("root = '/tmp'\ndef brief(item):\n    return item"),
-            repl_turn("items = [1]"),
-            repl_turn("items = items + [2]\ngate = lambda: 1"),
-            repl_turn("1"),
-            answer("done"),
-        ]);
-        let backend = running(&workspace, script.provider, default_ledger())?;
-        let acceptor = listen(&socket, backend, 1)?;
-
-        let mut client = connect(&socket)?;
-        hello(&mut client)?;
-        let _page = subscribe(&mut client, None)?;
-        let created: SessionCreated = client.call(
-            Method::SessionCreate,
-            &SessionCreate {
-                title: Some("repl".to_owned()),
-                agent: None,
-            },
-        )?;
-        let _accepted: PromptAccepted = client.call(
-            Method::SessionPrompt,
-            &SessionPrompt {
-                session: created.session,
-                text: "bind four names".to_owned(),
-            },
-        )?;
-        let events = read_run(&mut client, 60)?;
-        acceptor.join().map_err(|_| "the accept thread panicked")?;
-        Ok(events)
-    }
-
     /// The `job.finished` events, in completion order.
     fn finished_jobs(events: &[EventEnvelope]) -> Vec<&EventEnvelope> {
         events
@@ -18312,7 +18672,7 @@ refused";
         ));
         Ok(RunInput {
             provider: scripted(Vec::new()).provider,
-            provider_lease: None,
+            _provider_lease: None,
             ledger: default_ledger(),
             clock: Arc::new(automata_agent::SystemClock),
             launcher: Arc::clone(&launcher),
@@ -18347,7 +18707,6 @@ refused";
             event_log: Arc::new(SessionEventLogs::new(PathBuf::new())),
             asks: Arc::new(AskHub::new()),
             ask_policy: AskPolicy::Wait,
-            layers: Layers::new(),
             allow_ask: true,
             round_queue: None,
             control: Arc::new(HarnessControl::new()),
@@ -21094,6 +21453,7 @@ job.wait()"#;
             .iter()
             .find(|(kind, _)| kind == "reasoning.finished")
             .map(|(_, data)| data["seconds"].as_f64().unwrap_or(0.0));
+        drop(seen);
         assert_eq!(finished, Some(0.8));
     }
 
@@ -24664,41 +25024,6 @@ handle.tail()"#,
         Ok(())
     }
 
-    /// Write a graph above the TUI's 120-node drawing cap: five categories of
-    /// 26 symbols, so the pane aggregates instead of drawing 130 rows.
-    fn write_large_workspace_graph(root: &Path) -> Result<(), Box<dyn Error>> {
-        use automata_graph::{
-            FileSpec, ProjectKey, ProjectSpec, Range, Snapshot, SymbolDraft, SymbolKind, local_key,
-        };
-
-        let core = ProjectKey::parse("core")?;
-        let mut batch = Snapshot::new();
-        batch.project(ProjectSpec::new(core.clone(), "Core", "crates/core")?);
-        for category in 0..5 {
-            let path = format!("crates/c{category}/src/lib.rs");
-            batch.file(FileSpec::new(
-                &core,
-                &path,
-                "rust",
-                format!("hash-{category}"),
-            )?);
-            for index in 0..26 {
-                let key = local_key(&path, &format!("f{index}"));
-                let _ = batch.symbol(SymbolDraft::new(
-                    &core,
-                    key,
-                    format!("f{index}"),
-                    SymbolKind::Function,
-                    path.clone(),
-                    Range::new(index + 1, 0, index + 2, 1)?,
-                )?);
-            }
-        }
-        let mut graph = Graph::open_in(root)?;
-        graph.write(&batch)?;
-        Ok(())
-    }
-
     /// Write a graph whose workspace query matches 1,002 nodes: one file and
     /// 1,001 symbols, so the 1,000-row page cuts exactly two.
     fn write_capped_workspace_graph(root: &Path) -> Result<(), Box<dyn Error>> {
@@ -25210,34 +25535,6 @@ handle.tail()"#,
 
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
-        Ok(())
-    }
-
-    /// Write a graph whose one symbol's human key is past the frame budget.
-    ///
-    /// The row cap is not a byte cap: this is the pathological label the
-    /// daemon measures and refuses, and the test proves the session still
-    /// carries a note instead of an event every client would fail to read.
-    fn write_huge_workspace_graph(root: &Path) -> Result<(), Box<dyn Error>> {
-        use automata_graph::{
-            FileSpec, ProjectKey, ProjectSpec, Range, Snapshot, SymbolDraft, SymbolKind, local_key,
-        };
-
-        let core = ProjectKey::parse("core")?;
-        let mut batch = Snapshot::new();
-        batch.project(ProjectSpec::new(core.clone(), "Core", "crates/core")?);
-        batch.file(FileSpec::new(&core, "src/huge.rs", "rust", "hash-huge")?);
-        let huge = "x".repeat(1_100_000);
-        let _ = batch.symbol(SymbolDraft::new(
-            &core,
-            local_key("src/huge.rs", "huge"),
-            huge,
-            SymbolKind::Function,
-            "src/huge.rs",
-            Range::new(1, 0, 2, 1)?,
-        )?);
-        let mut graph = Graph::open_in(root)?;
-        graph.write(&batch)?;
         Ok(())
     }
 
@@ -26217,10 +26514,18 @@ wire.write_frame(ui._write_fd, {
         assert!(loop_edge.taken);
         assert_eq!(loop_edge.max_retries, Some(2));
 
-        // An unknown session is the daemon's typed refusal, not an empty graph.
+        check_unknown_workflow_session(&registry, &ctx)?;
+        Ok(())
+    }
+
+    /// An unknown session is the daemon's typed refusal, not an empty graph.
+    fn check_unknown_workflow_session(
+        registry: &Registry,
+        ctx: &CallContext<'_>,
+    ) -> Result<(), Box<dyn Error>> {
         let refused = registry
             .workflow_graph(
-                &ctx,
+                ctx,
                 WorkflowGraph {
                     session: SessionId::generate(),
                 },
@@ -29355,6 +29660,45 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         Ok(())
     }
 
+    /// A cancelled run pauses the prompts still queued behind it.
+    fn check_queued_cancel_pauses(
+        alice: &mut crate::test_support::SocketClient,
+        bob: &mut crate::test_support::SocketClient,
+        queue: &impl Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+        ) -> automata_proto::method::SessionQueue,
+    ) -> Result<(), Box<dyn Error>> {
+        alice.call::<_, automata_proto::method::SessionQueueView>(
+            Method::SessionQueue,
+            &queue("enqueue", Some("third"), None, None, None),
+        )?;
+        alice.call::<_, automata_proto::method::SessionQueueView>(
+            Method::SessionQueue,
+            &queue("enqueue", Some("fourth"), None, None, None),
+        )?;
+        alice.call::<_, automata_proto::method::SessionQueueView>(
+            Method::SessionQueue,
+            &queue("dispatch", None, None, None, None),
+        )?;
+        let _third = read_run(bob, 40)?;
+        let cancelled = alice.call::<_, automata_proto::method::SessionQueueView>(
+            Method::SessionQueue,
+            &queue("dispatch", None, None, None, Some("stop.cancelled")),
+        )?;
+        assert_eq!(cancelled.items.len(), 1);
+        assert_eq!(cancelled.items[0].text, "fourth");
+        assert_eq!(
+            cancelled.paused.as_deref(),
+            Some("paused after stop.cancelled")
+        );
+        assert!(!cancelled.items[0].claimed);
+        Ok(())
+    }
+
     #[test]
     fn daemon_queue_dispatch_pauses_on_failure_and_resumes_on_success() -> Result<(), Box<dyn Error>>
     {
@@ -29457,31 +29801,7 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         assert_eq!(done.items.len(), 0);
         assert!(done.paused.is_none());
 
-        // A cancelled run also pauses remaining queued prompts.
-        alice.call::<_, automata_proto::method::SessionQueueView>(
-            Method::SessionQueue,
-            &queue("enqueue", Some("third"), None, None, None),
-        )?;
-        alice.call::<_, automata_proto::method::SessionQueueView>(
-            Method::SessionQueue,
-            &queue("enqueue", Some("fourth"), None, None, None),
-        )?;
-        alice.call::<_, automata_proto::method::SessionQueueView>(
-            Method::SessionQueue,
-            &queue("dispatch", None, None, None, None),
-        )?;
-        let _third = read_run(&mut bob, 40)?;
-        let cancelled = alice.call::<_, automata_proto::method::SessionQueueView>(
-            Method::SessionQueue,
-            &queue("dispatch", None, None, None, Some("stop.cancelled")),
-        )?;
-        assert_eq!(cancelled.items.len(), 1);
-        assert_eq!(cancelled.items[0].text, "fourth");
-        assert_eq!(
-            cancelled.paused.as_deref(),
-            Some("paused after stop.cancelled")
-        );
-        assert!(!cancelled.items[0].claimed);
+        check_queued_cancel_pauses(&mut alice, &mut bob, &queue)?;
         acceptor.join().map_err(|_| "the accept thread panicked")?;
         cleanup(&directory);
         Ok(())
@@ -29543,23 +29863,13 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         use crate::event_log::SessionEventLogs;
         use automata_proto::server::CallContext;
 
-        struct Silent;
-        impl Publisher for Silent {
-            fn publish(&self, _event: PendingEvent) -> Result<u64, Refusal> {
-                Ok(0)
-            }
-            fn head(&self) -> u64 {
-                0
-            }
-        }
-
         let directory = scratch("daemon-rewind-durable")?;
         let workspace = directory.join("workspace");
         fs::create_dir_all(&workspace)?;
         let logs = Arc::new(SessionEventLogs::new(workspace.clone()));
         let registry = Registry::new(Arc::new(NoKernels)).with_event_log(Arc::clone(&logs));
         let ctx = CallContext {
-            events: Arc::new(Silent),
+            events: Arc::new(SilentPublisher),
             client: None,
         };
         let created = Backend::session_create(

@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use automata_config::{ChangeSet, ConfigError, Layers, Resolved, resolve};
 use automata_permissions::Policy;
@@ -167,52 +169,6 @@ impl TrustState {
             digest,
         }
     }
-
-    /// JSON shape for snapshots and events.
-    #[must_use]
-    pub fn to_json(&self) -> Value {
-        json!({
-            "path": self.path.as_ref().map(|path| path.display().to_string()),
-            "digest": self.digest,
-        })
-    }
-}
-
-/// Host environment metadata captured without secret environment values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnvironmentMetadata {
-    /// Operating system family.
-    pub os: String,
-    /// CPU architecture.
-    pub arch: String,
-    /// Workspace root.
-    pub root: String,
-    /// Derived state directory.
-    pub state_dir: String,
-}
-
-impl EnvironmentMetadata {
-    /// Capture metadata from the resolved workspace.
-    #[must_use]
-    pub fn capture(root: &Path, resolved: &Resolved) -> Self {
-        Self {
-            os: std::env::consts::OS.to_owned(),
-            arch: std::env::consts::ARCH.to_owned(),
-            root: root.display().to_string(),
-            state_dir: resolved.config().workspace.state_dir.clone(),
-        }
-    }
-
-    /// JSON shape for snapshots and events.
-    #[must_use]
-    pub fn to_json(&self) -> Value {
-        json!({
-            "os": self.os,
-            "arch": self.arch,
-            "root": self.root,
-            "state_dir": self.state_dir,
-        })
-    }
 }
 
 /// Mutable drain bookkeeping for one provider slot.
@@ -316,6 +272,7 @@ impl ProviderSlot {
 
     /// Whether the slot is draining.
     #[must_use]
+    #[cfg(test)]
     pub fn is_draining(&self) -> bool {
         self.state
             .lock()
@@ -331,6 +288,7 @@ impl ProviderSlot {
 
     /// Number of active leases.
     #[must_use]
+    #[cfg(test)]
     pub fn active_leases(&self) -> usize {
         self.state
             .lock()
@@ -340,6 +298,7 @@ impl ProviderSlot {
 
     /// Wait until the slot closes, bounded by timeout.
     #[must_use]
+    #[cfg(test)]
     pub fn wait_closed(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut state = self
@@ -422,6 +381,7 @@ impl ProviderLease {
 
     /// The underlying slot, for drain assertions.
     #[must_use]
+    #[cfg(test)]
     pub fn slot(&self) -> &Arc<ProviderSlot> {
         &self.slot
     }
@@ -470,10 +430,6 @@ pub struct GenerationSnapshot {
     pub provider: Option<Arc<ProviderSlot>>,
     /// Trust record path and digest captured at stage time.
     pub trust: TrustState,
-    /// Extension enablement and target narrowing.
-    pub extensions: automata_config::EffectiveExtensions,
-    /// Host environment metadata.
-    pub environment: EnvironmentMetadata,
     /// Content hash of environment profile definitions.
     pub environments_hash: String,
 }
@@ -487,40 +443,6 @@ impl std::fmt::Debug for GenerationSnapshot {
             .field("provider", &self.provider)
             .field("trust", &self.trust)
             .finish_non_exhaustive()
-    }
-}
-
-impl GenerationSnapshot {
-    /// JSON summary for snapshot/status output; never includes secrets.
-    #[must_use]
-    pub fn to_json(&self) -> Value {
-        let provider = self
-            .provider
-            .as_ref()
-            .map_or(Value::Null, |slot| slot.metadata().to_json());
-        json!({
-            "schema": GENERATION_SCHEMA,
-            "generation": self.generation,
-            "changes": {
-                "config": self.changes.config,
-                "permissions": self.changes.permissions,
-                "extensions": self.changes.extensions,
-            },
-            "provider": provider,
-            "provider_catalog": self
-                .provider_catalog
-                .values()
-                .map(ProviderMetadata::to_json)
-                .collect::<Vec<_>>(),
-            "permissions": self.permissions.len(),
-            "trust": self.trust.to_json(),
-            "extensions": {
-                "tools": self.extensions.tools.len(),
-                "plugins": self.extensions.plugins.len(),
-            },
-            "environment": self.environment.to_json(),
-            "environments": { "hash": self.environments_hash },
-        })
     }
 }
 
@@ -569,14 +491,9 @@ impl StageFailure {
 #[derive(Debug)]
 pub enum ReloadReport {
     /// Nothing changed; generation stays the same.
-    Unchanged {
-        /// Current generation.
-        generation: u64,
-    },
+    Unchanged,
     /// A new immutable generation committed.
     Updated {
-        /// New generation number.
-        generation: u64,
         /// The committed snapshot.
         snapshot: Arc<GenerationSnapshot>,
     },
@@ -593,7 +510,6 @@ struct StagedGeneration {
     policies: Vec<Policy>,
     provider: Option<ProviderBuild>,
     trust: TrustState,
-    environment: EnvironmentMetadata,
 }
 
 fn config_failure(error: &ConfigError) -> StageFailure {
@@ -742,7 +658,6 @@ impl GenerationManager {
             .as_ref()
             .map(|build| provider_metadata(build, &staged.resolved, 1));
         let catalog = build_provider_catalog(&staged.resolved, provider_meta.as_ref(), 1);
-        let extensions = staged.resolved.config().extensions.clone();
         let provider = staged.provider.map(|build| {
             ProviderSlot::new(
                 provider_meta.clone().unwrap_or_else(|| ProviderMetadata {
@@ -771,8 +686,6 @@ impl GenerationManager {
             provider_catalog: catalog,
             provider,
             trust: staged.trust,
-            extensions,
-            environment: staged.environment,
             environments_hash: environments_hash(&root),
         });
         Ok(Arc::new(Self {
@@ -844,15 +757,6 @@ impl GenerationManager {
         self.snapshot().provider.as_ref().map(ProviderSlot::acquire)
     }
 
-    /// Retired provider slots that have not closed yet, plus closed ones.
-    #[must_use]
-    pub fn retired_providers(&self) -> Vec<Arc<ProviderSlot>> {
-        self.retired
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     /// Reload the layers through the staging pipeline.
     pub fn reload(&self, extension_hint: bool) -> ReloadReport {
         let _guard = self
@@ -887,19 +791,27 @@ impl GenerationManager {
             extensions: old_config.extensions != new_config.extensions,
         };
         if !changes.any() && !provider_changed && !extension_hint {
-            return ReloadReport::Unchanged {
-                generation: previous.generation,
-            };
+            return ReloadReport::Unchanged;
         }
         if !changes.any() && !provider_changed && extension_hint {
             self.publish_event(
                 "extensions.reloaded",
                 json!({ "generation": previous.generation }),
             );
-            return ReloadReport::Unchanged {
-                generation: previous.generation,
-            };
+            return ReloadReport::Unchanged;
         }
+        let snapshot = self.build_snapshot(staged, attempted, changes);
+        self.install_snapshot(&previous, &snapshot);
+        self.announce_reload(&snapshot, provider_changed, changes, env_changed);
+        ReloadReport::Updated { snapshot }
+    }
+
+    fn build_snapshot(
+        &self,
+        staged: StagedGeneration,
+        attempted: u64,
+        changes: ChangeSet,
+    ) -> Arc<GenerationSnapshot> {
         let new_meta = staged
             .provider
             .as_ref()
@@ -918,8 +830,7 @@ impl GenerationManager {
             ProviderSlot::new(metadata, build.provider, build.on_close)
         });
         let catalog = build_provider_catalog(&staged.resolved, new_meta.as_ref(), attempted);
-        let extensions = staged.resolved.config().extensions.clone();
-        let snapshot = Arc::new(GenerationSnapshot {
+        Arc::new(GenerationSnapshot {
             generation: attempted,
             resolved: staged.resolved,
             changes,
@@ -927,16 +838,17 @@ impl GenerationManager {
             provider_catalog: catalog,
             provider,
             trust: staged.trust,
-            extensions,
-            environment: staged.environment,
             environments_hash: environments_hash(&self.root),
-        });
+        })
+    }
+
+    fn install_snapshot(&self, previous: &GenerationSnapshot, snapshot: &Arc<GenerationSnapshot>) {
         {
             let mut current = self
                 .current
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *current = Arc::clone(&snapshot);
+            *current = Arc::clone(snapshot);
         }
         if let Some(old_provider) = &previous.provider {
             old_provider.begin_drain();
@@ -945,18 +857,27 @@ impl GenerationManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Arc::clone(old_provider));
         }
+    }
+
+    fn announce_reload(
+        &self,
+        snapshot: &GenerationSnapshot,
+        provider_changed: bool,
+        changes: ChangeSet,
+        env_changed: bool,
+    ) {
         for warning in snapshot.resolved.warnings() {
             let diagnostic = Diagnostic {
                 component: String::from("config"),
                 file: None,
                 key: None,
                 message: warning.clone(),
-                generation: attempted,
-                attempted_generation: attempted,
+                generation: snapshot.generation,
+                attempted_generation: snapshot.generation,
             };
             self.publish_event("config.diagnostic", diagnostic.to_json());
         }
-        self.publish_reload_events(&snapshot, provider_changed, changes);
+        self.publish_reload_events(snapshot, provider_changed, changes);
         if env_changed {
             self.publish_event(
                 "environments.changed",
@@ -968,12 +889,8 @@ impl GenerationManager {
                 }),
             );
         }
-        self.reload_plugins(&snapshot);
-        self.reload_repl_tools(&snapshot);
-        ReloadReport::Updated {
-            generation: attempted,
-            snapshot,
-        }
+        self.reload_plugins(snapshot);
+        self.reload_repl_tools(snapshot);
     }
 
     fn reload_plugins(&self, snapshot: &GenerationSnapshot) {
@@ -1194,7 +1111,6 @@ fn stage_generation(
     }
     Ok(StagedGeneration {
         trust: TrustState::capture(trust_path),
-        environment: EnvironmentMetadata::capture(root, &resolved),
         policies,
         provider,
         resolved,
@@ -1384,14 +1300,9 @@ mod tests {
         );
         write_permissions(root, "deny", "");
         let report = manager.reload(false);
-        let ReloadReport::Updated {
-            generation,
-            snapshot,
-        } = report
-        else {
+        let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected update, got {report:?}").into());
         };
-        assert_eq!(generation, 2);
         assert_eq!(snapshot.generation, 2);
         assert!(snapshot.changes.config);
         assert!(snapshot.changes.permissions);
@@ -1545,14 +1456,10 @@ mod tests {
             gate.accept(&artifact, "2026-12-25T00:00:00Z")?;
         }
         let report = manager.reload(false);
-        let ReloadReport::Updated {
-            generation,
-            snapshot,
-        } = report
-        else {
+        let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected update after trust accept, got {report:?}").into());
         };
-        assert_eq!(generation, 2);
+        assert_eq!(snapshot.generation, 2);
         assert_eq!(
             snapshot
                 .provider
@@ -1688,14 +1595,10 @@ mod tests {
             &provider_config("https://mock.invalid/v1", "m2"),
         );
         let report = manager.reload(false);
-        let ReloadReport::Updated {
-            generation,
-            snapshot,
-        } = report
-        else {
+        let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected provider update, got {report:?}").into());
         };
-        assert_eq!(generation, 2);
+        assert_eq!(snapshot.generation, 2);
         let new_meta = snapshot
             .provider
             .as_ref()
@@ -1786,10 +1689,10 @@ mod tests {
 
         write_permissions(root, "deny", "");
         let report = manager.reload(false);
-        let ReloadReport::Updated { generation, .. } = report else {
+        let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected permission update, got {report:?}").into());
         };
-        assert_eq!(generation, 2);
+        assert_eq!(snapshot.generation, 2);
         let after = ws.broker().check("fs.write", "notes.md");
         assert_eq!(
             after.decision(),
@@ -1817,14 +1720,10 @@ mod tests {
             gate.accept(&artifact, "2026-12-25T00:00:00Z")?;
         }
         let trust_report = manager.reload(false);
-        let ReloadReport::Updated {
-            generation,
-            snapshot,
-        } = trust_report
-        else {
+        let ReloadReport::Updated { snapshot } = trust_report else {
             return Err(format!("expected trust update, got {trust_report:?}").into());
         };
-        assert_eq!(generation, 3);
+        assert_eq!(snapshot.generation, 3);
         assert!(snapshot.trust.digest.is_some());
         assert!(
             publisher
@@ -1832,6 +1731,68 @@ mod tests {
                 .contains(&String::from("permissions.changed"))
         );
         Ok(())
+    }
+
+    fn reload_worker(root: &Path, manager: &GenerationManager, worker: usize) {
+        for step in 0..12usize {
+            let history = if (worker + step).is_multiple_of(2) {
+                "merge"
+            } else {
+                "rebase"
+            };
+            let model = if (worker + step).is_multiple_of(3) {
+                "m3"
+            } else {
+                "m2"
+            };
+            let config_path = root.join("global").join("config.toml");
+            let temp = root
+                .join("global")
+                .join(format!("config-{worker}-{step}.tmp"));
+            write_config_text(
+                &temp,
+                history,
+                &provider_config("https://mock.invalid/v1", model),
+            );
+            let _ = fs::rename(&temp, &config_path);
+            let _ = manager.reload(false);
+        }
+    }
+
+    fn observe_reloads(
+        manager: &GenerationManager,
+        stop_rx: &Mutex<std::sync::mpsc::Receiver<()>>,
+    ) -> usize {
+        let mut checks = 0usize;
+        loop {
+            if stop_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_recv()
+                .is_ok()
+            {
+                break;
+            }
+            let snapshot = manager.snapshot();
+            if let Some(provider) = &snapshot.provider {
+                let meta = provider.metadata();
+                assert_eq!(meta.generation, snapshot.generation);
+                let catalog_model = snapshot
+                    .resolved
+                    .config()
+                    .providers
+                    .catalog
+                    .get(&meta.name)
+                    .and_then(|entry| entry.default_model.clone())
+                    .unwrap_or_default();
+                assert_eq!(meta.model, catalog_model);
+            }
+            for metadata in snapshot.provider_catalog.values() {
+                assert_eq!(metadata.generation, snapshot.generation);
+            }
+            checks += 1;
+        }
+        checks
     }
 
     #[test]
@@ -1867,61 +1828,12 @@ mod tests {
             let root = root.to_path_buf();
             let manager = Arc::clone(&manager);
             handles.push(thread::spawn(move || {
-                for step in 0..12usize {
-                    let history = if (worker + step) % 2 == 0 {
-                        "merge"
-                    } else {
-                        "rebase"
-                    };
-                    let model = if (worker + step) % 3 == 0 { "m3" } else { "m2" };
-                    let config_path = root.join("global").join("config.toml");
-                    let temp = root
-                        .join("global")
-                        .join(format!("config-{worker}-{step}.tmp"));
-                    write_config_text(
-                        &temp,
-                        history,
-                        &provider_config("https://mock.invalid/v1", model),
-                    );
-                    let _ = fs::rename(&temp, &config_path);
-                    let _ = manager.reload(false);
-                }
+                reload_worker(&root, &manager, worker);
             }));
         }
         let observer_manager = Arc::clone(&manager);
         let observer_stop = Arc::clone(&stop_rx);
-        let observer = thread::spawn(move || {
-            let mut checks = 0usize;
-            loop {
-                if observer_stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .try_recv()
-                    .is_ok()
-                {
-                    break;
-                }
-                let snapshot = observer_manager.snapshot();
-                if let Some(provider) = &snapshot.provider {
-                    let meta = provider.metadata();
-                    assert_eq!(meta.generation, snapshot.generation);
-                    let catalog_model = snapshot
-                        .resolved
-                        .config()
-                        .providers
-                        .catalog
-                        .get(&meta.name)
-                        .and_then(|entry| entry.default_model.clone())
-                        .unwrap_or_default();
-                    assert_eq!(meta.model, catalog_model);
-                }
-                for metadata in snapshot.provider_catalog.values() {
-                    assert_eq!(metadata.generation, snapshot.generation);
-                }
-                checks += 1;
-            }
-            checks
-        });
+        let observer = thread::spawn(move || observe_reloads(&observer_manager, &observer_stop));
         for handle in handles {
             handle.join().map_err(|_| "reload worker panicked")?;
         }
@@ -2003,10 +1915,10 @@ mod tests {
             &provider_config("https://mock.invalid/v1", "m1"),
         );
         let report = manager.reload(false);
-        let ReloadReport::Updated { generation, .. } = report else {
+        let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected update, got {report:?}").into());
         };
-        assert_eq!(generation, 2);
+        assert_eq!(snapshot.generation, 2);
         let events = publisher.events();
         let reloaded = events
             .iter()

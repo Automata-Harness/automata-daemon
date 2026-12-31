@@ -184,12 +184,14 @@ impl RateLimiter {
         {
             entries.pop_front();
         }
-        if entries.len() >= self.limit as usize {
+        let allowed = if entries.len() >= self.limit as usize {
             false
         } else {
             entries.push_back(now);
             true
-        }
+        };
+        drop(seen);
+        allowed
     }
 }
 
@@ -247,18 +249,16 @@ async fn handle_connection(
     hub: Arc<Hub>,
     auditor: Arc<RemoteAuthenticator>,
 ) {
-    let stream = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
-    {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            auditor.audit(AuthAudit {
-                action: "tls",
-                principal: None,
-                outcome: "denied",
-                reason: "tls_failed",
-            });
-            return;
-        }
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
+    else {
+        auditor.audit(AuthAudit {
+            action: "tls",
+            principal: None,
+            outcome: "denied",
+            reason: "tls_failed",
+        });
+        return;
     };
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);

@@ -7,7 +7,9 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use automata_proto::serde_json::{self, Value, json};
@@ -105,6 +107,7 @@ impl RewindStore {
     ///
     /// # Errors
     /// Returns a message when persistence fails.
+    #[cfg(test)]
     pub fn mark(
         &self,
         kept_id: String,
@@ -140,6 +143,7 @@ impl RewindStore {
             .map_err(|_| String::from("rewind lock poisoned"))?;
         inner.record = Some(record.clone());
         self.persist(&inner)?;
+        drop(inner);
         Ok(record)
     }
 
@@ -165,7 +169,9 @@ impl RewindStore {
             .lock()
             .map_err(|_| String::from("rewind lock poisoned"))?;
         inner.record = None;
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 }
 
@@ -204,6 +210,7 @@ fn parse(text: &str) -> Result<Inner, String> {
 
 /// Path of a session's durable rewind marker beside its event log.
 #[must_use]
+#[cfg(test)]
 pub fn rewind_path(state_root: &Path, session: &str) -> PathBuf {
     state_root
         .join("sessions")

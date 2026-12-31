@@ -4,20 +4,6 @@
 //! command and hands off, so that a verb can grow without this file growing
 //! with it. `serve` is the daemon's whole job today: it binds the workspace
 //! socket and speaks the client protocol.
-// Recovered daemon modules carry pre-existing pedantic/nursery findings;
-// keep the strict gate on the rest of the crate.
-#![allow(
-    clippy::collapsible_str_replace,
-    dead_code,
-    clippy::map_entry,
-    clippy::manual_let_else,
-    clippy::match_same_arms,
-    clippy::needless_borrows_for_generic_args,
-    clippy::significant_drop_tightening,
-    clippy::single_match_else,
-    clippy::too_many_lines
-)]
-
 mod addons;
 mod apps;
 mod ask;

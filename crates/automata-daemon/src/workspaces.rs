@@ -361,7 +361,6 @@ fn remove_stale_socket(socket: &Path) {
         return;
     }
     match UnixStream::connect(socket) {
-        Ok(_) => {}
         Err(error)
             if matches!(
                 error.kind(),
@@ -370,6 +369,6 @@ fn remove_stale_socket(socket: &Path) {
         {
             let _ = fs::remove_file(socket);
         }
-        Err(_) => {}
+        Ok(_) | Err(_) => {}
     }
 }

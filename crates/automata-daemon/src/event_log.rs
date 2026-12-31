@@ -19,7 +19,7 @@ use automata_events::{Actor, EventDraft, Payload, Seq, Timestamp};
 use automata_proto::error::Refusal;
 use automata_proto::event::{EventEnvelope, PendingEvent};
 use automata_proto::serde_json::{self, Value, json};
-use automata_proto::server::{EventRecorder, Publisher};
+use automata_proto::server::Publisher;
 use automata_provider::{Content, Conversation, Message, Part, Role, ToolCall};
 use automata_store::Store;
 
@@ -157,6 +157,7 @@ impl SessionEventLogs {
             )?;
         }
         logs.insert(session, log);
+        drop(logs);
         Ok(())
     }
 
@@ -200,127 +201,15 @@ impl SessionEventLogs {
             .and_then(Value::as_str)
             .and_then(|text| text.parse::<RunId>().ok())
             .unwrap_or(fallback_run);
-        let mapped = match kind {
-            "prompt.submitted" => Some((
-                Actor::User,
-                Payload::PromptSubmitted {
-                    session,
-                    run,
-                    text: data
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                },
-                true,
-            )),
-            "tool_call.started" => {
-                let tool = data
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                Some((
-                    Actor::Tool { tool: tool.clone() },
-                    Payload::ToolCallStarted {
-                        run,
-                        tool,
-                        arguments: data
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                    },
-                    false,
-                ))
-            }
-            "tool_call.finished" => {
-                let tool = data
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                Some((
-                    Actor::Tool { tool: tool.clone() },
-                    Payload::ToolCallFinished {
-                        run,
-                        tool,
-                        ok: data.get("ok").and_then(Value::as_bool).unwrap_or(false),
-                        summary: data
-                            .get("summary")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                    },
-                    false,
-                ))
-            }
-            "permission.asked" => {
-                let tool = data
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("permission")
-                    .to_owned();
-                Some((
-                    Actor::Daemon,
-                    Payload::PermissionAsked {
-                        session,
-                        run,
-                        tool,
-                        reason: data
-                            .get("resource")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                    },
-                    false,
-                ))
-            }
-            "permission.answered" => Some((
-                Actor::User,
-                Payload::PermissionAnswered {
-                    session,
-                    run,
-                    tool: data
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .unwrap_or("permission")
-                        .to_owned(),
-                    allowed: data
-                        .get("allowed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                },
-                false,
-            )),
-            "error.recorded" => Some((
-                Actor::Daemon,
-                Payload::ErrorRecorded {
-                    session,
-                    run: Some(run),
-                    code: data
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("error.recorded")
-                        .to_owned(),
-                    message: data
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                },
-                false,
-            )),
-            _ => None,
-        };
+        let mapped = map_record(session, run, kind, data);
         let Some((actor, payload, opens_run)) = mapped else {
             return;
         };
         let mut logs = self.lock();
-        if !logs.contains_key(&session) {
+        if let std::collections::btree_map::Entry::Vacant(e) = logs.entry(session) {
             match self.open_store(session) {
                 Ok(log) => {
-                    logs.insert(session, log);
+                    e.insert(log);
                 }
                 Err(error) => {
                     eprintln!("automatad: event log for {session}: {error}");
@@ -340,6 +229,7 @@ impl SessionEventLogs {
         if let Err(error) = Self::append(log, ts_ms, actor, payload) {
             eprintln!("automatad: event log for {session}: {error}");
         }
+        drop(logs);
     }
 
     /// Ensure an empty session log has its `session.created` root, then append
@@ -356,9 +246,9 @@ impl SessionEventLogs {
             return Ok(());
         }
         let mut logs = self.lock();
-        if !logs.contains_key(&session) {
+        if let std::collections::btree_map::Entry::Vacant(e) = logs.entry(session) {
             let log = self.open_store(session)?;
-            logs.insert(session, log);
+            e.insert(log);
         }
         let Some(log) = logs.get_mut(&session) else {
             return Err(String::from("the session log could not be opened"));
@@ -374,7 +264,9 @@ impl SessionEventLogs {
                 },
             )?;
         }
-        Self::append(log, ts_ms, actor, payload)
+        let result = Self::append(log, ts_ms, actor, payload);
+        drop(logs);
+        result
     }
 
     /// Record one conversation snapshot after a turn.
@@ -384,9 +276,9 @@ impl SessionEventLogs {
         }
         let result = (|| -> Result<(), String> {
             let mut logs = self.lock();
-            if !logs.contains_key(&session) {
+            if let std::collections::btree_map::Entry::Vacant(e) = logs.entry(session) {
                 let log = self.open_store(session)?;
-                logs.insert(session, log);
+                e.insert(log);
             }
             let log = logs
                 .get_mut(&session)
@@ -403,7 +295,7 @@ impl SessionEventLogs {
                 )?;
             }
             Self::ensure_run(log, session, run, ts_ms)?;
-            Self::append(
+            let outcome = Self::append(
                 log,
                 ts_ms,
                 Actor::System,
@@ -412,60 +304,12 @@ impl SessionEventLogs {
                     run,
                     messages: messages.to_owned(),
                 },
-            )
+            );
+            drop(logs);
+            outcome
         })();
         if let Err(error) = result {
             eprintln!("automatad: conversation log for {session}: {error}");
-        }
-    }
-
-    /// Record a kernel namespace snapshot identity after a turn.
-    pub fn record_kernel_snapshot(
-        &self,
-        session: SessionId,
-        run: RunId,
-        path: &str,
-        identity: &str,
-        ts_ms: i64,
-    ) {
-        if !self.enabled() {
-            return;
-        }
-        let result = (|| -> Result<(), String> {
-            let mut logs = self.lock();
-            if !logs.contains_key(&session) {
-                let log = self.open_store(session)?;
-                logs.insert(session, log);
-            }
-            let log = logs
-                .get_mut(&session)
-                .ok_or_else(|| String::from("the session log could not be opened"))?;
-            if log.last.is_none() {
-                Self::append(
-                    log,
-                    ts_ms,
-                    Actor::User,
-                    Payload::SessionCreated {
-                        session,
-                        title: String::from("Restored session"),
-                    },
-                )?;
-            }
-            Self::ensure_run(log, session, run, ts_ms)?;
-            Self::append(
-                log,
-                ts_ms,
-                Actor::Daemon,
-                Payload::KernelSnapshot {
-                    session,
-                    run,
-                    path: path.to_owned(),
-                    identity: identity.to_owned(),
-                },
-            )
-        })();
-        if let Err(error) = result {
-            eprintln!("automatad: snapshot log for {session}: {error}");
         }
     }
 
@@ -544,11 +388,12 @@ impl SessionEventLogs {
     /// Rebuild the conversation from the event log, dropping the recorded
     /// hidden message count from the latest saved conversation.
     #[must_use]
+    #[cfg(test)]
     pub fn conversation_after_rewinds(&self, session: SessionId) -> Option<Conversation> {
         if !self.enabled() {
             return None;
         }
-        let store = Store::open(&self.path(session)).ok()?;
+        let store = Store::open(self.path(session)).ok()?;
         let events = store.read_all().ok()?;
         let mut latest: Option<Conversation> = None;
         for event in events {
@@ -588,7 +433,7 @@ impl SessionEventLogs {
         if !self.enabled() {
             return None;
         }
-        let store = Store::open(&self.path(session)).ok()?;
+        let store = Store::open(self.path(session)).ok()?;
         let events = store.read_all().ok()?;
         let mut latest = None;
         let mut saw_clear = false;
@@ -612,42 +457,6 @@ impl SessionEventLogs {
             }
         }
         if saw_clear { None } else { latest }
-    }
-
-    /// Read the latest saved conversation for `session`, if any.
-    #[must_use]
-    pub fn latest_conversation(&self, session: SessionId) -> Option<Conversation> {
-        if !self.enabled() {
-            return None;
-        }
-        let store = Store::open(&self.path(session)).ok()?;
-        let events = store.read_all().ok()?;
-        let mut latest = None;
-        for event in events {
-            if let Payload::ConversationSaved { messages, .. } = event.payload
-                && let Ok(conversation) = conversation_from_json(&messages)
-            {
-                latest = Some(conversation);
-            }
-        }
-        latest
-    }
-
-    /// Read the latest kernel snapshot record for `session`, if any.
-    #[must_use]
-    pub fn latest_kernel_snapshot(&self, session: SessionId) -> Option<KernelSnapshotRecord> {
-        if !self.enabled() {
-            return None;
-        }
-        let store = Store::open(&self.path(session)).ok()?;
-        let events = store.read_all().ok()?;
-        let mut latest = None;
-        for event in events {
-            if let Payload::KernelSnapshot { path, identity, .. } = event.payload {
-                latest = Some(KernelSnapshotRecord { path, identity });
-            }
-        }
-        latest
     }
 
     /// Rebuild the workspace hub history from every persisted session log.
@@ -688,65 +497,8 @@ impl SessionEventLogs {
                 continue;
             };
             for event in events {
-                let envelope = match event.payload {
-                    Payload::ProtocolEvent {
-                        session,
-                        seq,
-                        kind,
-                        data,
-                    } => EventEnvelope {
-                        seq,
-                        session: Some(session),
-                        kind,
-                        data: serde_json::from_str(&data).unwrap_or(Value::Null),
-                    },
-                    Payload::SessionCreated { session, title } => EventEnvelope {
-                        seq: 0,
-                        session: Some(session),
-                        kind: String::from("session.created"),
-                        data: json!({"session": session.to_string(), "title": title}),
-                    },
-                    Payload::PromptSubmitted { session, run, text } => EventEnvelope {
-                        seq: 0,
-                        session: Some(session),
-                        kind: String::from("prompt.submitted"),
-                        data: json!({
-                            "run": run.to_string(),
-                            "text": text,
-                            "origin": "user"
-                        }),
-                    },
-                    Payload::ToolCallStarted {
-                        run,
-                        tool,
-                        arguments,
-                    } => EventEnvelope {
-                        seq: 0,
-                        session: Some(session),
-                        kind: String::from("tool_call.started"),
-                        data: json!({
-                            "run": run.to_string(),
-                            "tool": tool,
-                            "arguments": arguments
-                        }),
-                    },
-                    Payload::ToolCallFinished {
-                        run,
-                        tool,
-                        ok,
-                        summary,
-                    } => EventEnvelope {
-                        seq: 0,
-                        session: Some(session),
-                        kind: String::from("tool_call.finished"),
-                        data: json!({
-                            "run": run.to_string(),
-                            "tool": tool,
-                            "ok": ok,
-                            "summary": summary
-                        }),
-                    },
-                    _ => continue,
+                let Some(envelope) = protocol_envelope(session, event.payload) else {
+                    continue;
                 };
                 ordered.push(envelope);
             }
@@ -876,19 +628,168 @@ impl SessionEventLogs {
     }
 }
 
+fn text_field(data: &Value, key: &str, default: &str) -> String {
+    data.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+        .to_owned()
+}
+
+fn map_record(
+    session: SessionId,
+    run: RunId,
+    kind: &str,
+    data: &Value,
+) -> Option<(Actor, Payload, bool)> {
+    match kind {
+        "prompt.submitted" => Some((
+            Actor::User,
+            Payload::PromptSubmitted {
+                session,
+                run,
+                text: text_field(data, "text", ""),
+            },
+            true,
+        )),
+        "tool_call.started" | "tool_call.finished" => record_tool(run, kind, data),
+        "permission.asked" | "permission.answered" => record_permission(session, run, kind, data),
+        "error.recorded" => Some((
+            Actor::Daemon,
+            Payload::ErrorRecorded {
+                session,
+                run: Some(run),
+                code: text_field(data, "code", "error.recorded"),
+                message: text_field(data, "message", ""),
+            },
+            false,
+        )),
+        _ => None,
+    }
+}
+
+fn record_tool(run: RunId, kind: &str, data: &Value) -> Option<(Actor, Payload, bool)> {
+    let tool = text_field(data, "tool", "unknown");
+    let actor = Actor::Tool { tool: tool.clone() };
+    let payload = if kind == "tool_call.started" {
+        Payload::ToolCallStarted {
+            run,
+            tool,
+            arguments: text_field(data, "arguments", ""),
+        }
+    } else {
+        Payload::ToolCallFinished {
+            run,
+            tool,
+            ok: data.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            summary: text_field(data, "summary", ""),
+        }
+    };
+    Some((actor, payload, false))
+}
+
+fn record_permission(
+    session: SessionId,
+    run: RunId,
+    kind: &str,
+    data: &Value,
+) -> Option<(Actor, Payload, bool)> {
+    let tool = text_field(data, "action", "permission");
+    if kind == "permission.asked" {
+        Some((
+            Actor::Daemon,
+            Payload::PermissionAsked {
+                session,
+                run,
+                tool,
+                reason: text_field(data, "resource", ""),
+            },
+            false,
+        ))
+    } else {
+        let allowed = data
+            .get("allowed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some((
+            Actor::User,
+            Payload::PermissionAnswered {
+                session,
+                run,
+                tool,
+                allowed,
+            },
+            false,
+        ))
+    }
+}
+
+fn protocol_envelope(session: SessionId, payload: Payload) -> Option<EventEnvelope> {
+    match payload {
+        Payload::ProtocolEvent {
+            session,
+            seq,
+            kind,
+            data,
+        } => Some(EventEnvelope {
+            seq,
+            session: Some(session),
+            kind,
+            data: serde_json::from_str(&data).unwrap_or(Value::Null),
+        }),
+        Payload::SessionCreated { session, title } => Some(EventEnvelope {
+            seq: 0,
+            session: Some(session),
+            kind: String::from("session.created"),
+            data: json!({"session": session.to_string(), "title": title}),
+        }),
+        Payload::PromptSubmitted { session, run, text } => Some(EventEnvelope {
+            seq: 0,
+            session: Some(session),
+            kind: String::from("prompt.submitted"),
+            data: json!({
+                "run": run.to_string(),
+                "text": text,
+                "origin": "user"
+            }),
+        }),
+        Payload::ToolCallStarted {
+            run,
+            tool,
+            arguments,
+        } => Some(EventEnvelope {
+            seq: 0,
+            session: Some(session),
+            kind: String::from("tool_call.started"),
+            data: json!({
+                "run": run.to_string(),
+                "tool": tool,
+                "arguments": arguments
+            }),
+        }),
+        Payload::ToolCallFinished {
+            run,
+            tool,
+            ok,
+            summary,
+        } => Some(EventEnvelope {
+            seq: 0,
+            session: Some(session),
+            kind: String::from("tool_call.finished"),
+            data: json!({
+                "run": run.to_string(),
+                "tool": tool,
+                "ok": ok,
+                "summary": summary
+            }),
+        }),
+        _ => None,
+    }
+}
+
 impl Default for SessionEventLogs {
     fn default() -> Self {
         Self::new(PathBuf::new())
     }
-}
-
-/// The latest kernel snapshot recorded for a restored session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KernelSnapshotRecord {
-    /// The snapshot file path the runtime wrote.
-    pub path: String,
-    /// The file identity (`device:inode`) the runtime reported.
-    pub identity: String,
 }
 
 /// Serialize a conversation's messages for the durable event log.
@@ -964,126 +865,118 @@ pub fn conversation_from_json(text: &str) -> Result<Conversation, String> {
         .ok_or_else(|| String::from("the conversation JSON has no `messages` array"))?;
     let mut messages = Vec::with_capacity(entries.len());
     for entry in entries {
-        let role = match entry.get("role").and_then(Value::as_str) {
-            Some("system") => Role::System,
-            Some("user") => Role::User,
-            Some("assistant") => Role::Assistant,
-            Some("tool") => Role::Tool,
-            other => return Err(format!("unknown conversation role {other:?}")),
-        };
-        let content_value = entry
-            .get("content")
-            .ok_or_else(|| String::from("a conversation message has no content"))?;
-        let content = match content_value.get("kind").and_then(Value::as_str) {
-            Some("text") => Content::Text(
-                content_value
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            ),
-            Some("parts") => {
-                let parts = content_value
-                    .get("parts")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| String::from("a parts content has no parts array"))?;
-                let mut decoded = Vec::with_capacity(parts.len());
-                for part in parts {
-                    match part.get("kind").and_then(Value::as_str) {
-                        Some("text") => decoded.push(Part::Text(
-                            part.get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                        )),
-                        Some("image") => decoded.push(Part::Image {
-                            url: part
-                                .get("url")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                        }),
-                        other => return Err(format!("unknown conversation part {other:?}")),
-                    }
-                }
-                Content::Parts(decoded)
-            }
-            other => return Err(format!("unknown conversation content {other:?}")),
-        };
-        let mut tool_calls = Vec::new();
-        if let Some(calls) = entry.get("tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                tool_calls.push(ToolCall::new(
-                    call.get("id").and_then(Value::as_str).unwrap_or(""),
-                    call.get("name").and_then(Value::as_str).unwrap_or(""),
-                    call.get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}"),
-                ));
-            }
-        }
-        let tool_call_id = entry
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let name = entry.get("name").and_then(Value::as_str).map(str::to_owned);
-        let mut reasoning = Vec::new();
-        if let Some(blocks) = entry.get("reasoning").and_then(Value::as_array) {
-            for block in blocks {
-                let kind = block
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if kind.is_empty() {
-                    continue;
-                }
-                reasoning.push(automata_provider::ReasoningBlock {
-                    kind,
-                    text: block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    signature: block
-                        .get("signature")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                });
-            }
-        }
-        messages.push(Message {
-            role,
-            content,
-            tool_calls,
-            tool_call_id,
-            name,
-            reasoning,
-        });
+        messages.push(message_from_json(entry)?);
     }
     Ok(Conversation::from_messages(messages))
 }
 
-/// The hub recorder that mirrors published protocol envelopes into session logs.
-pub struct EventLogRecorder {
-    logs: Arc<SessionEventLogs>,
-    clock: Arc<dyn Clock + Send + Sync>,
+fn message_from_json(entry: &Value) -> Result<Message, String> {
+    let role = match entry.get("role").and_then(Value::as_str) {
+        Some("system") => Role::System,
+        Some("user") => Role::User,
+        Some("assistant") => Role::Assistant,
+        Some("tool") => Role::Tool,
+        other => return Err(format!("unknown conversation role {other:?}")),
+    };
+    let content_value = entry
+        .get("content")
+        .ok_or_else(|| String::from("a conversation message has no content"))?;
+    Ok(Message {
+        role,
+        content: content_from_json(content_value)?,
+        tool_calls: tool_calls_from_json(entry),
+        tool_call_id: entry
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        name: entry.get("name").and_then(Value::as_str).map(str::to_owned),
+        reasoning: reasoning_from_json(entry),
+    })
 }
 
-impl EventLogRecorder {
-    /// Record every published envelope under its session.
-    #[must_use]
-    pub fn new(logs: Arc<SessionEventLogs>, clock: Arc<dyn Clock + Send + Sync>) -> Self {
-        Self { logs, clock }
+fn content_from_json(content_value: &Value) -> Result<Content, String> {
+    match content_value.get("kind").and_then(Value::as_str) {
+        Some("text") => Ok(Content::Text(
+            content_value
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        )),
+        Some("parts") => {
+            let parts = content_value
+                .get("parts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| String::from("a parts content has no parts array"))?;
+            let mut decoded = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part.get("kind").and_then(Value::as_str) {
+                    Some("text") => decoded.push(Part::Text(
+                        part.get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    )),
+                    Some("image") => decoded.push(Part::Image {
+                        url: part
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    }),
+                    other => return Err(format!("unknown conversation part {other:?}")),
+                }
+            }
+            Ok(Content::Parts(decoded))
+        }
+        other => Err(format!("unknown conversation content {other:?}")),
     }
 }
 
-impl EventRecorder for EventLogRecorder {
-    fn record(&self, envelope: &EventEnvelope) {
-        let now = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
-        self.logs.record_protocol(envelope, now);
-    }
+fn tool_calls_from_json(entry: &Value) -> Vec<ToolCall> {
+    let Some(calls) = entry.get("tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    calls
+        .iter()
+        .map(|call| {
+            ToolCall::new(
+                call.get("id").and_then(Value::as_str).unwrap_or(""),
+                call.get("name").and_then(Value::as_str).unwrap_or(""),
+                call.get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}"),
+            )
+        })
+        .collect()
+}
+
+fn reasoning_from_json(entry: &Value) -> Vec<automata_provider::ReasoningBlock> {
+    let Some(blocks) = entry.get("reasoning").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let kind = block.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind.is_empty() {
+                return None;
+            }
+            Some(automata_provider::ReasoningBlock {
+                kind: kind.to_owned(),
+                text: block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                signature: block
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// A publisher wrapper that mirrors protocol events into the durable session log.
