@@ -4102,7 +4102,7 @@ history = \"merge\"
             format!("workflow:board@{WORKSPACE_MARKER}/workflows/board.toml")
         );
         assert_eq!(view.delta[0].state, TrustState::Pending);
-        assert!(view.restricted.workflows);
+        assert!(view.restricted.documents.workflows);
         assert!(view.pending);
         cleanup(&directory);
         cleanup(&record);

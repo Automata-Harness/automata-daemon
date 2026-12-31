@@ -4739,15 +4739,15 @@ fn trust_view(
             continue;
         }
         match artifact.id().kind() {
-            automata_config::ArtifactKind::Workflow => restricted.workflows = true,
+            automata_config::ArtifactKind::Workflow => restricted.documents.workflows = true,
             automata_config::ArtifactKind::Skill | automata_config::ArtifactKind::ReplTool => {
-                restricted.skills = true;
+                restricted.documents.skills = true;
             }
-            automata_config::ArtifactKind::Prompt => restricted.prompts = true,
-            automata_config::ArtifactKind::Lsp => restricted.servers = true,
-            automata_config::ArtifactKind::Plugin => restricted.plugins = true,
-            automata_config::ArtifactKind::Provider => restricted.providers = true,
-            automata_config::ArtifactKind::Route => restricted.routes = true,
+            automata_config::ArtifactKind::Prompt => restricted.documents.prompts = true,
+            automata_config::ArtifactKind::Lsp => restricted.extensions.servers = true,
+            automata_config::ArtifactKind::Plugin => restricted.extensions.plugins = true,
+            automata_config::ArtifactKind::Provider => restricted.overrides.providers = true,
+            automata_config::ArtifactKind::Route => restricted.overrides.routes = true,
         }
         delta.push(TrustArtifactView {
             artifact: artifact.id().key(),
@@ -4765,7 +4765,7 @@ fn trust_view(
     let refused: Vec<TrustArtifactView> = refused_artifacts
         .into_iter()
         .map(|artifact| {
-            restricted.skills = true;
+            restricted.documents.skills = true;
             TrustArtifactView {
                 artifact: artifact.id().key(),
                 kind: artifact.id().kind().as_str().to_owned(),
@@ -26693,8 +26693,8 @@ wire.write_frame(ui._write_fd, {
         );
         assert_eq!(answered.delta.len(), 1, "the prompt is still pending");
         assert_eq!(answered.refused.len(), 1);
-        assert!(answered.restricted.skills);
-        assert!(answered.restricted.prompts);
+        assert!(answered.restricted.documents.skills);
+        assert!(answered.restricted.documents.prompts);
         assert!(answered.pending);
 
         // A decline is remembered, against those bytes.
@@ -26719,7 +26719,7 @@ wire.write_frame(ui._write_fd, {
             .find(|artifact| artifact.kind == "prompt")
             .ok_or("declined prompt")?;
         assert_eq!(declined_prompt.state, TrustState::Declined);
-        assert!(declined.restricted.prompts);
+        assert!(declined.restricted.documents.prompts);
 
         check_trust_record(&trust_path, root)?;
 
@@ -26782,12 +26782,15 @@ wire.write_frame(ui._write_fd, {
         // one pending server entry is a server restriction, and it is the
         // only kind this checkout contributes.
         assert!(
-            asked.restricted.servers,
+            asked.restricted.extensions.servers,
             "a pending lsp entry must set `servers`: {asked:?}"
         );
-        assert!(!asked.restricted.workflows, "no workflow is pending");
-        assert!(!asked.restricted.skills, "no skill is pending");
-        assert!(!asked.restricted.prompts, "no prompt is pending");
+        assert!(
+            !asked.restricted.documents.workflows,
+            "no workflow is pending"
+        );
+        assert!(!asked.restricted.documents.skills, "no skill is pending");
+        assert!(!asked.restricted.documents.prompts, "no prompt is pending");
         assert!(asked.restricted.any());
 
         // Accepting it by its pin is the same answer a workflow or a prompt
@@ -26809,7 +26812,7 @@ wire.write_frame(ui._write_fd, {
             "an accepted server entry restricts nothing: {:?}",
             answered.restricted
         );
-        assert!(!answered.restricted.servers);
+        assert!(!answered.restricted.extensions.servers);
         Ok(())
     }
 
@@ -26831,10 +26834,10 @@ wire.write_frame(ui._write_fd, {
         assert!(asked.delta.is_empty(), "{:?}", asked.delta);
         assert!(!asked.pending);
         assert!(!asked.restricted.any());
-        assert!(!asked.restricted.workflows);
-        assert!(!asked.restricted.skills);
-        assert!(!asked.restricted.prompts);
-        assert!(!asked.restricted.servers);
+        assert!(!asked.restricted.documents.workflows);
+        assert!(!asked.restricted.documents.skills);
+        assert!(!asked.restricted.documents.prompts);
+        assert!(!asked.restricted.extensions.servers);
         Ok(())
     }
 
