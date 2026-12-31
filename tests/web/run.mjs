@@ -734,7 +734,7 @@ await test('oversized prompt keeps draft and shows dismissible error banner', as
   const long = 'a'.repeat(20005);
   await page.getByTestId('composer-input').fill(long);
   await page.getByTestId('composer-submit').click();
-  await page.getByTestId('error-banner').waitFor();
+  await page.getByTestId('error-banner').waitFor({ timeout: 15000 });
   assert((await page.getByTestId('error-banner').innerText()).includes('exceed'), 'error message');
   assert(
     (await page.getByTestId('composer-input').inputValue()).length === 20005,
