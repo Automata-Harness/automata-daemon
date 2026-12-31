@@ -16,12 +16,12 @@ the crates.io release set. `replen-daemon`, `replen-web` and
 Prerequisites are Rust 1.100, Python 3.14 and Node 22. Building the web frontend
 also needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.130.
 Full prerequisites, prefix layout and extension setup are in the umbrella
-[docs/install.md](https://github.com/Automata-Harness/replen/blob/dev/docs/install.md).
+[docs/install.md](https://github.com/replen-harness/replen/blob/dev/docs/install.md).
 
 From a checkout:
 
 ```sh
-git clone https://github.com/Automata-Harness/replen-daemon.git
+git clone https://github.com/replen-harness/replen-daemon.git
 cd replen-daemon
 bash scripts/bootstrap-dev.sh
 rustup target add wasm32-unknown-unknown
@@ -59,7 +59,7 @@ replen run "say hi" --provider mock --root ~/project
 ```
 
 Continue with the umbrella
-[docs/tutorial.md](https://github.com/Automata-Harness/replen/blob/dev/docs/tutorial.md).
+[docs/tutorial.md](https://github.com/replen-harness/replen/blob/dev/docs/tutorial.md).
 Set `MALLOC_ARENA_MAX=4` in the environment that launches `replend` on glibc
 systems to cap retained allocator arenas; set `REPLEN_MEMORY_LOG=1` to log
 RSS at startup and every `REPLEN_MEMORY_LOG_INTERVAL_SECS` seconds (default
@@ -81,11 +81,11 @@ cannot-run; a missing tool is never green.
 
 ## Documentation
 
-- Umbrella architecture: [docs/architecture.md](https://github.com/Automata-Harness/replen/blob/dev/docs/architecture.md)
-- Protocol and clients: [docs/protocol.md](https://github.com/Automata-Harness/replen/blob/dev/docs/protocol.md), [docs/clients.md](https://github.com/Automata-Harness/replen/blob/dev/docs/clients.md)
-- Configuration and permissions: [docs/configuration.md](https://github.com/Automata-Harness/replen/blob/dev/docs/configuration.md), [docs/permissions.md](https://github.com/Automata-Harness/replen/blob/dev/docs/permissions.md)
-- Getting started and support: [docs/install.md](https://github.com/Automata-Harness/replen/blob/dev/docs/install.md), [docs/tutorial.md](https://github.com/Automata-Harness/replen/blob/dev/docs/tutorial.md), [docs/troubleshooting.md](https://github.com/Automata-Harness/replen/blob/dev/docs/troubleshooting.md), [docs/faq.md](https://github.com/Automata-Harness/replen/blob/dev/docs/faq.md)
-- Client and UI guides: [docs/tui.md](https://github.com/Automata-Harness/replen/blob/dev/docs/tui.md), [docs/extensions.md](https://github.com/Automata-Harness/replen/blob/dev/docs/extensions.md)
+- Umbrella architecture: [docs/architecture.md](https://github.com/replen-harness/replen/blob/dev/docs/architecture.md)
+- Protocol and clients: [docs/protocol.md](https://github.com/replen-harness/replen/blob/dev/docs/protocol.md), [docs/clients.md](https://github.com/replen-harness/replen/blob/dev/docs/clients.md)
+- Configuration and permissions: [docs/configuration.md](https://github.com/replen-harness/replen/blob/dev/docs/configuration.md), [docs/permissions.md](https://github.com/replen-harness/replen/blob/dev/docs/permissions.md)
+- Getting started and support: [docs/install.md](https://github.com/replen-harness/replen/blob/dev/docs/install.md), [docs/tutorial.md](https://github.com/replen-harness/replen/blob/dev/docs/tutorial.md), [docs/troubleshooting.md](https://github.com/replen-harness/replen/blob/dev/docs/troubleshooting.md), [docs/faq.md](https://github.com/replen-harness/replen/blob/dev/docs/faq.md)
+- Client and UI guides: [docs/tui.md](https://github.com/replen-harness/replen/blob/dev/docs/tui.md), [docs/extensions.md](https://github.com/replen-harness/replen/blob/dev/docs/extensions.md)
 - Community: [GOVERNANCE.md](GOVERNANCE.md), [SUPPORT.md](SUPPORT.md), [MAINTAINERS.md](MAINTAINERS.md), [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md)
 
 ## Contributing

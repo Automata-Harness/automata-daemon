@@ -25551,7 +25551,7 @@ handle.tail()"#,
         assert_eq!(card.role, "implementer");
         assert_eq!(card.mode, "both");
         assert_eq!(card.prompt_file, "prompts/implementer.md");
-        assert_eq!(card.prompt_version, 7);
+        assert_eq!(card.prompt_version, 8);
         assert_eq!(card.prompt_hash.len(), 16);
         assert!(card.instructions.contains("You are an implementer"));
         assert!(
