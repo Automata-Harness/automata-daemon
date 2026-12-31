@@ -1,7 +1,7 @@
 {
   "crates": [
     {
-      "package_name": "automata-ui-web",
+      "package_name": "replen-ui-web",
       "unused": ["js-sys"]
     }
   ]

@@ -16,13 +16,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-Dwarnings" cargo doc --workspace --no-deps --all-features --locked
 cargo build --workspace --locked --bins
-if [ -f "$ROOT/../automata-base/Cargo.toml" ]; then
-    (cd "$ROOT/../automata-base" && cargo build --locked -p automata-sandbox-exec)
+if [ -f "$ROOT/../replen-base/Cargo.toml" ]; then
+    (cd "$ROOT/../replen-base" && cargo build --locked -p replen-sandbox-exec)
 fi
 bash scripts/gates/reachability.sh
 target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
-export AUTOMATA_DAEMON="$target_dir/debug/automatad"
-export AUTOMATA_TARGET_DIR="$target_dir"
+export REPLEN_DAEMON="$target_dir/debug/replend"
+export REPLEN_TARGET_DIR="$target_dir"
 cargo test --workspace --locked
 node tests/web/run.mjs
 node tests/web/daemon.mjs

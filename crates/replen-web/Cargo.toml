@@ -1,0 +1,49 @@
+[package]
+name = "replen-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Loopback Rust web backend for Replen."
+
+[[bin]]
+name = "replen-web"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+getrandom = "0.3.3"
+axum = { version = "0.8.9", features = ["json", "http1", "tokio"] }
+futures-util = "0.3.31"
+tokio = { version = "1.54.0", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "sync",
+  "time",
+  "signal",
+] }
+replen-ui = { version = "0.1.0", path = "../../../replen-base/crates/replen-ui" }
+replen-plugins = { version = "0.1.0", path = "../../../replen-base/crates/replen-plugins" }
+replen-config = { version = "0.1.0", path = "../../../replen-base/crates/replen-config" }
+replen-core = { version = "0.1.0", path = "../../../replen-base/crates/replen-core" }
+replen-net = { version = "0.1.0", path = "../../../replen-base/crates/replen-net" }
+replen-proto = { version = "0.1.0", path = "../../../replen-base/crates/replen-proto" }
+replen-provider = { version = "0.1.0", path = "../../../replen-base/crates/replen-provider" }
+replen-secrets = { version = "0.1.0", path = "../../../replen-base/crates/replen-secrets" }
+replen-session = { version = "0.1.0", path = "../../../replen-base/crates/replen-session" }
+replen-repl-tools = { version = "0.1.0", path = "../../../replen-base/crates/replen-repl-tools" }
+replen-repl-mcp = { version = "0.1.0", path = "../../../replen-base/crates/replen-repl-mcp" }
+
+replen-cli = { path = "../replen-cli" }
+
+[dev-dependencies]
+toml.workspace = true
+ring = "0.17.14"
+replen-testkit = { version = "0.1.0", path = "../../../replen-base/crates/replen-testkit" }
+
+[lints]
+workspace = true

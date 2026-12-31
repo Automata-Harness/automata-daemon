@@ -1,0 +1,7 @@
+version = "1.0"
+
+[[project]]
+id = "replen-daemon"
+name = "replen-daemon"
+root = "."
+languages = ["bash", "json", "python", "rust", "typescript"]

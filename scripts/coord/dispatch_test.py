@@ -48,10 +48,10 @@ sys.path.insert(0, str(HERE))
 
 # The workspace directory's name, read from the board under test so a fixture
 # built here follows the same constant the board resolves paths from. It is
-# `.automata` since the flip; H8.115g removed the old-name fallback.
+# `.replen` since the flip; H8.115g removed the old-name fallback.
 #
 # The three branch names are imported for the one case that pins them. Every
-# other fixture in this file spells `automata/dev` and `automata/dev-<id>` literally on
+# other fixture in this file spells `replen/dev` and `replen/dev-<id>` literally on
 # purpose: a fixture that derived its branch from the constant would agree with
 # a board whose constant was wrong, and the name is the property under test.
 # `brief` is imported for the one constant no rendered brief can carry: an audit
@@ -91,7 +91,7 @@ VERBOSE = False
 KEEP = False
 
 # Free plus reclaimable memory, in GiB, every fixture child is told the host
-# has. `AUTOMATA_FREE_MEM_GIB` is the fourth injectable headroom input beside the
+# has. `REPLEN_FREE_MEM_GIB` is the fourth injectable headroom input beside the
 # cores, the load and the total memory; a test that drives `lanes` overrides
 # `Fixture.FREE` the way it overrides `CORES`.
 FIXED_FREE_GIB = "40"
@@ -157,7 +157,7 @@ def fixture_env() -> dict[str, str]:
     env["GIT_CONFIG_SYSTEM"] = os.devnull
     # The free-memory floor is host state, like load and total memory. Pin it
     # here so a busy host cannot zero a fixture's lane count mid-run.
-    env["AUTOMATA_FREE_MEM_GIB"] = FIXED_FREE_GIB
+    env["REPLEN_FREE_MEM_GIB"] = FIXED_FREE_GIB
     return env
 
 
@@ -216,10 +216,10 @@ class Fixture:
     def brief(self, *args: str) -> subprocess.CompletedProcess[str]:
         """Run the fixture's brief generator, on the fixed machine."""
         env = dict(os.environ)
-        env["AUTOMATA_CORES"] = self.CORES
-        env["AUTOMATA_LOAD"] = self.LOAD
-        env["AUTOMATA_MEM_GIB"] = self.MEM
-        env["AUTOMATA_FREE_MEM_GIB"] = self.FREE
+        env["REPLEN_CORES"] = self.CORES
+        env["REPLEN_LOAD"] = self.LOAD
+        env["REPLEN_MEM_GIB"] = self.MEM
+        env["REPLEN_FREE_MEM_GIB"] = self.FREE
         return subprocess.run(
             [sys.executable, str(self.brief_script), *args],
             cwd=self.root,
@@ -236,8 +236,8 @@ class Fixture:
     LOAD = "0"
     MEM = "48"
     FREE = FIXED_FREE_GIB
-    # A stand-in for the automata-coord binary. `make_fixture` installs a complete,
-    # conflict-free one at `target/debug/automata-coord`, and a test that needs a
+    # A stand-in for the replen-coord binary. `make_fixture` installs a complete,
+    # conflict-free one at `target/debug/replen-coord`, and a test that needs a
     # different answer points this at its own script.
     COORD: str | None = None
     # A pinned board clock, in `GIT_COMMITTER_DATE` form. The board honours it so
@@ -271,15 +271,15 @@ class Fixture:
     def dispatch(self, *args: str) -> subprocess.CompletedProcess[str]:
         """Run the fixture's board, and return what it printed."""
         env = fixture_env()
-        env["AUTOMATA_CORES"] = self.CORES
-        env["AUTOMATA_LOAD"] = self.LOAD
-        env["AUTOMATA_MEM_GIB"] = self.MEM
-        env["AUTOMATA_FREE_MEM_GIB"] = self.FREE
-        self._override(env, "AUTOMATA_COORD", self.COORD)
+        env["REPLEN_CORES"] = self.CORES
+        env["REPLEN_LOAD"] = self.LOAD
+        env["REPLEN_MEM_GIB"] = self.MEM
+        env["REPLEN_FREE_MEM_GIB"] = self.FREE
+        self._override(env, "REPLEN_COORD", self.COORD)
         self._override(env, "GIT_COMMITTER_DATE", self.CLOCK)
-        self._override(env, "AUTOMATA_SYSTEMCTL_BIN", self.SYSTEMCTL)
+        self._override(env, "REPLEN_SYSTEMCTL_BIN", self.SYSTEMCTL)
         self._override(env, "TMPDIR", self.TMP)
-        self._override(env, "AUTOMATA_LANE_CACHE_ROOT", self.CACHE)
+        self._override(env, "REPLEN_LANE_CACHE_ROOT", self.CACHE)
         return subprocess.run(
             [sys.executable, str(self.script), *args],
             cwd=self.root,
@@ -296,11 +296,11 @@ class Fixture:
         the gate calls it the same way.
         """
         env = dict(os.environ)
-        env["AUTOMATA_CORES"] = self.CORES
-        env["AUTOMATA_LOAD"] = self.LOAD
-        env["AUTOMATA_MEM_GIB"] = self.MEM
-        env["AUTOMATA_FREE_MEM_GIB"] = self.FREE
-        self._override(env, "AUTOMATA_COORD", self.COORD)
+        env["REPLEN_CORES"] = self.CORES
+        env["REPLEN_LOAD"] = self.LOAD
+        env["REPLEN_MEM_GIB"] = self.MEM
+        env["REPLEN_FREE_MEM_GIB"] = self.FREE
+        self._override(env, "REPLEN_COORD", self.COORD)
         return subprocess.run(
             ["sh", str(self.root / "scripts" / "coord" / "wave.sh")],
             cwd=self.root,
@@ -478,7 +478,7 @@ def scratch_root() -> Path:
     `/tmp/opencode`, which the environment approves for external access, and not
     the bare `/tmp` this harness used to use: it left 5893 fixtures and 2.4 GiB
     there over a hundred runs, because a cleanup that fails silently is a
-    cleanup nobody hears about. `AUTOMATA_TEST_TMPDIR` moves the root, the same
+    cleanup nobody hears about. `REPLEN_TEST_TMPDIR` moves the root, the same
     convention the other suites read, so a run can pin its fixtures elsewhere
     without editing this file. Without it the root is the fixed `/tmp/opencode`,
     never the process temporary directory: that honours `TMPDIR`, and a lane or
@@ -491,8 +491,8 @@ def scratch_root() -> Path:
     what happens when there is no repository. They found the parent's `.git` and
     failed. A fixture must be outside every repository.
     """
-    base = Path(os.environ.get("AUTOMATA_TEST_TMPDIR") or "/tmp/opencode")
-    root = base / "automata-dispatch-test"
+    base = Path(os.environ.get("REPLEN_TEST_TMPDIR") or "/tmp/opencode")
+    root = base / "replen-dispatch-test"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -528,11 +528,11 @@ def make_fixture(*, items: bool = True) -> Fixture:
         "#!/bin/sh\nexit 0\n", encoding="utf-8"
     )
     (root / "scripts" / "gates" / "offline.sh").chmod(0o755)
-    # `plan` asks automata-coord for graph impact. The real binary needs a built crate
+    # `plan` asks replen-coord for graph impact. The real binary needs a built crate
     # and a code graph, and a fixture has neither, so a stand-in answers
     # "complete, no overlaps". A test that needs an overlap, an unknown answer
     # or a missing helper replaces it, so every path is still driven.
-    helper = root / "target" / "debug" / "automata-coord"
+    helper = root / "target" / "debug" / "replen-coord"
     helper.parent.mkdir(parents=True, exist_ok=True)
     helper.write_text(
         "#!/bin/sh\ncat >/dev/null\nprintf 'graph\\tcomplete\\n'\n", encoding="utf-8"
@@ -569,8 +569,8 @@ def lane_fixture(fixture: Fixture) -> Fixture:
     the test's real worktree would stay on disk. That is what leaked 5893
     directories into /tmp.
     """
-    fixture.git("branch", "automata/dev")
-    fixture.git("worktree", "add", "-q", worktree_rel("coord"), "automata/dev")
+    fixture.git("branch", "replen/dev")
+    fixture.git("worktree", "add", "-q", worktree_rel("coord"), "replen/dev")
     return fixture
 
 
@@ -596,7 +596,7 @@ def lane_fixture_without_target(fixture: Fixture) -> Fixture:
     initial commit, so every worktree in a fixture inherits it. The real tree
     ignores `target/`, and a lane that never built has none; this removes it
     from the index (the helper stays on disk in the main worktree for `plan`)
-    and then cuts `automata/dev`, so the lane is the no-target shape the dead-lane
+    and then cuts `replen/dev`, so the lane is the no-target shape the dead-lane
     rule must survive.
     """
     fixture.git("rm", "-r", "--cached", "-q", "target")
@@ -605,12 +605,12 @@ def lane_fixture_without_target(fixture: Fixture) -> Fixture:
 
 
 def tracked_board_fixture(fixture: Fixture) -> Fixture:
-    """Build a fixture whose board is tracked on automata/dev, as the real board is.
+    """Build a fixture whose board is tracked on replen/dev, as the real board is.
 
     `make_fixture` leaves the board in the main worktree only, and `lane_fixture`
-    cuts `automata/dev` before it exists, so `board_root()` resolves to the main
+    cuts `replen/dev` before it exists, so `board_root()` resolves to the main
     worktree and a merge cannot carry a tracked board row. H8.41's incident was a
-    modification to a tracked `.automata/todo/H8.40.md`; this moves the board into the
+    modification to a tracked `.replen/todo/H8.40.md`; this moves the board into the
     coordinator worktree and commits it, so the merge sees the same shape.
     """
     fixture = lane_fixture(fixture)
@@ -636,7 +636,7 @@ def census_conflict_fixture(fixture: Fixture) -> Fixture:
     consequence" half: a resolution that fixes the text but not the generated
     artefact is refused.
 
-    The two files are committed before `automata/dev` exists. The item files are not:
+    The two files are committed before `replen/dev` exists. The item files are not:
     a fixture whose board is committed gets a coordinator worktree with a
     second, stale board, and `board_root()` would read it.
     """
@@ -732,12 +732,12 @@ def resolver_worktree(fixture: Fixture, item_id: str) -> Path:
         "add",
         "-q",
         "-b",
-        f"automata/resolve-{item_id}",
+        f"replen/resolve-{item_id}",
         str(resolve),
-        f"automata/dev-{item_id}",
+        f"replen/dev-{item_id}",
     )
     merged = subprocess.run(
-        ["git", "merge", "automata/dev"],
+        ["git", "merge", "replen/dev"],
         cwd=resolve,
         capture_output=True,
         text=True,
@@ -783,16 +783,16 @@ def resolve_on_lane(
 ) -> str:
     """Reproduce the landing conflict in the lane and commit the resolution there.
 
-    This is the shape S5.4b took: the resolver merged `automata/dev` into the lane,
-    resolved the conflicted paths and committed on `automata/dev-<id>`. `report`
+    This is the shape S5.4b took: the resolver merged `replen/dev` into the lane,
+    resolved the conflicted paths and committed on `replen/dev-<id>`. `report`
     accepts only a commit reachable from the item's lane branch, so a
     resolution handed back with `report --commit` has to live on the lane; a
-    commit on a separate `automata/resolve-<id>` branch would be refused as not on
+    commit on a separate `replen/resolve-<id>` branch would be refused as not on
     the lane before the conflict record is ever consulted.
     """
     lane = fixture.worktree(item_id)
     merged = subprocess.run(
-        ["git", "merge", "automata/dev"],
+        ["git", "merge", "replen/dev"],
         cwd=lane,
         capture_output=True,
         text=True,
@@ -800,7 +800,7 @@ def resolve_on_lane(
         env=fixture_env(),
     )
     assert merged.returncode != 0, (
-        "the lane did not conflict with automata/dev; the resolution test would pass "
+        "the lane did not conflict with replen/dev; the resolution test would pass "
         "for the wrong reason"
     )
     for relative, content in files.items():
@@ -825,7 +825,7 @@ def reviewed_census_pair(fixture: Fixture) -> tuple[Fixture, str, str]:
     """Start and review both lanes, and land neither.
 
     Both lanes start before either lands, which is what makes B's merge
-    conflict once A is on `automata/dev`: B's branch is cut from the old `automata/dev`,
+    conflict once A is on `replen/dev`: B's branch is cut from the old `replen/dev`,
     and A's census line is on the new one. A caller that needs a clean landing
     drives A through the entry under test; a caller that needs the conflict
     lands A first and then drives B.
@@ -854,7 +854,7 @@ def conflicted_pair(fixture: Fixture) -> tuple[Fixture, str, str]:
     """Land A, conflict B, and return the fixture plus both reviewed commits.
 
     Both lanes start before A lands, which is what makes B's merge conflict:
-    B's branch is cut from the old automata/dev, and A's census line is already on the
+    B's branch is cut from the old replen/dev, and A's census line is already on the
     new one. Starting B after A merged would fast-forward and prove nothing.
     """
     fixture, a_sha, b_sha = reviewed_census_pair(fixture)
@@ -931,13 +931,13 @@ def recorded_attempt(fixture: Fixture, item_id: str = "B") -> dict[str, Any]:
 
 # The lander's own entry, built from this checkout. It runs the real
 # `CoordinatorLander`, not a model of it, and prints the NUL-separated detection
-# documented in `crates/automata-merge/examples/conflict_probe.rs`.
+# documented in `crates/replen-merge/examples/conflict_probe.rs`.
 LANDER_PROBE = (
     "cargo",
     "run",
     "-q",
     "-p",
-    "automata-merge",
+    "replen-merge",
     "--locked",
     "--example",
     "conflict_probe",
@@ -1171,9 +1171,9 @@ def registration_problems(source: Path, registered: list[str]) -> list[str]:
     return problems
 
 
-@test("the branch namespace is automata and the lane and resolve names follow it")
+@test("the branch namespace is replen and the lane and resolve names follow it")
 def _(fixture: Fixture) -> None:
-    """Pin the three branch names the board makes to the `automata` namespace.
+    """Pin the three branch names the board makes to the `replen` namespace.
 
     A lane is cut from the integration branch and named after it, and a
     conflict resolution is cut beside it in the same namespace. All three are
@@ -1186,9 +1186,9 @@ def _(fixture: Fixture) -> None:
     signature is the runner's.
     """
     del fixture
-    assert INTEGRATION_BRANCH == "automata/dev", INTEGRATION_BRANCH
-    assert LANE_BRANCH_PREFIX == "automata/dev", LANE_BRANCH_PREFIX
-    assert RESOLVE_BRANCH_PREFIX == "automata/resolve", RESOLVE_BRANCH_PREFIX
+    assert INTEGRATION_BRANCH == "replen/dev", INTEGRATION_BRANCH
+    assert LANE_BRANCH_PREFIX == "replen/dev", LANE_BRANCH_PREFIX
+    assert RESOLVE_BRANCH_PREFIX == "replen/resolve", RESOLVE_BRANCH_PREFIX
 
 
 @test("fixture_env overrides an inherited autoStash pin and a hostile global")
@@ -1696,10 +1696,10 @@ def _(fixture: Fixture) -> None:
     (fixture.root / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["crates/*"]\n', encoding="utf-8"
     )
-    crate = fixture.root / "crates" / "automata-one"
+    crate = fixture.root / "crates" / "replen-one"
     (crate / "src").mkdir(parents=True)
     (crate / "Cargo.toml").write_text(
-        '[package]\nname = "automata-one"\nversion = "0.1.0"\nedition = "2024"\n',
+        '[package]\nname = "replen-one"\nversion = "0.1.0"\nedition = "2024"\n',
         encoding="utf-8",
     )
     readme = fixture.root / "README.md"
@@ -1736,10 +1736,10 @@ def _(fixture: Fixture) -> None:
     (fixture.root / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["tools/*"]\n', encoding="utf-8"
     )
-    crate = fixture.root / "tools" / "automata-tool"
+    crate = fixture.root / "tools" / "replen-tool"
     (crate / "src").mkdir(parents=True)
     (crate / "Cargo.toml").write_text(
-        '[package]\nname = "automata-tool"\nversion = "0.1.0"\nedition = "2024"\n',
+        '[package]\nname = "replen-tool"\nversion = "0.1.0"\nedition = "2024"\n',
         encoding="utf-8",
     )
     readme = fixture.root / "README.md"
@@ -1787,9 +1787,9 @@ def _(fixture: Fixture) -> None:
         '[workspace]\nmembers = ["crates/*", "tools/*"]\n', encoding="utf-8"
     )
     for root_name, crate_name in (
-        ("crates", "automata-one"),
-        ("crates", "automata-two"),
-        ("tools", "automata-tool"),
+        ("crates", "replen-one"),
+        ("crates", "replen-two"),
+        ("tools", "replen-tool"),
     ):
         crate = fixture.root / root_name / crate_name
         (crate / "src").mkdir(parents=True)
@@ -1834,10 +1834,10 @@ def _(fixture: Fixture) -> None:
     (fixture.root / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["crates/*"]\n', encoding="utf-8"
     )
-    crate = fixture.root / "crates" / "automata-one"
+    crate = fixture.root / "crates" / "replen-one"
     (crate / "src").mkdir(parents=True)
     (crate / "Cargo.toml").write_text(
-        '[package]\nname = "automata-one"\nversion = "0.1.0"\nedition = "2024"\n',
+        '[package]\nname = "replen-one"\nversion = "0.1.0"\nedition = "2024"\n',
         encoding="utf-8",
     )
     # The allowlist as the check must carry it. `README.md` and the board's own
@@ -1847,8 +1847,8 @@ def _(fixture: Fixture) -> None:
         "README.md",
         "scripts/coord/dispatch.py",
         "scripts/check_commit_msg_test.py",
-        "crates/automata-tui-demo/src/mock.rs",
-        "crates/automata-tui-demo/tests/snapshots/session-200x60.txt",
+        "crates/replen-tui-demo/src/mock.rs",
+        "crates/replen-tui-demo/tests/snapshots/session-200x60.txt",
     )
     originals: dict[str, str] = {}
     for relative in allowlisted:
@@ -1904,7 +1904,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a duplicate key was last-one-wins: how H8.6 got two `kind:` lines.
 
-    A merge resolution combined `automata/dev`'s front matter with the lane's own
+    A merge resolution combined `replen/dev`'s front matter with the lane's own
     `kind:` line, and the parser kept the second value: `validate` stayed green,
     nothing named the malformed file, and the item was silently read with the
     value from the wrong side of the merge. A parser that picks a winner cannot
@@ -2055,8 +2055,8 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove the third overlap class: no graph, a lane in flight, shared paths.
 
-    R2.30b held `python/automata_runtime/**` while `plan` offered R2.31 under
-    `python/automata_runtime/ai/**`. The graph was absent, so `impact` was unasked
+    R2.30b held `python/replen_runtime/**` while `plan` offered R2.31 under
+    `python/replen_runtime/ai/**`. The graph was absent, so `impact` was unasked
     and nothing compared the candidate to the running lane. The set is already
     built for the impact call, so the planner must use it a second time.
     """
@@ -2335,12 +2335,12 @@ def _(fixture: Fixture) -> None:
         "H8.131",
         state="in-review",
         extra=f"commit: {head}\n",
-        scope=["docs/protocol.md", "crates/automata-agent/src/error.rs"],
+        scope=["docs/protocol.md", "crates/replen-agent/src/error.rs"],
         exclusive=["docs/protocol.md"],
     )
     fixture.add_item(
         "H8.166",
-        scope=["docs/tui-style.md", "crates/automata-proto/src/method.rs"],
+        scope=["docs/tui-style.md", "crates/replen-proto/src/method.rs"],
         exclusive=["docs/tui-style.md", "docs/protocol.md"],
     )
     fixture.add_item(
@@ -2426,7 +2426,7 @@ def _(fixture: Fixture) -> None:
     asked. The wave keeps the conflicts the board can compute - scope, exclusive,
     lane, budget - and no item is held for a graph that does not exist. This is
     the case that emptied the real board: 34 ready items, every one held
-    `unknown`, with `automata graph` still a stub.
+    `unknown`, with `replen graph` still a stub.
     """
     fixture = lane_fixture(fixture)
     fixture.ok("start", "A")
@@ -2467,10 +2467,10 @@ def _(fixture: Fixture) -> None:
     exactly the one the graph was built to find.
     """
     fixture.add_item("C")
-    helper = fixture.root / "target" / "debug" / "automata-coord"
+    helper = fixture.root / "target" / "debug" / "replen-coord"
     helper.unlink()
     proc = fixture.refuses("BOARD_NO_IMPACT_HELPER", "plan", "--json")
-    assert "cargo build -p automata-coord --locked" in proc.stderr, proc.stderr
+    assert "cargo build -p replen-coord --locked" in proc.stderr, proc.stderr
 
 
 @test("plan refuses when the graph impact helper refuses its input")
@@ -2553,17 +2553,17 @@ def _available_with(
     """
     cores, load, memory, free = headroom
     names = (
-        "AUTOMATA_CORES",
-        "AUTOMATA_LOAD",
-        "AUTOMATA_MEM_GIB",
-        "AUTOMATA_FREE_MEM_GIB",
+        "REPLEN_CORES",
+        "REPLEN_LOAD",
+        "REPLEN_MEM_GIB",
+        "REPLEN_FREE_MEM_GIB",
     )
     saved = {name: os.environ.get(name) for name in names}
     try:
-        os.environ["AUTOMATA_CORES"] = cores
-        os.environ["AUTOMATA_LOAD"] = load
-        os.environ["AUTOMATA_MEM_GIB"] = memory
-        os.environ["AUTOMATA_FREE_MEM_GIB"] = free
+        os.environ["REPLEN_CORES"] = cores
+        os.environ["REPLEN_LOAD"] = load
+        os.environ["REPLEN_MEM_GIB"] = memory
+        os.environ["REPLEN_FREE_MEM_GIB"] = free
         return available_lanes(None, max_subagents, running)
     finally:
         for name, value in saved.items():
@@ -2594,7 +2594,7 @@ def _(fixture: Fixture) -> None:
     fixture.add_item(
         "R1",
         state="in-progress",
-        extra='worktree: ".automata/worktrees/R1"\nbranch: "automata/dev-R1"\n',
+        extra='worktree: ".replen/worktrees/R1"\nbranch: "replen/dev-R1"\n',
     )
     payload = json.loads(fixture.ok("plan", "--lanes-read", "--json").stdout)
     assert payload["effort"] == "low", payload
@@ -2604,7 +2604,7 @@ def _(fixture: Fixture) -> None:
     fixture.add_item(
         "R2",
         state="in-progress",
-        extra='worktree: ".automata/worktrees/R2"\nbranch: "automata/dev-R2"\n',
+        extra='worktree: ".replen/worktrees/R2"\nbranch: "replen/dev-R2"\n',
     )
     payload = json.loads(fixture.ok("plan", "--lanes-read", "--json").stdout)
     assert payload["effort"] == "low", payload
@@ -2615,7 +2615,7 @@ def _(fixture: Fixture) -> None:
         "R3",
         state="in-progress",
         effort="high",
-        extra='worktree: ".automata/worktrees/R3"\nbranch: "automata/dev-R3"\n',
+        extra='worktree: ".replen/worktrees/R3"\nbranch: "replen/dev-R3"\n',
     )
     payload = json.loads(fixture.ok("plan", "--lanes-read", "--json").stdout)
     assert payload["effort"] is None, payload
@@ -2633,7 +2633,7 @@ def _(fixture: Fixture) -> None:
     fixture.add_item(
         "R1",
         state="in-progress",
-        extra='worktree: ".automata/worktrees/R1"\nbranch: "automata/dev-R1"\n',
+        extra='worktree: ".replen/worktrees/R1"\nbranch: "replen/dev-R1"\n',
     )
     fixture.add_item("C")
     fixture.add_item("D")
@@ -2645,7 +2645,7 @@ def _(fixture: Fixture) -> None:
         "E1s",
         state="in-progress",
         parent="E1",
-        extra='worktree: ".automata/worktrees/E1s"\nbranch: "automata/dev-E1s"\n',
+        extra='worktree: ".replen/worktrees/E1s"\nbranch: "replen/dev-E1s"\n',
     )
     fixture.add_item("E1", kind="epic", state="in-progress")
     fixture.add_item("E2s", state="open", parent="E2")
@@ -2655,7 +2655,7 @@ def _(fixture: Fixture) -> None:
         "A2",
         kind="audit",
         state="in-progress",
-        extra='worktree: ".automata/worktrees/A2"\nbranch: "automata/dev-A2"\n',
+        extra='worktree: ".replen/worktrees/A2"\nbranch: "replen/dev-A2"\n',
     )
     fixture.CORES = "16"
     fixture.LOAD = "0"
@@ -2813,7 +2813,7 @@ def _(fixture: Fixture) -> None:
     # The integration branch exists, so a hidden `start` in `next` would
     # succeed and write: without it the mutation would fail before the write,
     # and the digest would never be the thing that caught it.
-    fixture.git("branch", "automata/dev")
+    fixture.git("branch", "replen/dev")
     # Warm the interpreter's bytecode cache first: a `__pycache__` created by
     # the *first* import belongs to the interpreter, not to the command, and
     # the digest must not mistake it for a write.
@@ -2903,7 +2903,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     fixture.ok("reconcile", "A")
     text = fixture.read_item("A")
@@ -2928,7 +2928,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit")
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
     fixture.ok("report", "C", "--commit", landed)
     proc = fixture.refuses("BOARD_KIND_HAS_NO_MERGE", "reconcile", "C")
     assert "lands no code" in proc.stderr, proc.stderr
@@ -2963,7 +2963,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     lane = fixture.worktree("A")
     (lane / "src" / "a" / "one.txt").write_text("unlanded edit\n", encoding="utf-8")
@@ -2971,11 +2971,11 @@ def _(fixture: Fixture) -> None:
     proc = fixture.refuses("BOARD_WORKTREE_NOT_REMOVED", "reconcile", "A")
     assert str(lane) in proc.stderr, proc.stderr
     assert "worktree remove" in proc.stderr, proc.stderr
-    assert "automata/dev-A" in proc.stderr, proc.stderr
+    assert "replen/dev-A" in proc.stderr, proc.stderr
     assert (lane / "src" / "a" / "one.txt").exists(), (
         "the refusal must leave the worktree for the coordinator to inspect"
     )
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
     assert fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD") == before_dev
     row = fixture.read_item("A")
     assert "state: closed" in row, row
@@ -3005,20 +3005,20 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     # Git refuses to check one branch out twice, so free it from the lane and
     # park it in a second worktree; reconcile then finds no worktree to remove
     # and only the branch delete can fail.
     fixture.git("worktree", "remove", worktree_rel("A"))
     hold = fixture.worktree("hold")
-    fixture.git("worktree", "add", "-q", str(hold), "automata/dev-A")
+    fixture.git("worktree", "add", "-q", str(hold), "replen/dev-A")
     before_dev = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     proc = fixture.refuses("BOARD_BRANCH_NOT_DELETED", "reconcile", "A")
-    assert "automata/dev-A" in proc.stderr, proc.stderr
+    assert "replen/dev-A" in proc.stderr, proc.stderr
     assert "delete the branch by hand" in proc.stderr, proc.stderr
     assert hold.exists(), "the refusal must leave the branch's worktree alone"
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
     assert fixture.git("-C", str(hold), "rev-parse", "HEAD") == sha
     assert fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD") == before_dev
     row = fixture.read_item("A")
@@ -3080,9 +3080,7 @@ def _(fixture: Fixture) -> None:
     text = fixture.read_item("A")
     assert "state: in-progress" in text, text
     assert f"worktree: {worktree_rel('A')}" in text, text
-    assert (
-        fixture.git("rev-parse", "--abbrev-ref", "automata/dev-A") == "automata/dev-A"
-    )
+    assert fixture.git("rev-parse", "--abbrev-ref", "replen/dev-A") == "replen/dev-A"
 
 
 @test("start refuses an item whose dependency is open")
@@ -3137,7 +3135,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     fixture = lane_fixture(fixture)
     fixture.ok("start", "A")
-    # A commit on main, not on automata/dev-A. Reporting it would freeze the reviewer
+    # A commit on main, not on replen/dev-A. Reporting it would freeze the reviewer
     # on work the item never produced.
     (fixture.root / "elsewhere.txt").write_text("x\n", encoding="utf-8")
     fixture.git("add", "-A")
@@ -3216,7 +3214,7 @@ def _(fixture: Fixture) -> None:
     assert "state: in-progress" in text, text
     assert "blocked_by:" not in text, text
     assert f"worktree: {worktree_rel('A')}" in text, text
-    assert "branch: automata/dev-A" in text, text
+    assert "branch: replen/dev-A" in text, text
     # The same lane continues, so every fact about the slice survives with it:
     # the start time is not reset, the reported commit is still the frozen one,
     # the elapsed warning the blocked report recorded is still there, and the
@@ -3243,7 +3241,7 @@ def _(fixture: Fixture) -> None:
     `ai/dev-<ID>`, and that field is the only name that puts the adoption on
     the lane they are already running in. The row is written before the lane
     exists, as a blocked report leaves it, and the adoption must read the
-    branch from the row rather than derive `automata/dev-A` from the prefix.
+    branch from the row rather than derive `replen/dev-A` from the prefix.
     """
     fixture = lane_fixture(fixture)
     fixture.add_item(
@@ -3251,7 +3249,7 @@ def _(fixture: Fixture) -> None:
         state="in-progress",
         extra=f"worktree: {worktree_rel('A')}\nbranch: ai/dev-A\n",
     )
-    fixture.git("branch", "ai/dev-A", "automata/dev")
+    fixture.git("branch", "ai/dev-A", "replen/dev")
     fixture.git("worktree", "add", "-q", worktree_rel("A"), "ai/dev-A")
     sha = fixture.commit_in(worktree_rel("A"), "one.txt", "feat: one")
     fixture.ok("report", "A", "--commit", sha)
@@ -3267,7 +3265,7 @@ def _(fixture: Fixture) -> None:
     text = fixture.read_item("A")
     assert "state: in-progress" in text, text
     assert "branch: ai/dev-A" in text, text
-    assert "branch: automata/dev-A" not in text, text
+    assert "branch: replen/dev-A" not in text, text
     fixture.ok("validate")
 
 
@@ -3318,7 +3316,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a branch may be hundreds behind, yet must still share the line.
 
-    A branch that was cut outside `automata/dev` carries commits the item never
+    A branch that was cut outside `replen/dev` carries commits the item never
     made; adopting it would freeze and land someone else's history under this
     item's name. The fixture rebuilds the item's own branch as an orphan so
     the branch name check passes and only the ancestry check can refuse it.
@@ -3327,9 +3325,9 @@ def _(fixture: Fixture) -> None:
     fixture.ok("start", "A")
     fixture.ok("report", "A", "--blocked", "a decision is pending")
     fixture.git("worktree", "remove", worktree_rel("A"))
-    fixture.git("branch", "-D", "automata/dev-A")
-    fixture.git("worktree", "add", "-q", "--detach", worktree_rel("A"), "automata/dev")
-    fixture.git("-C", worktree_rel("A"), "checkout", "-q", "--orphan", "automata/dev-A")
+    fixture.git("branch", "-D", "replen/dev-A")
+    fixture.git("worktree", "add", "-q", "--detach", worktree_rel("A"), "replen/dev")
+    fixture.git("-C", worktree_rel("A"), "checkout", "-q", "--orphan", "replen/dev-A")
     fixture.git(
         "-C",
         worktree_rel("A"),
@@ -3342,20 +3340,20 @@ def _(fixture: Fixture) -> None:
     proc = fixture.refuses(
         "BOARD_WORKTREE_NOT_ON_INTEGRATION", "start", "A", "--unblock"
     )
-    assert "does not descend from automata/dev" in proc.stderr, proc.stderr
+    assert "does not descend from replen/dev" in proc.stderr, proc.stderr
     assert "state: open" in fixture.read_item("A")
 
 
 @test("adoption accepts a lane branch that is behind the integration branch")
 def _(fixture: Fixture) -> None:
-    """H8.42's lane is hundreds of commits behind `automata/dev` and is still its own.
+    """H8.42's lane is hundreds of commits behind `replen/dev` and is still its own.
 
     A lane cut from the integration branch does not stop being built on it
     when the branch moves on: it shares history and can be rebased or merged.
-    `merge-base --is-ancestor automata/dev <branch>` would call that lane "not
+    `merge-base --is-ancestor replen/dev <branch>` would call that lane "not
     descended" and refuse the very lane adoption exists to rescue, so the test
     is that the two branches share a commit at all. The fixture advances
-    `automata/dev` after the lane was cut, which is the shape an orphan branch
+    `replen/dev` after the lane was cut, which is the shape an orphan branch
     cannot produce: an orphan shares no commit, so both questions agree on it.
     """
     fixture = lane_fixture(fixture)
@@ -3368,7 +3366,7 @@ def _(fixture: Fixture) -> None:
     assert "adopted A" in proc.stdout, proc.stdout
     text = fixture.read_item("A")
     assert "state: in-progress" in text, text
-    assert "branch: automata/dev-A" in text, text
+    assert "branch: replen/dev-A" in text, text
     fixture.ok("validate")
 
 
@@ -3378,7 +3376,7 @@ def _(fixture: Fixture) -> None:
     fixture = lane_fixture(fixture)
     fixture.add_item(
         "C",
-        extra=f"worktree: {worktree_rel('C')}\nbranch: automata/dev-C\n",
+        extra=f"worktree: {worktree_rel('C')}\nbranch: replen/dev-C\n",
     )
     assert not fixture.worktree("C").exists()
     proc = fixture.ok("start", "C")
@@ -3386,9 +3384,7 @@ def _(fixture: Fixture) -> None:
     assert fixture.worktree("C").is_dir()
     text = fixture.read_item("C")
     assert "state: in-progress" in text, text
-    assert (
-        fixture.git("rev-parse", "--abbrev-ref", "automata/dev-C") == "automata/dev-C"
-    )
+    assert fixture.git("rev-parse", "--abbrev-ref", "replen/dev-C") == "replen/dev-C"
 
 
 @test("start still refuses an in-progress item whose worktree exists")
@@ -3653,7 +3649,7 @@ def _(fixture: Fixture) -> None:
     assert "outcome: done" in text, text
     assert "verdict" not in text, text
     assert not (fixture.worktree("A")).exists()
-    branches = fixture.git("branch", "--list", "automata/dev-A")
+    branches = fixture.git("branch", "--list", "replen/dev-A")
     assert branches == "", f"lane branch survived the merge: {branches}"
     fixture.ok("validate")
     fixture.ok("doctor")
@@ -3749,7 +3745,7 @@ def _(fixture: Fixture) -> None:
     hook that read `MERGE_MSG` or the stale `COMMIT_EDITMSG` fails this test.
 
     The guard is scoped to the coordinator worktree: a lane's documented sync
-    `git merge -m "chore(lane): bring automata/dev into <ID>" automata/dev` stages a merge
+    `git merge -m "chore(lane): bring replen/dev into <ID>" replen/dev` stages a merge
     too and must commit. The lane cannot land an item row, and a `SPEC.md` the
     item's scope names is the one board document a lane may land, so the hazard
     is the coordinator's alone.
@@ -3797,16 +3793,16 @@ def _(fixture: Fixture) -> None:
 
     # Install before the worktrees exist, as a scratch clone's main worktree
     # installs: the shared hooks dir then serves the lane and the coordinator.
-    fixture.git("branch", "automata/dev")
-    fixture.git("worktree", "add", "-q", worktree_rel("coord"), "automata/dev")
+    fixture.git("branch", "replen/dev")
+    fixture.git("worktree", "add", "-q", worktree_rel("coord"), "replen/dev")
     fixture.git(
         "worktree",
         "add",
         "-q",
         worktree_rel("lane"),
         "-b",
-        "automata/dev-lane",
-        "automata/dev",
+        "replen/dev-lane",
+        "replen/dev",
     )
     coord = fixture.worktree("coord")
     lane = fixture.worktree("lane")
@@ -3823,9 +3819,9 @@ def _(fixture: Fixture) -> None:
         "-C", worktree_rel("coord"), "commit", "-qm", "chore: coordinator moves"
     )
 
-    lane_subject = "chore(lane): bring automata/dev into H8.99"
+    lane_subject = "chore(lane): bring replen/dev into H8.99"
     synced = subprocess.run(
-        ["git", "merge", "-m", lane_subject, "automata/dev"],
+        ["git", "merge", "-m", lane_subject, "replen/dev"],
         cwd=lane,
         capture_output=True,
         text=True,
@@ -3856,7 +3852,7 @@ def _(fixture: Fixture) -> None:
         "merge",
         "--no-ff",
         "--no-commit",
-        "automata/dev-lane",
+        "replen/dev-lane",
     )
     merge_head = coord_git / "MERGE_HEAD"
     assert merge_head.exists(), "the coordinator merge was not staged"
@@ -3897,7 +3893,7 @@ def _(fixture: Fixture) -> None:
     assert merge_head.exists(), "the refusal removed MERGE_HEAD"
 
     # `git merge --continue` seeds the message from MERGE_MSG, whose generated
-    # subject is "Merge branch 'automata/dev-lane'"; the guard must refuse it too.
+    # subject is "Merge branch 'replen/dev-lane'"; the guard must refuse it too.
     continued = subprocess.run(
         ["git", "merge", "--continue"],
         cwd=coord,
@@ -3991,7 +3987,7 @@ def _(fixture: Fixture) -> None:
         kind="implement",
         parent="E",
         state="in-progress",
-        extra="worktree: .automata/worktrees/C\nbranch: automata/dev-C\n",
+        extra="worktree: .replen/worktrees/C\nbranch: replen/dev-C\n",
     )
 
     epic = fixture.todo / "E.md"
@@ -4091,7 +4087,7 @@ def _(fixture: Fixture) -> None:
         kind="implement",
         parent="E",
         state="in-progress",
-        extra="worktree: .automata/worktrees/C\nbranch: automata/dev-C\n",
+        extra="worktree: .replen/worktrees/C\nbranch: replen/dev-C\n",
     )
 
     fixture.ok("report", "C", "--blocked", "waiting on the design")
@@ -4184,7 +4180,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a rename is a deletion and an addition, and both must land.
 
-    `git status --porcelain` prints `RM .automata/todo/E.md -> .automata/todo/E2.md`. A
+    `git status --porcelain` prints `RM .replen/todo/E.md -> .replen/todo/E2.md`. A
     transition that named only the destination staged the addition and left
     the deletion out of its path-limited commit, so the extracted tree held
     E.md (still open, now childless) beside E2.md (in-progress): `validate`
@@ -4242,7 +4238,7 @@ def _(fixture: Fixture) -> None:
     """Assert the parsed set directly, so the seam has its own probe.
 
     `git status --porcelain` prints a staged rename as one line,
-    `R  .automata/todo/E.md -> .automata/todo/E2.md`, and `dirty_board_rows` is where that
+    `R  .replen/todo/E.md -> .replen/todo/E2.md`, and `dirty_board_rows` is where that
     line becomes the paths the transition commits. Reading only the destination
     left the source's deletion out of the path-limited commit, so the extracted
     tree held the old row beside the new one. The transition test proves the
@@ -4288,7 +4284,7 @@ def _(fixture: Fixture) -> None:
 
     fixture.worktree("coord")
     branch = fixture.git("-C", worktree_rel("coord"), "symbolic-ref", "HEAD")
-    assert branch == "refs/heads/automata/dev", branch
+    assert branch == "refs/heads/replen/dev", branch
     broken = "0" * 40 + "\n"
     ref = fixture.root / ".git" / branch
     ref.write_text(broken, encoding="utf-8")
@@ -4435,9 +4431,9 @@ def _(fixture: Fixture) -> None:
     sha = fixture.commit_in(worktree_rel("A"), "one.txt", "feat: one")
     fixture.ok("report", "A", "--commit", sha)
     fixture.worktree("coord")
-    # A real staged merge: A's branch has a commit automata/dev does not.
+    # A real staged merge: A's branch has a commit replen/dev does not.
     fixture.git(
-        "-C", worktree_rel("coord"), "merge", "--no-ff", "--no-commit", "automata/dev-A"
+        "-C", worktree_rel("coord"), "merge", "--no-ff", "--no-commit", "replen/dev-A"
     )
     assert (fixture.root / ".git" / "worktrees" / "coord" / "MERGE_HEAD").is_file(), (
         "the fixture did not stage a merge"
@@ -4566,7 +4562,7 @@ def _(fixture: Fixture) -> None:
     fixture.ok("review", "A", "--verdict", "pass", "--reviewer", "ses_test")
     proc = fixture.refuses("BOARD_LANE_TOUCHED_BOARD", "merge", "A")
     assert "A.md" in proc.stderr, proc.stderr
-    assert "take automata/dev's side" in proc.stderr, proc.stderr
+    assert "take replen/dev's side" in proc.stderr, proc.stderr
 
 
 @test("merge refuses a lane that edited another item's file")
@@ -4595,7 +4591,7 @@ def _(fixture: Fixture) -> None:
     fixture.ok("review", "A", "--verdict", "pass", "--reviewer", "ses_test")
     proc = fixture.refuses("BOARD_LANE_TOUCHED_BOARD", "merge", "A")
     assert "B.md" in proc.stderr, proc.stderr
-    assert "take automata/dev's side" in proc.stderr, proc.stderr
+    assert "take replen/dev's side" in proc.stderr, proc.stderr
 
 
 @test("merge allows a scoped SPEC.md change")
@@ -4723,7 +4719,7 @@ def _(fixture: Fixture) -> None:
     coordinator owns every row; a full-tree list of board paths in an item's
     scope is a record of what was intended, not authority to write a row. So the
     refusal is on the row, whatever the scope says, and the hint names the
-    resolution: take automata/dev's side.
+    resolution: take replen/dev's side.
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", scope=["src/c/**", "src/c/*.txt", f"{board_rel()}/*.md"])
@@ -4743,7 +4739,7 @@ def _(fixture: Fixture) -> None:
     before = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     proc = fixture.refuses("BOARD_LANE_TOUCHED_BOARD", "merge", "C")
     assert "B.md" in proc.stderr, proc.stderr
-    assert "take automata/dev's side" in proc.stderr, proc.stderr
+    assert "take replen/dev's side" in proc.stderr, proc.stderr
     # The refusal happens before the merge stages anything: the coordinator's
     # tree has no merge commit, and the item is still in review.
     after = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
@@ -4755,7 +4751,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove the widened allowance is on documents, not on rows.
 
-    A scope that names `.automata/todo/**` broadly still cannot move another item's
+    A scope that names `.replen/todo/**` broadly still cannot move another item's
     row: H8.999 is the coordinator's to write, and the scope is a filter on the
     lane's work, not authority over the board. The row is refused by name so the
     implementer is told which path the board would not take.
@@ -4778,7 +4774,7 @@ def _(fixture: Fixture) -> None:
     before = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     proc = fixture.refuses("BOARD_LANE_TOUCHED_BOARD", "merge", "C")
     assert "H8.999.md" in proc.stderr, proc.stderr
-    assert "take automata/dev's side" in proc.stderr, proc.stderr
+    assert "take replen/dev's side" in proc.stderr, proc.stderr
     after = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     assert before == after, f"the refused merge created a commit: {before} -> {after}"
     assert "state: in-review" in fixture.read_item("C")
@@ -5038,7 +5034,7 @@ def _(fixture: Fixture) -> None:
 
 @test("merge closes a lane whose commit landed behind the board's back")
 def _(fixture: Fixture) -> None:
-    """Prove a board that says in-review about work already on automata/dev is repaired.
+    """Prove a board that says in-review about work already on replen/dev is repaired.
 
     This is the state a failed abort used to leave behind: the merge committed,
     the item stayed in review, and every later merge said "already up to date"
@@ -5061,26 +5057,26 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     landing = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     proc = fixture.ok("merge", "A")
-    assert "already on automata/dev" in proc.stdout, proc.stdout
+    assert "already on replen/dev" in proc.stdout, proc.stdout
     text = fixture.read_item("A")
     assert "state: closed" in text, text
     assert "outcome: done" in text, text
     assert f"commit: {sha}" in text, text
     assert f"merge_commit: {landing}" in text, text
     assert landing != sha, "the row records the merge, not the reviewed sha"
-    assert fixture.git("branch", "--list", "automata/dev-A") == ""
+    assert fixture.git("branch", "--list", "replen/dev-A") == ""
 
 
-@test("merge closes a board item whose commit is already on automata/dev")
+@test("merge closes a board item whose commit is already on replen/dev")
 def _(fixture: Fixture) -> None:
-    """H8.64a: coordinator work is committed on automata/dev, not merged into it.
+    """H8.64a: coordinator work is committed on replen/dev, not merged into it.
 
     Its whole deliverable is the board tree, which no lane may land, and its commit
-    is on automata/dev's own line with no merge commit that carries it. `close
+    is on replen/dev's own line with no merge commit that carries it. `close
     --outcome done` refuses a kind that takes a lane, so before this rule the
     row had no command that could close it. The landing is the commit itself,
     the way `bootstrap` records the commit that created the repository, and the
@@ -5097,25 +5093,25 @@ def _(fixture: Fixture) -> None:
     fixture.git("-C", worktree_rel("A"), "add", "-A")
     fixture.git("-C", worktree_rel("A"), "commit", "-qm", "docs(board): copy a row")
     sha = fixture.git("-C", worktree_rel("A"), "rev-parse", "HEAD")
-    # The coordinator lands the board commit on automata/dev itself: a fast-forward,
+    # The coordinator lands the board commit on replen/dev itself: a fast-forward,
     # no merge commit. This is H8.64a's shape.
-    fixture.git("-C", worktree_rel("coord"), "merge", "--ff-only", "automata/dev-A")
+    fixture.git("-C", worktree_rel("coord"), "merge", "--ff-only", "replen/dev-A")
     fixture.ok("report", "A", "--commit", sha)
     fixture.ok("review", "A", "--verdict", "pass", "--reviewer", "ses_test")
     proc = fixture.ok("merge", "A")
-    assert "already on automata/dev" in proc.stdout, proc.stdout
+    assert "already on replen/dev" in proc.stdout, proc.stdout
     text = coord_row(fixture, "A")
     assert "state: closed" in text, text
     assert "outcome: done" in text, text
     assert f"commit: {sha}" in text, text
     assert f"merge_commit: {sha}" in text, text
     assert not (fixture.worktree("A")).exists()
-    assert fixture.git("branch", "--list", "automata/dev-A") == ""
+    assert fixture.git("branch", "--list", "replen/dev-A") == ""
 
 
 @test("the already-landed close refuses a lane that moved past its reviewed commit")
 def _(fixture: Fixture) -> None:
-    """Prove a reviewed commit on automata/dev with unreported commits after it.
+    """Prove a reviewed commit on replen/dev with unreported commits after it.
 
     The extra commits were never reported or reviewed, and closing would strand
     them while the branch deletion then failed. The refusal runs before the row
@@ -5128,8 +5124,8 @@ def _(fixture: Fixture) -> None:
     fixture.ok("review", "A", "--verdict", "pass", "--reviewer", "ses_test")
     # The lane moves after its report; this commit is on no board row.
     fixture.commit_in(worktree_rel("A"), "two.txt", "feat: two")
-    # The reviewed commit lands on automata/dev by itself, so what is missing from
-    # automata/dev is exactly the unreported tail of the branch.
+    # The reviewed commit lands on replen/dev by itself, so what is missing from
+    # replen/dev is exactly the unreported tail of the branch.
     fixture.git(
         "-C",
         worktree_rel("coord"),
@@ -5142,14 +5138,14 @@ def _(fixture: Fixture) -> None:
     before_row = fixture.read_item("A")
     before_head = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     proc = fixture.refuses("BOARD_LANE_AHEAD_OF_BOARD", "merge", "A")
-    assert "automata/dev-A" in proc.stderr, proc.stderr
+    assert "replen/dev-A" in proc.stderr, proc.stderr
     assert fixture.read_item("A") == before_row, "the refused close moved the row"
     after_head = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     assert before_head == after_head, (
         f"the refused close moved HEAD: {before_head} -> {after_head}"
     )
     assert (fixture.worktree("A")).exists()
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
 
 
 @test("the already-landed close refuses a row with no reviewed commit")
@@ -5166,7 +5162,7 @@ def _(fixture: Fixture) -> None:
         state="in-review",
         extra="verdict: pass\nreviewer: ses_test\n",
     )
-    fixture.git("branch", "automata/dev-A", "automata/dev")
+    fixture.git("branch", "replen/dev-A", "replen/dev")
     before_row = fixture.read_item("A")
     before_head = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
     proc = fixture.refuses("BOARD_ALREADY_MERGED", "merge", "A")
@@ -5180,7 +5176,7 @@ def _(fixture: Fixture) -> None:
 
 @test("the already-landed close refuses a commit no merge carried")
 def _(fixture: Fixture) -> None:
-    """Prove the reviewed commit is inside automata/dev through a branch that moved past it.
+    """Prove the reviewed commit is inside replen/dev through a branch that moved past it.
 
     `_landed_head` records the merge whose second parent is the reviewed commit.
     A lane that moved after its report and was merged whole leaves no such
@@ -5200,7 +5196,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land the lane",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     before_row = fixture.read_item("A")
     before_head = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
@@ -5216,9 +5212,9 @@ def _(fixture: Fixture) -> None:
 
 @test("the already-landed close refuses on a red gate")
 def _(fixture: Fixture) -> None:
-    """Prove a close without a merge is still a close: the gate runs on automata/dev.
+    """Prove a close without a merge is still a close: the gate runs on replen/dev.
 
-    The reviewed commit is already on automata/dev, so there is nothing to stage and
+    The reviewed commit is already on replen/dev, so there is nothing to stage and
     nothing to abort; a red gate leaves the row in review for the tree to be
     fixed, exactly as it does on the merge path.
     """
@@ -5234,7 +5230,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     before_row = fixture.read_item("A")
     before_head = fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD")
@@ -5246,7 +5242,7 @@ def _(fixture: Fixture) -> None:
         f"a red gate moved HEAD: {before_head} -> {after_head}"
     )
     assert (fixture.worktree("A")).exists()
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
 
 
 @test("a close removes the worktree even when the lane left derived files")
@@ -5261,7 +5257,7 @@ def _(fixture: Fixture) -> None:
 
     The rule now distinguishes what the file is. Derived state - an untracked
     scratch file, an ignored build cache - is discarded, because the commit this
-    landing recorded is already on `automata/dev`. This test is the control for that:
+    landing recorded is already on `replen/dev`. This test is the control for that:
     without the forced attempt it refuses and the worktree survives.
     """
     # A clean lane: the worktree and branch go, and the close says both did.
@@ -5277,12 +5273,12 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     proc = fixture.ok("merge", "A")
     assert "worktree and branch removed" in proc.stdout, proc.stdout
     assert not (fixture.worktree("A")).exists()
-    assert fixture.git("branch", "--list", "automata/dev-A") == ""
+    assert fixture.git("branch", "--list", "replen/dev-A") == ""
 
     # A lane that left derived state behind: an untracked file and a build
     # cache. `git worktree remove` refuses both, and the close must not leave
@@ -5298,7 +5294,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land B",
-        "automata/dev-B",
+        "replen/dev-B",
     )
     lane = fixture.worktree("B")
     (lane / "scratch.txt").write_text("uncommitted\n", encoding="utf-8")
@@ -5307,7 +5303,7 @@ def _(fixture: Fixture) -> None:
     proc = fixture.ok("merge", "B")
     assert "worktree and branch removed" in proc.stdout, proc.stdout
     assert not lane.exists(), "the lane survived its own derived files"
-    assert fixture.git("branch", "--list", "automata/dev-B") == ""
+    assert fixture.git("branch", "--list", "replen/dev-B") == ""
     row = fixture.read_item("B")
     assert "state: closed" in row, row
     assert "outcome: done" in row, row
@@ -5337,7 +5333,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     lane = fixture.worktree("A")
     landed_file = lane / "src" / "a" / "one.txt"
@@ -5347,7 +5343,7 @@ def _(fixture: Fixture) -> None:
     proc = fixture.refuses("BOARD_WORKTREE_NOT_REMOVED", "merge", "A")
     assert str(lane) in proc.stderr, proc.stderr
     assert "worktree remove" in proc.stderr, proc.stderr
-    assert "automata/dev-A" in proc.stderr, proc.stderr
+    assert "replen/dev-A" in proc.stderr, proc.stderr
     assert landed_file.exists(), (
         "the refusal must leave the unreviewed edit for the coordinator"
     )
@@ -5355,7 +5351,7 @@ def _(fixture: Fixture) -> None:
     assert not (lane / "target").exists(), (
         "the refusal must still reclaim the build cache it may not delete"
     )
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
     # The landing was recorded before the cleanup ran: the row says closed and
     # the refusal is about the leftover, not about the merge.
     row = fixture.read_item("A")
@@ -5466,7 +5462,7 @@ def _(fixture: Fixture) -> None:
     assert str(lane) not in fixture.git("worktree", "list", "--porcelain"), (
         "the stale registration survived the retirement"
     )
-    assert fixture.git("branch", "--list", "automata/dev-A") == ""
+    assert fixture.git("branch", "--list", "replen/dev-A") == ""
     assert "state: closed" in fixture.read_item("A")
 
 
@@ -5477,7 +5473,7 @@ def _(fixture: Fixture) -> None:
     `git worktree remove` refuses a worktree holding ignored files, so before the
     forced attempt every lane that had ever been built kept its worktree and its
     branch. Nothing in a build cache was reviewed or landed, and the reviewed
-    commit is on `automata/dev` by the time this runs.
+    commit is on `replen/dev` by the time this runs.
     """
     fixture = lane_fixture(fixture)
     fixture.ok("start", "A")
@@ -5497,7 +5493,7 @@ def _(fixture: Fixture) -> None:
     proc = fixture.ok("merge", "A")
     assert "worktree and branch removed" in proc.stdout, proc.stdout
     assert not lane.exists(), "a lane holding only its cache must still be retired"
-    assert fixture.git("branch", "--list", "automata/dev-A") == ""
+    assert fixture.git("branch", "--list", "replen/dev-A") == ""
     fixture.ok("validate")
     fixture.ok("doctor")
 
@@ -5540,24 +5536,24 @@ def _(fixture: Fixture) -> None:
     )
 
     # A branch that is not there at all: nothing left to collide with.
-    assert _retire_lane_branch(item, coord, "automata/dev-never-existed") is True
+    assert _retire_lane_branch(item, coord, "replen/dev-never-existed") is True
 
-    # A branch carrying a commit that is not on automata/dev: `-d` refuses it, and the
+    # A branch carrying a commit that is not on replen/dev: `-d` refuses it, and the
     # refusal is the guard against deleting work nobody landed.
     coord_rel = worktree_rel("coord")
-    fixture.git("-C", coord_rel, "checkout", "-q", "-b", "automata/dev-unmerged")
+    fixture.git("-C", coord_rel, "checkout", "-q", "-b", "replen/dev-unmerged")
     (fixture.root / coord_rel / "unmerged.txt").write_text("work\n", encoding="utf-8")
     fixture.git("-C", coord_rel, "add", "unmerged.txt")
     fixture.git("-C", coord_rel, "commit", "-qm", "feat: unlanded work")
-    fixture.git("-C", coord_rel, "checkout", "-q", "automata/dev")
+    fixture.git("-C", coord_rel, "checkout", "-q", "replen/dev")
     try:
-        _retire_lane_branch(item, coord, "automata/dev-unmerged")
+        _retire_lane_branch(item, coord, "replen/dev-unmerged")
     except BoardError as error:
         assert error.code == "BOARD_BRANCH_NOT_DELETED", error.code
-        assert "automata/dev-unmerged" in str(error), error
+        assert "replen/dev-unmerged" in str(error), error
     else:
         raise AssertionError("an unmerged branch must be refused, not deleted")
-    assert fixture.git("branch", "--list", "automata/dev-unmerged").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-unmerged").strip() != ""
 
 
 @test("a conflicted landing is recorded, briefed and resolved")
@@ -5679,8 +5675,8 @@ def _(fixture: Fixture) -> None:
     assert fixture.git("merge-base", "--is-ancestor", b_sha, merge_sha) == ""
     assert not (fixture.worktree("B")).exists()
     assert not (fixture.worktree("resolve-B")).exists()
-    assert fixture.git("branch", "--list", "automata/dev-B") == ""
-    assert fixture.git("branch", "--list", "automata/resolve-B") == ""
+    assert fixture.git("branch", "--list", "replen/dev-B") == ""
+    assert fixture.git("branch", "--list", "replen/resolve-B") == ""
     fixture.ok("validate")
     fixture.ok("doctor")
 
@@ -5878,7 +5874,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """One conflict record, one resolver, one reviewed resolution, two entries.
 
-    The board's `merge` and `automata-merge`'s lander both start a landing. A6.14
+    The board's `merge` and `replen-merge`'s lander both start a landing. A6.14
     taught the board to record the conflict and reproduce it in the resolver's
     worktree; the lander used to hand off with the coordinator worktree
     mid-merge. Both entries run here over the exact same repository, so the
@@ -5982,8 +5978,8 @@ def _(fixture: Fixture) -> None:
     assert fixture.git("merge-base", "--is-ancestor", b_sha, merge_sha) == ""
     assert not (fixture.worktree("B")).exists()
     assert not resolve.exists()
-    assert fixture.git("branch", "--list", "automata/dev-B") == ""
-    assert fixture.git("branch", "--list", "automata/resolve-B") == ""
+    assert fixture.git("branch", "--list", "replen/dev-B") == ""
+    assert fixture.git("branch", "--list", "replen/resolve-B") == ""
     fixture.ok("validate")
     fixture.ok("doctor")
 
@@ -6006,7 +6002,7 @@ def _(fixture: Fixture) -> None:
             "--no-ff",
             "-m",
             "feat(merge): land B without the abort",
-            "automata/dev-B",
+            "replen/dev-B",
         ],
         cwd=coord,
         capture_output=True,
@@ -6183,7 +6179,7 @@ def _(fixture: Fixture) -> None:
 
     # And the landing did not happen: the lane and its branch are still there.
     assert (fixture.worktree("A")).exists()
-    assert fixture.git("branch", "--list", "automata/dev-A") != ""
+    assert fixture.git("branch", "--list", "replen/dev-A") != ""
     fixture.ok("validate")
     fixture.ok("doctor")
 
@@ -6192,7 +6188,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a clean landing whose report cannot be written is exit 2, not 0.
 
-    `LANDED` is the one branch where the lander has already moved `automata/dev`:
+    `LANDED` is the one branch where the lander has already moved `replen/dev`:
     the merge commit exists before stdout is written, so a failed write cannot
     undo it. The failure must still be exit 2 - the board reads 0 as a
     detection and 1 as a refusal - and it must leave a clean coordinator.
@@ -6330,11 +6326,11 @@ def _(fixture: Fixture) -> None:
     )
 
     resolve = resolver_worktree(fixture, "B")
-    # `git show automata/dev:<path>` is the integration side written whole, without a
+    # `git show replen/dev:<path>` is the integration side written whole, without a
     # command that touches another path's index.
     integration_side = {
         path: subprocess.run(
-            ["git", "show", f"automata/dev:{path}"],
+            ["git", "show", f"replen/dev:{path}"],
             cwd=resolve,
             capture_output=True,
             text=True,
@@ -6447,7 +6443,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Pin the negative: `--ours` is not a resolution.
 
-    Every differing path resolving to automata/dev's blob means the lane's work was
+    Every differing path resolving to replen/dev's blob means the lane's work was
     silently deleted. The board refuses it because the other side is
     unaccounted for, and the refusal happens before the merge commit exists.
     """
@@ -6455,10 +6451,10 @@ def _(fixture: Fixture) -> None:
     fixture.refuses("BOARD_MERGE_CONFLICT", "merge", "B")
 
     resolve = resolver_worktree(fixture, "B")
-    # `git show automata/dev:<path>` is the same tree `git checkout --ours` produces,
+    # `git show replen/dev:<path>` is the same tree `git checkout --ours` produces,
     # written without a command that touches the index of another path.
     ours_census = subprocess.run(
-        ["git", "show", "automata/dev:scripts/scaffold.py"],
+        ["git", "show", "replen/dev:scripts/scaffold.py"],
         cwd=resolve,
         capture_output=True,
         text=True,
@@ -6466,7 +6462,7 @@ def _(fixture: Fixture) -> None:
         env=fixture_env(),
     ).stdout
     ours_generated = subprocess.run(
-        ["git", "show", "automata/dev:generated.txt"],
+        ["git", "show", "replen/dev:generated.txt"],
         cwd=resolve,
         capture_output=True,
         text=True,
@@ -6561,22 +6557,22 @@ def _(fixture: Fixture) -> None:
     assert "merge_attempt" in fixture.read_item("B")
 
 
-@test("a resolution cut from automata/dev is refused as not containing the conflict")
+@test("a resolution cut from replen/dev is refused as not containing the conflict")
 def _(fixture: Fixture) -> None:
     """Prove the resolution has to be built on the reviewed work, not beside it.
 
-    A branch cut from automata/dev contains the other side but not the lane's commit,
+    A branch cut from replen/dev contains the other side but not the lane's commit,
     so accepting it would land a tree that never had the work the verdict names.
     Both `review --commit` and `merge` refuse it.
     """
     fixture, _a_sha, b_sha = conflicted_pair(fixture)
     fixture.refuses("BOARD_MERGE_CONFLICT", "merge", "B")
     bad = fixture.worktree("bad-B")
-    fixture.git("worktree", "add", "-q", "-b", "ai/bad-B", str(bad), "automata/dev")
+    fixture.git("worktree", "add", "-q", "-b", "ai/bad-B", str(bad), "replen/dev")
     (bad / "one.txt").write_text("not a resolution\n", encoding="utf-8")
     fixture.git("-C", worktree_rel("bad-B"), "add", "-A")
     fixture.git(
-        "-C", worktree_rel("bad-B"), "commit", "-qm", "fix: start from automata/dev"
+        "-C", worktree_rel("bad-B"), "commit", "-qm", "fix: start from replen/dev"
     )
     bad_sha = fixture.git("-C", worktree_rel("bad-B"), "rev-parse", "HEAD")
 
@@ -6616,7 +6612,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a take is per path, not per tree.
 
-    Taking automata/dev's `one.txt` and the lane's `two.txt` is two sides taken whole,
+    Taking replen/dev's `one.txt` and the lane's `two.txt` is two sides taken whole,
     one on each path. The old rule looked for one side covering every path, so a
     mixed take passed and silently lost one side's work on each path. Every path
     that equals a parent needs its own `Dropped:` reason.
@@ -6701,7 +6697,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Pin the refusal the exception is an exception to.
 
-    Every differing path resolved to automata/dev's blob and no reason is recorded,
+    Every differing path resolved to replen/dev's blob and no reason is recorded,
     so the lane's work is unaccounted for. This pair with the test below is what
     fails if the `Dropped:` exception is removed: the accept case goes red.
     """
@@ -6738,7 +6734,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a side dropped for a written reason is accounted for, not silent.
 
-    The tree is exactly automata/dev's on both paths. What makes it a resolution is
+    The tree is exactly replen/dev's on both paths. What makes it a resolution is
     the resolution commit naming each path and why the other side was
     superseded; without those lines the test above refuses the same tree.
     """
@@ -6779,7 +6775,7 @@ def _(fixture: Fixture) -> None:
     """Prove resolving the text is not resolving the consequence.
 
     The census file is resolved correctly, so the wholesale check passes; the
-    generated artefact still carries only automata/dev's side, so the generator's
+    generated artefact still carries only replen/dev's side, so the generator's
     `--check` says the two disagree. The merge is refused, and the tree that was
     staged is discarded.
     """
@@ -6955,7 +6951,7 @@ def _(fixture: Fixture) -> None:
         for bad in (
             "/tmp/opencode",
             "/tmp/opencode/shared",
-            "/home/operator/workspace/experimental/automata/R1-cache",
+            "/home/operator/workspace/experimental/replen/R1-cache",
             "relative/R1-cache",
             "/tmp/opencode/R1-*",
             "/tmp/opencode/../R1-cache",
@@ -7073,7 +7069,7 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     fixture.ok("reconcile", "A")
     assert not reconciled.exists(), "a reconciled item kept its build cache"
@@ -7331,11 +7327,11 @@ def _(fixture: Fixture) -> None:
     cached = cache / "A-r2-clone"
     cached.mkdir()
     saved = {
-        name: os.environ.get(name) for name in ("TMPDIR", "AUTOMATA_LANE_CACHE_ROOT")
+        name: os.environ.get(name) for name in ("TMPDIR", "REPLEN_LANE_CACHE_ROOT")
     }
     saved_tempdir = tempfile.tempdir
     os.environ["TMPDIR"] = str(scratch_parent)
-    os.environ["AUTOMATA_LANE_CACHE_ROOT"] = str(cache)
+    os.environ["REPLEN_LANE_CACHE_ROOT"] = str(cache)
     tempfile.tempdir = None
     try:
         survivors = board.sweep_item_scratch(items["A"], items, dry_run=True)
@@ -7533,9 +7529,9 @@ def _(fixture: Fixture) -> None:
         "add",
         "-q",
         "-b",
-        "automata/dev-ghost",
+        "replen/dev-ghost",
         worktree_rel("ghost"),
-        "automata/dev",
+        "replen/dev",
     )
     proc = fixture.dispatch("doctor")
     assert proc.returncode == 1, proc
@@ -7590,16 +7586,16 @@ def _(fixture: Fixture) -> None:
     fixture = lane_fixture(fixture)
     fixture.add_item(
         "C",
-        extra=f"worktree: {worktree_rel('C')}\nbranch: automata/dev-C\n",
+        extra=f"worktree: {worktree_rel('C')}\nbranch: replen/dev-C\n",
     )
     fixture.git(
         "worktree",
         "add",
         "-q",
         "-b",
-        "automata/dev-C",
+        "replen/dev-C",
         worktree_rel("C"),
-        "automata/dev",
+        "replen/dev",
     )
     proc = fixture.dispatch("doctor")
     assert proc.returncode == 1, proc
@@ -7626,7 +7622,7 @@ def _(fixture: Fixture) -> None:
 
     `merge` closes the item, commits the merge and deletes the branch in one
     command. When it stops after the commit - or a person merged by hand - the
-    work is on automata/dev and the item is still in review. `reconcile` exists to
+    work is on replen/dev and the item is still in review. `reconcile` exists to
     repair exactly that, so the drift has to name it.
     """
     fixture = lane_fixture(fixture)
@@ -7642,11 +7638,11 @@ def _(fixture: Fixture) -> None:
         "--no-ff",
         "-m",
         "feat: land A",
-        "automata/dev-A",
+        "replen/dev-A",
     )
     proc = fixture.dispatch("doctor")
     assert proc.returncode == 1, proc
-    assert "automata/dev-A is merged into automata/dev" in proc.stderr, proc.stderr
+    assert "replen/dev-A is merged into replen/dev" in proc.stderr, proc.stderr
     assert "not closed as done" in proc.stderr, proc.stderr
     assert "reconcile A" in proc.stderr, proc.stderr
     # The command the drift names is the repair, and the board is clean after it.
@@ -7659,8 +7655,8 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove the false positive that would make the new check useless.
 
-    A lane branch with no commits sits on automata/dev's first-parent line; it is an
-    ancestor of automata/dev and has landed nothing. Only a `--no-ff` merge leaves
+    A lane branch with no commits sits on replen/dev's first-parent line; it is an
+    ancestor of replen/dev and has landed nothing. Only a `--no-ff` merge leaves
     the lane tip off that line, so that is the test, and a fresh lane must stay
     clean.
     """
@@ -7685,9 +7681,9 @@ def _(fixture: Fixture) -> None:
         "add",
         "-q",
         "-b",
-        "automata/dev-reviewA",
+        "replen/dev-reviewA",
         worktree_rel("review-A"),
-        "automata/dev",
+        "replen/dev",
     )
     proc = fixture.ok("doctor")
     assert "review-A" not in proc.stdout + proc.stderr, proc
@@ -7697,9 +7693,9 @@ def _(fixture: Fixture) -> None:
         "add",
         "-q",
         "-b",
-        "automata/dev-reviewghost",
+        "replen/dev-reviewghost",
         worktree_rel("review-ghost"),
-        "automata/dev",
+        "replen/dev",
     )
     proc = fixture.dispatch("doctor")
     assert proc.returncode == 1, proc
@@ -7904,17 +7900,17 @@ def _(fixture: Fixture) -> None:
     proc = fixture.dispatch("doctor")
     assert proc.returncode == 1, proc
     assert "A" in proc.stderr, proc.stderr
-    assert "no commit ahead of automata/dev" in proc.stderr, proc.stderr
+    assert "no commit ahead of replen/dev" in proc.stderr, proc.stderr
     assert "idle 186 min" in proc.stderr, proc.stderr
     assert "empty and abandoned" in proc.stderr, proc.stderr
     assert "abandon A" in proc.stderr, proc.stderr
 
 
-@test("doctor names an empty lane whose tip is automata/dev and has no target")
+@test("doctor names an empty lane whose tip is replen/dev and has no target")
 def _(fixture: Fixture) -> None:
     """Prove the idle time is the worktree's, not the branch tip's.
 
-    A lane with no commit has the branch tip unchanged at `automata/dev`, whose own
+    A lane with no commit has the branch tip unchanged at `replen/dev`, whose own
     commit may be minutes or days old; measuring idleness from that commit
     would call every fresh lane abandoned. The measurement is the newest file
     in the worktree, and a lane that never built anything has no `target/` to
@@ -7924,8 +7920,8 @@ def _(fixture: Fixture) -> None:
     fixture.ok("start", "A")
     lane = fixture.worktree("A")
     assert not (lane / "target").exists(), "the fixture must not have built"
-    assert fixture.git("rev-parse", "automata/dev-A") == fixture.git(
-        "rev-parse", "automata/dev"
+    assert fixture.git("rev-parse", "replen/dev-A") == fixture.git(
+        "rev-parse", "replen/dev"
     )
     age_tree(lane, 120 * 60)
     proc = fixture.dispatch("doctor")
@@ -7940,7 +7936,7 @@ def _(fixture: Fixture) -> None:
     """P1.8k's case: the work was done and sat unreported for three hours.
 
     A commit is not a report. The old check accepted any lane with a commit
-    ahead of `automata/dev`, however long it had been silent, so the board counted a
+    ahead of `replen/dev`, however long it had been silent, so the board counted a
     finished slice as busy and no command ever carried its sha into review.
     The repair is `report <id> --commit <tip>`, and the message names both.
     """
@@ -7951,7 +7947,7 @@ def _(fixture: Fixture) -> None:
     age_tree(lane, 180 * 60)
     proc = fixture.dispatch("doctor")
     assert proc.returncode == 1, proc
-    assert "1 commit(s) ahead of automata/dev" in proc.stderr, proc.stderr
+    assert "1 commit(s) ahead of replen/dev" in proc.stderr, proc.stderr
     assert sha[:8] in proc.stderr, proc.stderr
     assert "work to report at its tip" in proc.stderr, proc.stderr
     assert f"report A --commit {sha}" in proc.stderr, proc.stderr
@@ -7993,14 +7989,14 @@ def _(fixture: Fixture) -> None:
     # beat: free it from the lane first, then hold it somewhere else.
     fixture.git("worktree", "remove", worktree_rel("A"))
     hold = fixture.worktree("hold")
-    fixture.git("worktree", "add", "-q", str(hold), "automata/dev-A")
+    fixture.git("worktree", "add", "-q", str(hold), "replen/dev-A")
     proc = fixture.ok("abandon", "A")
-    assert "automata/dev-A" in proc.stdout, proc.stdout
+    assert "replen/dev-A" in proc.stdout, proc.stdout
     assert "was not deleted" in proc.stdout, proc.stdout
     assert "remove it by hand" in proc.stdout, proc.stdout
     assert "abandoned A: back to open" in proc.stdout, proc.stdout
     assert hold.exists(), "the report must not remove what it could not delete"
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
     row = fixture.read_item("A")
     assert "state: open" in row, row
     assert "worktree:" not in row, row
@@ -8073,7 +8069,7 @@ def _(fixture: Fixture) -> None:
     """Prove a tracked edit in a closed, merged lane is unreviewed work, never a cache.
 
     The lane is the only shape `clean` may remove: its item is closed and its
-    tip is already in `automata/dev`. The dirty guard must still come first, because
+    tip is already in `replen/dev`. The dirty guard must still come first, because
     the removal's force step discards untracked and ignored derivations - and a
     test built on an in-review lane would stay green with the guard deleted, the
     state rule keeping it either way. So the lane is closed, merged and dirty,
@@ -8089,8 +8085,8 @@ def _(fixture: Fixture) -> None:
     assert merged, fixture.read_item("A")
     # Put the closed item's lane back on the landing, then dirty a tracked file:
     # the removal would otherwise force it away as if it were a build cache.
-    fixture.git("branch", "automata/dev-A", merged.group(1))
-    fixture.git("worktree", "add", "-q", worktree_rel("A"), "automata/dev-A")
+    fixture.git("branch", "replen/dev-A", merged.group(1))
+    fixture.git("worktree", "add", "-q", worktree_rel("A"), "replen/dev-A")
     lane = fixture.worktree("A")
     landed_file = lane / "src" / "a" / "one.txt"
     landed_file.write_text("unlanded edit\n", encoding="utf-8")
@@ -8105,7 +8101,7 @@ def _(fixture: Fixture) -> None:
         "-C", worktree_rel("A"), "status", "--porcelain", "--untracked-files=no"
     ).strip(), "the edit was discarded"
     assert fixture.read_item("A").count("state: closed") == 1
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
 
 
 @test("clean keeps a started lane with no commit")
@@ -8131,7 +8127,7 @@ def _(fixture: Fixture) -> None:
         proc.stdout + proc.stderr
     )
     assert lane.exists(), "clean removed a live lane's worktree"
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
 
     # The branch guard is unreachable while the worktree guard continues, so
     # drive it separately: the worktree is gone by hand, the item is still
@@ -8142,7 +8138,7 @@ def _(fixture: Fixture) -> None:
     assert "its branch is not clean's to delete" in proc.stdout + proc.stderr, (
         proc.stdout + proc.stderr
     )
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
     assert "state: in-progress" in fixture.read_item("A")
 
 
@@ -8177,7 +8173,7 @@ def _(fixture: Fixture) -> None:
     assert not (lane / "target").exists(), "the abandoned lane kept its target"
     assert lane.is_dir(), "clean removed the abandoned worktree"
     assert source.exists(), "clean removed a source file"
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != "", (
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != "", (
         "clean removed the abandoned lane's branch"
     )
     assert f"reaped {lane / 'target'}" in proc.stdout, proc.stdout
@@ -8346,7 +8342,7 @@ def _(fixture: Fixture) -> None:
 
     `merge` records the close row before it retires the lane, so a removal that
     failed leaves a closed item with a worktree and a branch that are both
-    already in `automata/dev`. That is the one lane `clean` may retire without a
+    already in `replen/dev`. That is the one lane `clean` may retire without a
     decision, and it removes both halves.
     """
     fixture = lane_fixture(fixture)
@@ -8361,8 +8357,8 @@ def _(fixture: Fixture) -> None:
     # would leave it: a worktree and branch both on the landing. The untracked
     # build cache is what the plain `git worktree remove` refuses, so the force
     # retry is the half that completes the removal.
-    fixture.git("branch", "automata/dev-A", merged.group(1))
-    fixture.git("worktree", "add", "-q", worktree_rel("A"), "automata/dev-A")
+    fixture.git("branch", "replen/dev-A", merged.group(1))
+    fixture.git("worktree", "add", "-q", worktree_rel("A"), "replen/dev-A")
     lane = fixture.worktree("A")
     cache = lane / "target" / "debug"
     cache.mkdir(parents=True, exist_ok=True)
@@ -8372,7 +8368,7 @@ def _(fixture: Fixture) -> None:
     ).strip(), "the fixture has no untracked cache to exercise the retry"
     proc = fixture.ok("clean")
     assert not fixture.worktree("A").exists(), "the merged worktree survived"
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() == ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() == ""
     assert "removed worktree" in proc.stdout, proc.stdout
     assert "removed branch" in proc.stdout, proc.stdout
     assert "disk:" in proc.stdout, proc.stdout
@@ -8380,7 +8376,7 @@ def _(fixture: Fixture) -> None:
 
 @test("clean keeps a closed lane with unmerged work and names it")
 def _(fixture: Fixture) -> None:
-    """Prove a closed lane whose tip is not in `automata/dev` is work, not a leftover.
+    """Prove a closed lane whose tip is not in `replen/dev` is work, not a leftover.
 
     `clean` may only retire a lane whose commits already landed; a recreated
     branch with one local commit is an unreported slice, and the exit-2 refusal
@@ -8397,32 +8393,32 @@ def _(fixture: Fixture) -> None:
     fixture.ok("merge", "A")
     merged = re.search(r"^merge_commit: (.+)$", fixture.read_item("A"), re.MULTILINE)
     assert merged, fixture.read_item("A")
-    fixture.git("branch", "automata/dev-A", merged.group(1))
-    fixture.git("worktree", "add", "-q", worktree_rel("A"), "automata/dev-A")
+    fixture.git("branch", "replen/dev-A", merged.group(1))
+    fixture.git("worktree", "add", "-q", worktree_rel("A"), "replen/dev-A")
     unmerged = fixture.commit_in(worktree_rel("A"), "two.txt", "feat: two")
     lane = fixture.worktree("A")
     proc = fixture.dispatch("clean")
     assert proc.returncode == 2, proc
-    assert "holds work that is not in automata/dev" in proc.stdout + proc.stderr, (
+    assert "holds work that is not in replen/dev" in proc.stdout + proc.stderr, (
         proc.stdout + proc.stderr
     )
     assert lane.exists(), "clean removed a lane whose work has not landed"
     assert fixture.git("-C", worktree_rel("A"), "rev-parse", "HEAD") == unmerged
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
 
     # The worktree is gone but the branch is not: the branch's own containment
     # guard must keep it and name why, not fall through to `git branch -d`.
     fixture.git("worktree", "remove", worktree_rel("A"))
     proc = fixture.dispatch("clean")
     assert proc.returncode == 2, proc
-    assert (
-        "it holds commits that are not in automata/dev" in proc.stdout + proc.stderr
-    ), proc.stdout + proc.stderr
+    assert "it holds commits that are not in replen/dev" in proc.stdout + proc.stderr, (
+        proc.stdout + proc.stderr
+    )
     assert "was not deleted" not in proc.stderr, (
         "the branch guard was bypassed; git reported the refusal instead:\n"
         + proc.stderr
     )
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != ""
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != ""
 
 
 @test("clean removes stale scratch under TMPDIR and prints the headroom")
@@ -8602,7 +8598,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a clean finish is not a suspend; the flag is the operator's word.
 
-    The stub is named by `AUTOMATA_SYSTEMCTL_BIN`, the same seam `AUTOMATA_COORD` gives
+    The stub is named by `REPLEN_SYSTEMCTL_BIN`, the same seam `REPLEN_COORD` gives
     the graph helper, so the request is proven without suspending the host.
     """
     fixture = lane_fixture(fixture)
@@ -8635,9 +8631,9 @@ def _(fixture: Fixture) -> None:
     fixture.ok("validate")
 
 
-@test("bootstrap refuses once automata/dev exists")
+@test("bootstrap refuses once replen/dev exists")
 def _(fixture: Fixture) -> None:
-    fixture.git("branch", "automata/dev")
+    fixture.git("branch", "replen/dev")
     sha = fixture.git("rev-parse", "HEAD")
     fixture.refuses("BOARD_BOOTSTRAP_DONE", "bootstrap", "A", "--commit", sha)
 
@@ -8689,17 +8685,17 @@ def _(fixture: Fixture) -> None:
     assert "2 items" in board, board
 
 
-@test("the board resolves .automata/todo when it is the only board")
+@test("the board resolves .replen/todo when it is the only board")
 def _(fixture: Fixture) -> None:
     """Prove the resolver answers the workspace directory.
 
-    The fixture's board is replaced with one under `.automata/todo`, and every
+    The fixture's board is replaced with one under `.replen/todo`, and every
     command must read it. The case spells the name rather than reading
     `WORKSPACE_DIR`: the constant is what the resolver builds from, and a test
     that derived its fixture from it would agree with a board whose constant
     was wrong.
     """
-    flipped = fixture.root / ".automata"
+    flipped = fixture.root / ".replen"
     if flipped.exists():
         shutil.rmtree(flipped)
     todo = flipped / "todo"
@@ -8713,17 +8709,17 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove a checkout before the flip is out of scope, not silently read.
 
-    H8.115g removed the old-name fallback: the resolver answers `.automata` only. A
+    H8.115g removed the old-name fallback: the resolver answers `.replen` only. A
     tree that still holds its board under the retired name must be the board's
     cannot-run (exit 2), naming the directory it looked for, rather than a
     green run over a migration the tree did not finish.
     """
-    shutil.rmtree(fixture.root / ".automata")
+    shutil.rmtree(fixture.root / ".replen")
     old = fixture.root / ".ai" / "todo"
     old.mkdir(parents=True)
     fixture.add_item("OLD", todo=old)
     proc = fixture.cannot_run("status", "--json")
-    assert ".automata" in proc.stderr, proc.stderr
+    assert ".replen" in proc.stderr, proc.stderr
 
 
 @test("a stale board under the old name is ignored")
@@ -8731,11 +8727,11 @@ def _(fixture: Fixture) -> None:
     """Prove a second board beside the live one changes nothing.
 
     The resolver has one name, so a tree that also carries a board under the
-    retired name must read `.automata/todo`. The two boards carry different items,
+    retired name must read `.replen/todo`. The two boards carry different items,
     so this cannot pass by reading the same board twice: only the live board's
     item may appear.
     """
-    flipped = fixture.root / ".automata"
+    flipped = fixture.root / ".replen"
     if flipped.exists():
         shutil.rmtree(flipped)
     todo = flipped / "todo"
@@ -9199,7 +9195,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove the audit brief printed a lane the board refuses to create.
 
-    `brief.py` rendered `- branch: automata/dev-<id>` and a worktree path for every
+    `brief.py` rendered `- branch: replen/dev-<id>` and a worktree path for every
     kind, and the evidence command said `--in ../<id>`. `start` refuses an audit
     a lane, so that directory can never exist; the brief's own command then
     exited 2 with "is not a directory". The reviewer was told to run evidence in
@@ -9250,7 +9246,7 @@ def _(fixture: Fixture) -> None:
     fixture.add_item(
         "C",
         kind="implement",
-        evidence=["cargo test -p automata-core --locked"],
+        evidence=["cargo test -p replen-core --locked"],
         artifacts=["target/evidence/C/out.txt"],
     )
     head = fixture.git("rev-parse", "HEAD")
@@ -9573,12 +9569,12 @@ def _(fixture: Fixture) -> None:
     A docs item whose scope was written too narrowly still reads the file it
     delivered when its lane changed that file. H8.97 makes the file's own diff
     the second claim, and it has to be the lane's diff against the merge base,
-    not every file `automata/dev` carries: the fixture branches `automata/dev` at the
+    not every file `replen/dev` carries: the fixture branches `replen/dev` at the
     initial commit and commits the file afterwards, so only a comparison with
-    the merge base both accepts the file and excludes everything `automata/dev`
+    the merge base both accepts the file and excludes everything `replen/dev`
     already had. Delete the changed-path branch and this item exits 1.
     """
-    fixture.git("branch", "automata/dev")
+    fixture.git("branch", "replen/dev")
     extra = fixture.root / "scripts" / "coord" / "extras.py"
     extra.write_text('"""The extras docstring."""\n', encoding="utf-8")
     fixture.git("add", "scripts/coord/extras.py")
@@ -9668,15 +9664,15 @@ def _(fixture: Fixture) -> None:
             sys.path.remove(path_entry)
 
 
-@test("the lane's diff is against the merge base, not automata/dev's tip")
+@test("the lane's diff is against the merge base, not replen/dev's tip")
 def _(fixture: Fixture) -> None:
-    """Prove a file `automata/dev` changed after the fork is not the lane's work.
+    """Prove a file `replen/dev` changed after the fork is not the lane's work.
 
-    `lane_changed_paths` compares the lane to the merge base of `automata/dev`, so a
-    file `automata/dev` changed after the lane was cut is not a path the lane
+    `lane_changed_paths` compares the lane to the merge base of `replen/dev`, so a
+    file `replen/dev` changed after the lane was cut is not a path the lane
     changed. The file is still present in the lane at its old revision, so
     `is_file()` does not refuse it - only the diff's base does. Comparing
-    against `automata/dev`'s tip would list it as a difference and accept a grep of a
+    against `replen/dev`'s tip would list it as a difference and accept a grep of a
     file the lane never touched. The lane's own committed file is the control
     that the comparison still accepts the work it should.
     """
@@ -9684,20 +9680,20 @@ def _(fixture: Fixture) -> None:
     shared.write_text('"""The shared docstring."""\n', encoding="utf-8")
     fixture.git("add", "scripts/coord/shared.py")
     fixture.git("commit", "-qm", "chore: shared")
-    fixture.git("branch", "automata/dev")
+    fixture.git("branch", "replen/dev")
 
     extra = fixture.root / "scripts" / "coord" / "extras.py"
     extra.write_text('"""The extras docstring."""\n', encoding="utf-8")
     fixture.git("add", "scripts/coord/extras.py")
     fixture.git("commit", "-qm", "feat: extras")
 
-    # automata/dev edits the shared file after the fork; the lane keeps the old
+    # replen/dev edits the shared file after the fork; the lane keeps the old
     # revision, so it exists there and only the diff's base can refuse it.
     coord = fixture.worktree("coord")
-    fixture.git("worktree", "add", "-q", str(coord), "automata/dev")
+    fixture.git("worktree", "add", "-q", str(coord), "replen/dev")
     dev_shared = coord / "scripts" / "coord" / "shared.py"
     dev_shared.write_text(
-        '"""The shared docstring, changed on automata/dev."""\n', encoding="utf-8"
+        '"""The shared docstring, changed on replen/dev."""\n', encoding="utf-8"
     )
     fixture.git("-C", str(coord), "add", "scripts/coord/shared.py")
     fixture.git("-C", str(coord), "commit", "-qm", "chore: dev changes shared")
@@ -9909,7 +9905,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit")
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
 
     # The lane is still refused: having a route is not a licence to take one.
     fixture.refuses("BOARD_KIND_TAKES_NO_LANE", "start", "C")
@@ -9971,7 +9967,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit")
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
     fixture.ok("report", "C", "--commit", landed)
     fixture.ok("review", "C", "--verdict", "pass", "--reviewer", "ses_audit")
     assert "verdict: pass" in fixture.read_item("C")
@@ -10007,7 +10003,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit")
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
     blocked = fixture.ok("report", "C", "--blocked", "needs a decision on scope")
     assert "-> open, blocked" in blocked.stdout, blocked.stdout
     text = fixture.read_item("C")
@@ -10031,7 +10027,7 @@ def _(fixture: Fixture) -> None:
 
 @test("an audit reports only against work that already landed")
 def _(fixture: Fixture) -> None:
-    """Prove the audit's commit must be an ancestor of automata/dev, not a lane commit.
+    """Prove the audit's commit must be an ancestor of replen/dev, not a lane commit.
 
     The kind verifies work that already landed, so a commit still sitting in a
     lane has nothing to audit. Without this the route would accept any commit and
@@ -10044,7 +10040,7 @@ def _(fixture: Fixture) -> None:
     proc = fixture.refuses(
         "BOARD_AUDIT_COMMIT_NOT_LANDED", "report", "C", "--commit", in_lane
     )
-    assert "automata/dev" in proc.stderr, proc.stderr
+    assert "replen/dev" in proc.stderr, proc.stderr
     assert "state: open" in fixture.read_item("C")
 
 
@@ -10059,7 +10055,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit", deps=["A"])
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
     proc = fixture.refuses("BOARD_NOT_READY", "report", "C", "--commit", landed)
     assert "dependency A" in proc.stderr, proc.stderr
     # And recording that it is stuck is still allowed: that is how a blocked item
@@ -10079,7 +10075,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit")
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
     fixture.ok("report", "C", "--commit", landed)
     fixture.ok(
         "review",
@@ -10112,7 +10108,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture = lane_fixture(fixture)
     fixture.add_item("C", kind="audit")
-    landed = fixture.git("rev-parse", "automata/dev")
+    landed = fixture.git("rev-parse", "replen/dev")
     proc = fixture.refuses(
         "BOARD_OUTCOME_DONE_NEEDS_VERDICT", "close", "C", "--outcome", "done"
     )
@@ -10263,7 +10259,7 @@ def _(fixture: Fixture) -> None:
     # a branch and a committed row, or the board says in-progress while the
     # lane the merge deleted is missing.
     assert fixture.worktree("C1").exists(), fixture.worktree("C1")
-    assert fixture.git("rev-parse", "--verify", "automata/dev-C1").strip()
+    assert fixture.git("rev-parse", "--verify", "replen/dev-C1").strip()
     assert fixture.git("log", "-1", "--format=%s").strip() == "chore(board): reopen C1"
     fixture.ok("validate")
 
@@ -10418,7 +10414,7 @@ def _(fixture: Fixture) -> None:
         "C",
         parent="EPIC",
         state="in-progress",
-        extra=f"worktree: {worktree_rel('C')}\nbranch: automata/dev-C\n",
+        extra=f"worktree: {worktree_rel('C')}\nbranch: replen/dev-C\n",
     )
     import dispatch as board
 
@@ -10551,7 +10547,7 @@ def _(fixture: Fixture) -> None:
         "LC",
         parent="LIVE",
         state="in-progress",
-        extra=f"worktree: {worktree_rel('LC')}\nbranch: automata/dev-LC\n",
+        extra=f"worktree: {worktree_rel('LC')}\nbranch: replen/dev-LC\n",
     )
     proc = fixture.refuses("outcome set on a", "validate")
     assert "LIVE" in proc.stderr, proc.stderr
@@ -10974,7 +10970,7 @@ def _(fixture: Fixture) -> None:
     sha = fixture.commit_in(worktree_rel("A"), "one.txt", "feat: one")
     fixture.ok("report", "A", "--commit", sha)
 
-    # The coordinator worktree carries the whole tree on `automata/dev`, so the
+    # The coordinator worktree carries the whole tree on `replen/dev`, so the
     # checker the commit is held to is the one there, not the main worktree's.
     stub = fixture.worktree("coord") / "scripts" / "check-commit-msg"
     stub.write_text(
@@ -11103,7 +11099,7 @@ def _(fixture: Fixture) -> None:
     fixture.ok("report", "A", "--commit", sha)
     fixture.ok("review", "A", "--verdict", "pass", "--reviewer", "ses_test")
     fixture.git(
-        "-C", worktree_rel("coord"), "merge", "--no-ff", "--no-commit", "automata/dev-A"
+        "-C", worktree_rel("coord"), "merge", "--no-ff", "--no-commit", "replen/dev-A"
     )
     assert (fixture.root / ".git" / "worktrees" / "coord" / "MERGE_HEAD").is_file(), (
         "the fixture did not stage a merge"
@@ -11417,7 +11413,7 @@ def _(fixture: Fixture) -> None:
         "merge",
         "-m",
         "chore(lane): bring B into A",
-        "automata/dev-B",
+        "replen/dev-B",
     )
     sha_a = fixture.commit_in(worktree_rel("A"), "a.txt", "feat: a work")
     fixture.ok("report", "A", "--commit", sha_a)
@@ -11490,21 +11486,21 @@ def _(fixture: Fixture) -> None:
     assert "state: in-review" in fixture.read_item("A")
 
 
-@test("merge reads the lane's own files when the lane brought automata/dev up to date")
+@test("merge reads the lane's own files when the lane brought replen/dev up to date")
 def _(fixture: Fixture) -> None:
     """Prove the scope check ran on the wrong file set for every lane-merged branch.
 
     `merge_paths` diffed `MERGE_HEAD^1..MERGE_HEAD`. A lane whose tip is a single
     commit has one parent, so the rule happened to hold - which is why it
-    survived every merge that used it. But a lane that brought `automata/dev` up to
+    survived every merge that used it. But a lane that brought `replen/dev` up to
     date has a **merge commit** as its tip, and `MERGE_HEAD^1` is then the lane's
-    pre-merge tip, not `automata/dev`. The diff becomes the `automata/dev` work the lane
+    pre-merge tip, not `replen/dev`. The diff becomes the `replen/dev` work the lane
     pulled in, and the item's own files never appear in it.
 
     The dangerous direction is the false pass: an out-of-scope file the item
     added would be absent from the wrong diff, so `BOARD_OUT_OF_SCOPE` would not
     fire at all. So this test asserts both directions - the lane's stray file is
-    named, and the `automata/dev` file it pulled in is not.
+    named, and the `replen/dev` file it pulled in is not.
     """
     fixture = lane_fixture(fixture)
     fixture.ok("start", "A")
@@ -11520,17 +11516,17 @@ def _(fixture: Fixture) -> None:
     fixture.git("-C", worktree_rel("A"), "add", "-A")
     fixture.git("-C", worktree_rel("A"), "commit", "-qm", "feat: lane work")
 
-    # `automata/dev` advances with a file the item's scope does not name.
+    # `replen/dev` advances with a file the item's scope does not name.
     coord = fixture.worktree("coord")
     (coord / "elsewhere").mkdir(parents=True, exist_ok=True)
     (coord / "elsewhere" / "devonly.txt").write_text("dev\n", encoding="utf-8")
     fixture.git("-C", worktree_rel("coord"), "add", "-A")
     fixture.git("-C", worktree_rel("coord"), "commit", "-qm", "chore: dev advances")
 
-    # The lane brings automata/dev up to date, which is what the brief instructs and
+    # The lane brings replen/dev up to date, which is what the brief instructs and
     # what a lane 25 commits behind must do. The tip is now a merge commit.
     fixture.git(
-        "-C", worktree_rel("A"), "merge", "-q", "--no-ff", "--no-edit", "automata/dev"
+        "-C", worktree_rel("A"), "merge", "-q", "--no-ff", "--no-edit", "replen/dev"
     )
     assert (
         len(fixture.git("-C", worktree_rel("A"), "log", "--format=%p", "-1").split())
@@ -11546,7 +11542,7 @@ def _(fixture: Fixture) -> None:
     assert "BOARD_OUT_OF_SCOPE" in proc.stderr, proc.stderr
     # The item's own out-of-scope file is named...
     assert "stray.txt" in proc.stderr, proc.stderr
-    # ...and the automata/dev file the lane pulled in is not, because it is not the
+    # ...and the replen/dev file the lane pulled in is not, because it is not the
     # item's work. Under the old rule this is the only path reported, and
     # `stray.txt` was invisible.
     assert "devonly.txt" not in proc.stderr, proc.stderr
@@ -11652,7 +11648,7 @@ def _(fixture: Fixture) -> None:
         "Cargo.toml",
         "Cargo.lock",
         "scripts/scaffold.py",
-        "crates/automata-core/Cargo.toml",
+        "crates/replen-core/Cargo.toml",
     ]
     refused = dispatch.scope_problems(item, inside)
     assert refused == [], (
@@ -11685,14 +11681,14 @@ def _(_fixture: Fixture) -> None:
 
     pattern = "crates/*/src/**"
     for path in (
-        "crates/automata-cli/src/selection.rs",
-        "crates/automata-cli/src/plan/deep.rs",
+        "crates/replen-cli/src/selection.rs",
+        "crates/replen-cli/src/plan/deep.rs",
         # The directory itself, which the literal prefix form also matched.
-        "crates/automata-cli/src",
+        "crates/replen-cli/src",
     ):
         assert glob_matches(pattern, path), f"{pattern!r} must match {path!r}"
     # A path the pattern does not name is still outside it.
-    for path in ("crates/automata-cli/tests/selection.rs", "scripts/coord/dispatch.py"):
+    for path in ("crates/replen-cli/tests/selection.rs", "scripts/coord/dispatch.py"):
         assert not glob_matches(pattern, path), f"{pattern!r} must not match {path!r}"
 
 
@@ -11707,9 +11703,9 @@ def _(_fixture: Fixture) -> None:
     from dispatch import glob_matches
 
     pattern = "crates/**/src/**"
-    for path in ("crates/automata-cli/src/selection.rs", "crates/a/b/src/deep.rs"):
+    for path in ("crates/replen-cli/src/selection.rs", "crates/a/b/src/deep.rs"):
         assert glob_matches(pattern, path), f"{pattern!r} must match {path!r}"
-    assert not glob_matches(pattern, "crates/automata-cli/tests/selection.rs"), (
+    assert not glob_matches(pattern, "crates/replen-cli/tests/selection.rs"), (
         f"{pattern!r} must not match a crate's tests"
     )
 
@@ -11725,12 +11721,12 @@ def _(_fixture: Fixture) -> None:
     """
     from dispatch import glob_matches
 
-    for path in ("README.md", "crates/automata-cli/src/lib.rs", ".automata/todo/A.md"):
+    for path in ("README.md", "crates/replen-cli/src/lib.rs", ".replen/todo/A.md"):
         assert glob_matches("**", path), f"'**' must match {path!r}"
-    assert glob_matches("**/src/**", "crates/automata-cli/src/lib.rs"), (
-        "'**/src/**' must match crates/automata-cli/src/lib.rs"
+    assert glob_matches("**/src/**", "crates/replen-cli/src/lib.rs"), (
+        "'**/src/**' must match crates/replen-cli/src/lib.rs"
     )
-    assert not glob_matches("**/src/**", "crates/automata-cli/tests/lib.rs"), (
+    assert not glob_matches("**/src/**", "crates/replen-cli/tests/lib.rs"), (
         "'**/src/**' must not match a crate's tests"
     )
 
@@ -11761,28 +11757,28 @@ def _(_fixture: Fixture) -> None:
 
     # A bare name, at any depth, and not a near miss.
     matches("Cargo.toml", "Cargo.toml", expected=True)
-    matches("Cargo.toml", "crates/automata-core/Cargo.toml", expected=True)
-    matches("Cargo.toml", "crates/automata-core/Cargo.tomlx", expected=False)
+    matches("Cargo.toml", "crates/replen-core/Cargo.toml", expected=True)
+    matches("Cargo.toml", "crates/replen-core/Cargo.tomlx", expected=False)
 
     # A wildcard in the last segment, and the `**`-inside-a-suffix form the
     # board uses for a crate's nested tests.
     matches(
-        "crates/automata-tools/src/fs*.rs",
-        "crates/automata-tools/src/fs.rs",
+        "crates/replen-tools/src/fs*.rs",
+        "crates/replen-tools/src/fs.rs",
         expected=True,
     )
     matches(
-        "crates/automata-tools/src/fs*.rs",
-        "crates/automata-tools/src/fs_write.rs",
+        "crates/replen-tools/src/fs*.rs",
+        "crates/replen-tools/src/fs_write.rs",
         expected=True,
     )
     matches(
-        "crates/automata-tools/src/fs*.rs",
-        "crates/automata-tools/src/git.rs",
+        "crates/replen-tools/src/fs*.rs",
+        "crates/replen-tools/src/git.rs",
         expected=False,
     )
     matches(
-        "crates/*/tests/**/*.rs", "crates/automata-cli/tests/deep/it.rs", expected=True
+        "crates/*/tests/**/*.rs", "crates/replen-cli/tests/deep/it.rs", expected=True
     )
 
     # An exact path, and nothing else.
@@ -11809,24 +11805,24 @@ def _(fixture: Fixture) -> None:
     reason and the scope check said "no path is inside this glob" for the same
     pair of records. So the second assertion asks the matcher the same question
     the scope check asks, and that is the one that reds when the literal-prefix
-    form is restored: `crates/automata-budget/src/x.rs` must be *inside*
+    form is restored: `crates/replen-budget/src/x.rs` must be *inside*
     `crates/*/src/**`, not merely "overlapping" it by a guess.
     """
     from dispatch import items_conflict, load_board, scope_problems
 
     fixture.add_item("A", scope=["crates/*/src/**"])
-    fixture.add_item("B", scope=["crates/automata-budget/src/x.rs"])
+    fixture.add_item("B", scope=["crates/replen-budget/src/x.rs"])
     items = load_board(fixture.todo)
     reason = items_conflict(items["A"], items["B"])
     assert reason is not None, (
-        "crates/*/src/** and crates/automata-budget/src/x.rs must conflict"
+        "crates/*/src/** and crates/replen-budget/src/x.rs must conflict"
     )
     assert "scope overlap" in reason, reason
     # The same pair, asked the scope question: B's path is inside A's glob, so
     # a lane that lands it is not out of scope. This is the assertion the
     # literal-prefix form reds.
-    assert scope_problems(items["A"], ["crates/automata-budget/src/x.rs"]) == [], (
-        "crates/automata-budget/src/x.rs must be inside crates/*/src/**"
+    assert scope_problems(items["A"], ["crates/replen-budget/src/x.rs"]) == [], (
+        "crates/replen-budget/src/x.rs must be inside crates/*/src/**"
     )
 
 
@@ -12267,9 +12263,9 @@ def _(fixture: Fixture) -> None:
         "add",
         "-q",
         "-b",
-        "automata/dev-ghost",
+        "replen/dev-ghost",
         worktree_rel("ghost"),
-        "automata/dev",
+        "replen/dev",
     )
     proc = fixture.wave()
     assert proc.returncode == 1, proc
@@ -12379,9 +12375,9 @@ def _(fixture: Fixture) -> None:
         "add",
         "-q",
         "-b",
-        "automata/dev-EB",
+        "replen/dev-EB",
         worktree_rel("EB"),
-        "automata/dev",
+        "replen/dev",
     )
     fixture.ok("validate")
 
@@ -12826,7 +12822,7 @@ def _(fixture: Fixture) -> None:
     assert "gate failed on the merged tree" in proc.stderr, proc.stderr
     assert fixture.read_item("A") == before_row, "a red gate rewrote the close row"
     assert lane.is_dir(), "a red gate removed the lane worktree"
-    assert fixture.git("branch", "--list", "automata/dev-A").strip() != "", (
+    assert fixture.git("branch", "--list", "replen/dev-A").strip() != "", (
         "a red gate deleted the lane branch"
     )
     assert fixture.git("-C", worktree_rel("coord"), "rev-parse", "HEAD") == before_head
@@ -12996,7 +12992,7 @@ def _(fixture: Fixture) -> None:
     sha = fixture.commit_in(worktree_rel("C"), "one.txt", "feat: one")
     fixture.ok("report", "C", "--commit", sha)
     fixture.ok("review", "C", "--verdict", "pass", "--reviewer", "ses_test")
-    fixture.git("-C", coord, "merge", "--no-ff", "-m", "feat: land C", "automata/dev-C")
+    fixture.git("-C", coord, "merge", "--no-ff", "-m", "feat: land C", "replen/dev-C")
     fixture.ok("reconcile", "C")
 
     epic = fixture.git("-C", coord, "show", f"HEAD:{board_rel()}/E.md")
@@ -13071,19 +13067,19 @@ def _(fixture: Fixture) -> None:
     """
     split = (
         "The **rank** half of that sentence is H8.2b's: `first_difference` lives "
-        "in\n`crates/automata-knowledge/tests/golden.rs`, which this item's scope "
+        "in\n`crates/replen-knowledge/tests/golden.rs`, which this item's scope "
         "excludes, so\nthis item cannot complete it and the record names where "
         "it went.\n"
     )
-    path = "crates/automata-knowledge/tests/golden.rs"
+    path = "crates/replen-knowledge/tests/golden.rs"
     # The crate exists, so this is not the new-crate row: the only question is
     # whether the record says whose work the file is.
-    (fixture.root / "crates" / "automata-knowledge" / "src").mkdir(parents=True)
+    (fixture.root / "crates" / "replen-knowledge" / "src").mkdir(parents=True)
 
     # The id the sentence names, owning the path it names, and a second id that
     # is on the board and claims something else.
-    fixture.add_item("H8.2b", scope=["crates/automata-knowledge/tests/**"])
-    fixture.add_item("H8.2d", scope=["crates/automata-knowledge/src/**"])
+    fixture.add_item("H8.2b", scope=["crates/replen-knowledge/tests/**"])
+    fixture.add_item("H8.2d", scope=["crates/replen-knowledge/src/**"])
     fixture.add_item(
         "G",
         scope=["src/g/**"],
@@ -13098,7 +13094,7 @@ def _(fixture: Fixture) -> None:
         scope=["src/g/**"],
         evidence=[f"grep -q rank {path}"],
         body=(
-            "The rank half is H8.2c's: `crates/automata-knowledge/tests/golden.rs` "
+            "The rank half is H8.2c's: `crates/replen-knowledge/tests/golden.rs` "
             "is not this item's.\n"
         ),
     )
@@ -13112,7 +13108,7 @@ def _(fixture: Fixture) -> None:
         scope=["src/g/**"],
         evidence=[f"grep -q rank {path}"],
         body=(
-            "This item creates `crates/automata-knowledge/tests/golden.rs` and H8.2d "
+            "This item creates `crates/replen-knowledge/tests/golden.rs` and H8.2d "
             "does not.\n"
         ),
     )
@@ -13180,15 +13176,15 @@ def _(fixture: Fixture) -> None:
     """Prove a crate the tree does not have is rendered by the census, not by hand.
 
     `scripts/scaffold.py` writes every manifest byte for byte and the lock
-    follows the dependency, so a lane that creates `crates/automata-new` without both
+    follows the dependency, so a lane that creates `crates/replen-new` without both
     paths in scope either hand-writes a generated file or declares a deviation
     at the first `cargo test`. The control is a path in a crate the tree has:
     then the evidence reads a file instead of creating one.
     """
     fixture.add_item(
         "N",
-        scope=["crates/automata-new/**"],
-        evidence=["python3 crates/automata-new/tests/smoke.py"],
+        scope=["crates/replen-new/**"],
+        evidence=["python3 crates/replen-new/tests/smoke.py"],
     )
     proc = fixture.refuses("BOARD_SCOPE_MISSING_CENSUS_MANIFEST", "validate")
     assert "scripts/scaffold.py" in proc.stderr, proc.stderr
@@ -13196,19 +13192,19 @@ def _(fixture: Fixture) -> None:
 
     fixture.add_item(
         "N",
-        scope=["crates/automata-new/**"],
+        scope=["crates/replen-new/**"],
         exclusive=["scripts/scaffold.py", "Cargo.lock"],
-        evidence=["python3 crates/automata-new/tests/smoke.py"],
+        evidence=["python3 crates/replen-new/tests/smoke.py"],
     )
     fixture.ok("validate")
 
-    existing = fixture.root / "crates" / "automata-old" / "src" / "lib.rs"
+    existing = fixture.root / "crates" / "replen-old" / "src" / "lib.rs"
     existing.parent.mkdir(parents=True)
     existing.write_text("pub fn old() {}\n", encoding="utf-8")
     fixture.add_item(
         "N",
-        scope=["crates/automata-old/src/**"],
-        evidence=["grep -q old crates/automata-old/src/lib.rs"],
+        scope=["crates/replen-old/src/**"],
+        evidence=["grep -q old crates/replen-old/src/lib.rs"],
     )
     fixture.ok("validate")
 
@@ -13219,23 +13215,23 @@ def _(fixture: Fixture) -> None:
 
     The crate half fires only for a crate the tree does not have, so the
     commonest shape - a dependency added to an existing crate's manifest - went
-    unchecked. H8.67 sat on the board with `crates/automata-knowledge/Cargo.toml` and
+    unchecked. H8.67 sat on the board with `crates/replen-knowledge/Cargo.toml` and
     `Cargo.lock` in scope and not `scripts/scaffold.py`, and `validate` said ok,
     while its own Work says the census renders the manifest byte for byte and the
     census step would red. The claim is the trigger: every manifest the census
     renders is a file it renders, whether the crate is new or old.
     """
-    crate = fixture.root / "crates" / "automata-old"
+    crate = fixture.root / "crates" / "replen-old"
     (crate / "src").mkdir(parents=True)
     (crate / "Cargo.toml").write_text(
-        '[package]\nname = "automata-old"\n', encoding="utf-8"
+        '[package]\nname = "replen-old"\n', encoding="utf-8"
     )
-    manifest = "crates/automata-old/Cargo.toml"
+    manifest = "crates/replen-old/Cargo.toml"
     required = "manifests: required\n"
 
     fixture.add_item(
         "M",
-        scope=[manifest, "crates/automata-old/src/**"],
+        scope=[manifest, "crates/replen-old/src/**"],
         evidence=["true"],
         extra=required,
     )
@@ -13245,7 +13241,7 @@ def _(fixture: Fixture) -> None:
     # The census script alone is not the row: the lock follows the dependency.
     fixture.add_item(
         "M",
-        scope=[manifest, "crates/automata-old/src/**"],
+        scope=[manifest, "crates/replen-old/src/**"],
         exclusive=["scripts/scaffold.py"],
         evidence=["true"],
         extra=required,
@@ -13256,7 +13252,7 @@ def _(fixture: Fixture) -> None:
     # Both paths claimed, in either list: the row is satisfied.
     fixture.add_item(
         "M",
-        scope=[manifest, "crates/automata-old/src/**"],
+        scope=[manifest, "crates/replen-old/src/**"],
         exclusive=["scripts/scaffold.py", "Cargo.lock"],
         evidence=["true"],
         extra=required,
@@ -13297,7 +13293,7 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove the live record the dependency half was written for.
 
-    H8.67 adds `automata-labels` to `crates/automata-knowledge/Cargo.toml`, names
+    H8.67 adds `replen-labels` to `crates/replen-knowledge/Cargo.toml`, names
     `Cargo.lock`, claims the manifest and the lock `exclusive` as bare names, and
     does not name `scripts/scaffold.py` - while the census renders that manifest
     from its own crate data and its own Work says the lock must move with it. It
@@ -13305,17 +13301,17 @@ def _(fixture: Fixture) -> None:
     so the fixture is the record's fields and not an invented pair. The census
     script is the only path missing, so the refusal names it and nothing else.
     """
-    crate = fixture.root / "crates" / "automata-knowledge"
+    crate = fixture.root / "crates" / "replen-knowledge"
     (crate / "src").mkdir(parents=True)
     (crate / "Cargo.toml").write_text(
-        '[package]\nname = "automata-knowledge"\n', encoding="utf-8"
+        '[package]\nname = "replen-knowledge"\n', encoding="utf-8"
     )
     fixture.add_item(
         "H8.67",
         kind="fix",
         scope=[
-            "crates/automata-knowledge/Cargo.toml",
-            "crates/automata-knowledge/src/context.rs",
+            "crates/replen-knowledge/Cargo.toml",
+            "crates/replen-knowledge/src/context.rs",
             "Cargo.lock",
         ],
         exclusive=["Cargo.toml", "Cargo.lock"],
@@ -13331,8 +13327,8 @@ def _(fixture: Fixture) -> None:
         "H8.67",
         kind="fix",
         scope=[
-            "crates/automata-knowledge/Cargo.toml",
-            "crates/automata-knowledge/src/context.rs",
+            "crates/replen-knowledge/Cargo.toml",
+            "crates/replen-knowledge/src/context.rs",
             "Cargo.lock",
             "scripts/scaffold.py",
         ],
@@ -13355,7 +13351,7 @@ def _(fixture: Fixture) -> None:
     """
     fixture.add_item(
         "N",
-        scope=["crates/automata-new/src/**"],
+        scope=["crates/replen-new/src/**"],
         evidence=["true"],
         extra="manifests: none\n",
     )
@@ -13365,7 +13361,7 @@ def _(fixture: Fixture) -> None:
     # `required` is the honest record for the same item.
     fixture.add_item(
         "N",
-        scope=["crates/automata-new/src/**"],
+        scope=["crates/replen-new/src/**"],
         exclusive=["scripts/scaffold.py", "Cargo.lock"],
         evidence=["true"],
         extra="manifests: required\n",
@@ -13387,10 +13383,10 @@ def _(fixture: Fixture) -> None:
     """Prove a new skill is refused without the two files its registration touches.
 
     `U1a`'s lane blocked rather than widen its own scope: installing
-    `.automata/skills/<name>/SKILL.toml` moves the catalog, `shipped.rs` pins
+    `.replen/skills/<name>/SKILL.toml` moves the catalog, `shipped.rs` pins
     `SHIPPED`, and the test fails with "the catalog installs a skill the shipped
     list does not name: left: 51, right: 50". The same test's crate doc requires
-    `.automata/skills/README.md` in that commit. Five items carried the same short
+    `.replen/skills/README.md` in that commit. Five items carried the same short
     record and the first lane to reach it stopped, so the record is refused
     before dispatch instead.
 
@@ -13399,7 +13395,7 @@ def _(fixture: Fixture) -> None:
     half a rule written for the headline path alone would let through.
     """
     skill = f"{WORKSPACE_DIR}/skills/frame-budget/**"
-    pinned = "crates/automata-skills/tests/shipped.rs"
+    pinned = "crates/replen-skills/tests/shipped.rs"
     index = f"{WORKSPACE_DIR}/skills/README.md"
 
     fixture.add_item("N", kind="docs", scope=[skill], evidence=["true"])
@@ -13426,7 +13422,7 @@ def _(fixture: Fixture) -> None:
     fixture.ok("validate")
 
     # The declaration is the same claim as the directory: an item that names
-    # `.automata/skills/<name>/SKILL.toml` installs that skill.
+    # `.replen/skills/<name>/SKILL.toml` installs that skill.
     fixture.add_item(
         "D",
         kind="docs",
@@ -13496,7 +13492,7 @@ def _(fixture: Fixture) -> None:
     naming an id is not enough, or a record could shed any path by naming a
     neighbour that does not want it.
     """
-    pinned = "crates/automata-skills/tests/shipped.rs"
+    pinned = "crates/replen-skills/tests/shipped.rs"
     index = f"{WORKSPACE_DIR}/skills/README.md"
     fixture.add_item("H8.2", kind="docs", scope=[pinned, index], evidence=["true"])
     fixture.add_item(
@@ -13505,7 +13501,7 @@ def _(fixture: Fixture) -> None:
         scope=[f"{WORKSPACE_DIR}/skills/design-rubric/**"],
         evidence=["true"],
         body=(
-            "The registration is H8.2's: `crates/automata-skills/tests/shipped.rs` and "
+            "The registration is H8.2's: `crates/replen-skills/tests/shipped.rs` and "
             f"`{WORKSPACE_DIR}/skills/README.md` are that item's paths, and this "
             "item's scope excludes them.\n"
         ),
@@ -13519,7 +13515,7 @@ def _(fixture: Fixture) -> None:
         kind="docs",
         scope=[f"{WORKSPACE_DIR}/skills/design-rubric/**"],
         evidence=["true"],
-        body="The registration is H9.9's: `crates/automata-skills/tests/shipped.rs`.\n",
+        body="The registration is H9.9's: `crates/replen-skills/tests/shipped.rs`.\n",
     )
     fixture.refuses("BOARD_SCOPE_MISSING_SKILL_REGISTRATION", "validate")
 
@@ -13530,7 +13526,7 @@ def _(_fixture: Fixture) -> None:
 
     The rows live in `FORCED_FILES`, and the same rows are written in
     `scripts/coord/fields.md` (the table of record, beside the code),
-    `docs/runbook-coordinator.md` and the item template in `.automata/todo/SPEC.md`.
+    `docs/runbook-coordinator.md` and the item template in `.replen/todo/SPEC.md`.
     All three are parsed as tables - one header, one row loop - and compared cell
     by cell with the data structure, `Why` included. Scanning the two prose
     copies for substrings is not a comparison: it passes a row whose cells say
@@ -13708,7 +13704,7 @@ def _(fixture: Fixture) -> None:
     assert "BOARD_SCOPE_MISSING_GATE_STEP" in gate.stdout, gate.stdout
     assert "a new crate" not in gate.stdout, gate.stdout
 
-    fixture.add_item("C", scope=["crates/automata-x/**"], evidence=["true"])
+    fixture.add_item("C", scope=["crates/replen-x/**"], evidence=["true"])
     crate = fixture.brief("C")
     assert crate.returncode == 0, crate.stderr
     assert "a new crate" in crate.stdout, crate.stdout
@@ -13736,18 +13732,18 @@ def _(fixture: Fixture) -> None:
     warning is earlier than the gate, not a second one.
     """
     fixture = lane_fixture(fixture)
-    src = fixture.root / "crates" / "automata-foo" / "src"
+    src = fixture.root / "crates" / "replen-foo" / "src"
     src.mkdir(parents=True)
     (src / "lib.rs").write_text("pub mod old;\n", encoding="utf-8")
-    claim = "crates/automata-foo/src/new_thing.rs"
+    claim = "crates/replen-foo/src/new_thing.rs"
     fixture.add_item("G", scope=[claim], evidence=["true"])
     fixture.ok("validate")
 
     proc = fixture.ok("start", "G")
     output = proc.stdout + proc.stderr
     assert claim in output, output
-    assert "crates/automata-foo/src/lib.rs" in output, output
-    assert "crates/automata-foo/src/**" in output, output
+    assert "crates/replen-foo/src/lib.rs" in output, output
+    assert "crates/replen-foo/src/**" in output, output
     assert fixture.worktree("G").is_dir()
     assert "state: in-progress" in fixture.read_item("G")
 
@@ -13763,23 +13759,23 @@ def _(fixture: Fixture) -> None:
     that warned on any of these would be the false positive that teaches a lane
     to ignore it.
     """
-    src = fixture.root / "crates" / "automata-foo" / "src"
+    src = fixture.root / "crates" / "replen-foo" / "src"
     src.mkdir(parents=True)
     (src / "lib.rs").write_text("pub mod old;\n", encoding="utf-8")
     (src / "existing.rs").write_text("\n", encoding="utf-8")
-    bin_src = fixture.root / "crates" / "automata-bin" / "src"
+    bin_src = fixture.root / "crates" / "replen-bin" / "src"
     bin_src.mkdir(parents=True)
     (bin_src / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
 
     controls = {
-        "M": ["crates/automata-foo/src/exist*.rs"],
-        "N": ["crates/automata-foo/src/new_thing.rs", "crates/automata-foo/src/lib.rs"],
-        "O": ["crates/automata-foo/src/new_thing.rs", "crates/automata-foo"],
+        "M": ["crates/replen-foo/src/exist*.rs"],
+        "N": ["crates/replen-foo/src/new_thing.rs", "crates/replen-foo/src/lib.rs"],
+        "O": ["crates/replen-foo/src/new_thing.rs", "crates/replen-foo"],
         "P": [
-            "crates/automata-bin/src/new_thing.rs",
-            "crates/automata-bin/src/main.rs",
+            "crates/replen-bin/src/new_thing.rs",
+            "crates/replen-bin/src/main.rs",
         ],
-        "Q": ["crates/automata-foo/src/**"],
+        "Q": ["crates/replen-foo/src/**"],
     }
     for item_id, scope in controls.items():
         fixture.add_item(item_id, scope=scope, evidence=["true"])
@@ -13797,23 +13793,23 @@ def _(fixture: Fixture) -> None:
     minute as the warning still reads the brief, and a warning printed only by
     `start` is a warning the person who edits the file may never see.
     """
-    src = fixture.root / "crates" / "automata-foo" / "src"
+    src = fixture.root / "crates" / "replen-foo" / "src"
     src.mkdir(parents=True)
     (src / "lib.rs").write_text("pub mod old;\n", encoding="utf-8")
-    claim = "crates/automata-foo/src/new_thing.rs"
+    claim = "crates/replen-foo/src/new_thing.rs"
     fixture.add_item("G", scope=[claim], evidence=["true"])
 
     proc = fixture.brief("G")
     assert proc.returncode == 0, proc.stderr
     assert "## The module this scope creates" in proc.stdout, proc.stdout
     assert claim in proc.stdout, proc.stdout
-    assert "crates/automata-foo/src/lib.rs" in proc.stdout, proc.stdout
-    assert "crates/automata-foo/src/**" in proc.stdout, proc.stdout
+    assert "crates/replen-foo/src/lib.rs" in proc.stdout, proc.stdout
+    assert "crates/replen-foo/src/**" in proc.stdout, proc.stdout
 
     # Adding the declaration to the record clears the warning.
     fixture.add_item(
         "G",
-        scope=[claim, "crates/automata-foo/src/lib.rs"],
+        scope=[claim, "crates/replen-foo/src/lib.rs"],
         evidence=["true"],
     )
     cleared = fixture.brief("G")
@@ -13825,44 +13821,44 @@ def _(fixture: Fixture) -> None:
 def _(fixture: Fixture) -> None:
     """Prove the warning names the file that actually declares the modules.
 
-    Three crates here are binaries with no `lib.rs` - automata-cli, automata-daemon and
-    automata-sandbox-exec - and a module in one is declared in `main.rs`. The
+    Three crates here are binaries with no `lib.rs` - replen-cli, replen-daemon and
+    replen-sandbox-exec - and a module in one is declared in `main.rs`. The
     warning reads the tree for the root it prefers, so a fixed `lib.rs` would
     tell a binary lane to create a file the crate does not need.
     """
-    src = fixture.root / "crates" / "automata-bin" / "src"
+    src = fixture.root / "crates" / "replen-bin" / "src"
     src.mkdir(parents=True)
     (src / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
-    claim = "crates/automata-bin/src/new_thing.rs"
+    claim = "crates/replen-bin/src/new_thing.rs"
     fixture.add_item("G", scope=[claim], evidence=["true"])
 
     proc = fixture.brief("G")
     assert proc.returncode == 0, proc.stderr
-    assert "crates/automata-bin/src/main.rs" in proc.stdout, proc.stdout
-    assert "crates/automata-bin/src/lib.rs" not in proc.stdout, proc.stdout
+    assert "crates/replen-bin/src/main.rs" in proc.stdout, proc.stdout
+    assert "crates/replen-bin/src/lib.rs" not in proc.stdout, proc.stdout
 
 
 @test("a scope glob that matches only a directory still warns")
 def _(fixture: Fixture) -> None:
     """Prove a directory is not the module a scope claims to create.
 
-    `crates/automata-foo/src/existingdir*` reaches a directory on the tree and no
+    `crates/replen-foo/src/existingdir*` reaches a directory on the tree and no
     file, which is the shape of an item creating a module and not a claim on an
     existing directory. The check asks for a file, not for a path that exists:
     `exists()` would silence the warning on a directory and let the lane reach
     the merge this warning exists to prevent.
     """
-    src = fixture.root / "crates" / "automata-foo" / "src"
+    src = fixture.root / "crates" / "replen-foo" / "src"
     src.mkdir(parents=True)
     (src / "lib.rs").write_text("pub mod old;\n", encoding="utf-8")
     (src / "existingdir").mkdir()
-    claim = "crates/automata-foo/src/existingdir*"
+    claim = "crates/replen-foo/src/existingdir*"
     fixture.add_item("G", scope=[claim], evidence=["true"])
 
     proc = fixture.brief("G")
     assert proc.returncode == 0, proc.stderr
     assert claim in proc.stdout, proc.stdout
-    assert "crates/automata-foo/src/lib.rs" in proc.stdout, proc.stdout
+    assert "crates/replen-foo/src/lib.rs" in proc.stdout, proc.stdout
 
 
 @test("two dead modules in one crate warn once")
@@ -13873,12 +13869,12 @@ def _(fixture: Fixture) -> None:
     so one sentence is the correction. A warning per claim repeats the same
     `lib.rs` twice and reads as two defects; the dedup is the crate.
     """
-    src = fixture.root / "crates" / "automata-foo" / "src"
+    src = fixture.root / "crates" / "replen-foo" / "src"
     src.mkdir(parents=True)
     (src / "lib.rs").write_text("pub mod old;\n", encoding="utf-8")
     fixture.add_item(
         "G",
-        scope=["crates/automata-foo/src/first.rs", "crates/automata-foo/src/second.rs"],
+        scope=["crates/replen-foo/src/first.rs", "crates/replen-foo/src/second.rs"],
         evidence=["true"],
     )
 
@@ -13909,7 +13905,7 @@ def _(_fixture: Fixture) -> None:
         parent=None,
         state="open",
         deps=[],
-        scope=["crates/automata-foo/src/new_thing.rs"],
+        scope=["crates/replen-foo/src/new_thing.rs"],
         exclusive=[],
         manifests="none",
         skills=[],
@@ -14221,7 +14217,7 @@ def _(fixture: Fixture) -> None:
     fixture.ok("start", "A")
     fixture.commit_in(worktree_rel("A"), "one.txt", "feat: one")
     fixture.git(
-        "-C", worktree_rel("coord"), "merge", "--no-ff", "--no-commit", "automata/dev-A"
+        "-C", worktree_rel("coord"), "merge", "--no-ff", "--no-commit", "replen/dev-A"
     )
     path = write_index(
         fixture,

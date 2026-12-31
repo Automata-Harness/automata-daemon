@@ -27,7 +27,7 @@ def run(binary: Path, root: Path, args: list[str]) -> dict:
         capture_output=True,
     )
     if result.returncode != 0 and args[0] not in {"start"}:
-        raise RuntimeError(f"automata bg {args}: {result.stderr}{result.stdout}")
+        raise RuntimeError(f"replen bg {args}: {result.stderr}{result.stdout}")
     return json.loads(result.stdout) if result.stdout.strip() else {}
 
 
@@ -90,7 +90,7 @@ def wait_completed(
 
 def measure(binary: Path, count: int) -> dict:
     temp = Path(
-        tempfile.mkdtemp(prefix=f"automata-bg-bench-{count}-", dir="/tmp/opencode")
+        tempfile.mkdtemp(prefix=f"replen-bg-bench-{count}-", dir="/tmp/opencode")
     )
     root = temp / "repo"
     try:
@@ -114,8 +114,8 @@ def measure(binary: Path, count: int) -> dict:
         started = time.perf_counter()
         for index in range(count):
             script = (
-                'while [ ! -s "$AUTOMATA_TASK_INBOX" ]; do :; done; '
-                f"printf '%s' \"$AUTOMATA_TASK_ID\" > task-{index}.txt"
+                'while [ ! -s "$REPLEN_TASK_INBOX" ]; do :; done; '
+                f"printf '%s' \"$REPLEN_TASK_ID\" > task-{index}.txt"
             )
             task = run(
                 binary,
@@ -160,7 +160,7 @@ def measure(binary: Path, count: int) -> dict:
 
 
 def measure_recovery(binary: Path) -> dict:
-    temp = Path(tempfile.mkdtemp(prefix="automata-bg-recover-", dir="/tmp/opencode"))
+    temp = Path(tempfile.mkdtemp(prefix="replen-bg-recover-", dir="/tmp/opencode"))
     root = temp / "repo"
     try:
         init_repo(root)
@@ -197,7 +197,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--bin",
-        default=str(Path(__file__).resolve().parents[1] / "target/debug/automata"),
+        default=str(Path(__file__).resolve().parents[1] / "target/debug/replen"),
     )
     parser.add_argument("--counts", default="1,2,4")
     args = parser.parse_args()
