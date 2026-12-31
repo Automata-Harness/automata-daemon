@@ -1,3 +1,2 @@
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-print-in-tests = true
+# A boolean flag is a design smell; pass an enum or split the method instead.
+max-fn-params-bools = 0
