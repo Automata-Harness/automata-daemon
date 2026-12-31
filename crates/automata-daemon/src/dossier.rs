@@ -385,7 +385,7 @@ fn as_u32(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn node_kind(ident: &NodeIdent) -> &'static str {
+const fn node_kind(ident: &NodeIdent) -> &'static str {
     match ident {
         NodeIdent::Symbol(_) => "symbol",
         NodeIdent::File { .. } => "file",

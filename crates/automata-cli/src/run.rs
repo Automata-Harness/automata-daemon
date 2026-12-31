@@ -1532,7 +1532,7 @@ fn rewrite_request_model(request: &HttpRequest, model: &str) -> HttpRequest {
 
 /// Whether a transport error is a pre-response transient class a fallback can
 /// retry.
-fn fallback_eligible(error: &Error) -> bool {
+const fn fallback_eligible(error: &Error) -> bool {
     matches!(
         error,
         Error::RateLimited { .. } | Error::Server { .. } | Error::Transport { .. } | Error::Net(_)
@@ -1759,7 +1759,7 @@ impl std::error::Error for StartError {}
 /// arm is [`Refusal::NoAdapter`]. Every config kind has an adapter today, and
 /// every adapter now has a transport, so that refusal is the mapping's seam
 /// rather than a path a released binary takes.
-pub fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
+pub const fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
     match kind {
         ProviderKind::Openai => Ok(AdapterKind::Openai),
         ProviderKind::Anthropic => Ok(AdapterKind::Anthropic),
@@ -1770,7 +1770,7 @@ pub fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
 }
 
 /// The config vocabulary's name for a kind, for a report.
-pub fn config_kind_label(kind: ProviderKind) -> &'static str {
+pub const fn config_kind_label(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Openai => "openai",
         ProviderKind::Anthropic => "anthropic",
@@ -1813,7 +1813,7 @@ pub fn admit_entry(
 /// stated for every kind rather than defaulted. This is the build fact; whether
 /// an *entry* can be called also needs its `base_url`, which is a different
 /// sentence ([`StartError::NoEndpoint`]).
-pub fn has_live_transport(kind: AdapterKind) -> bool {
+pub const fn has_live_transport(kind: AdapterKind) -> bool {
     match kind {
         AdapterKind::Mock
         | AdapterKind::Openai
@@ -1928,7 +1928,7 @@ fn live_transport(
     mode: NetworkMode,
     broker: &Broker,
 ) -> Result<Live, StartError> {
-    live_transport_with_timeout(
+    live_transport_with_timeout(LiveTransportRequest {
         kind,
         provider,
         entry,
@@ -1936,25 +1936,36 @@ fn live_transport(
         session,
         mode,
         broker,
-        DEFAULT_PROVIDER_TIMEOUT_MS,
-    )
+        timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
+    })
 }
 
 /// The configured provider timeout used by the daemon and by `automata run`.
 #[cfg(test)]
 const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 120_000;
 
-#[allow(clippy::too_many_arguments)]
-fn live_transport_with_timeout(
+struct LiveTransportRequest<'a, 'b> {
     kind: AdapterKind,
-    provider: &str,
-    entry: &automata_config::ProviderEntry,
-    task: &str,
-    session: &SessionDir,
+    provider: &'a str,
+    entry: &'a automata_config::ProviderEntry,
+    task: &'a str,
+    session: &'a SessionDir,
     mode: NetworkMode,
-    broker: &Broker,
+    broker: &'b Broker,
     timeout_ms: u64,
-) -> Result<Live, StartError> {
+}
+
+fn live_transport_with_timeout(request: LiveTransportRequest<'_, '_>) -> Result<Live, StartError> {
+    let LiveTransportRequest {
+        kind,
+        provider,
+        entry,
+        task,
+        session,
+        mode,
+        broker,
+        timeout_ms,
+    } = request;
     if !has_live_transport(kind) {
         return Err(StartError::NoTransport { kind: kind.label() });
     }
@@ -2093,6 +2104,7 @@ fn live_transport_with_timeout(
 /// `StartError::Credential` for a source that is present and wrong - a loose
 /// file mode, a foreign owner, a malformed line - carrying the typed message,
 /// which never contains the value.
+#[must_use]
 pub fn credential_entry(
     provider: &str,
     entry: Option<&automata_config::ProviderEntry>,
@@ -2344,7 +2356,14 @@ fn run_with_layers(
                 session_mode.label(),
                 session_source.as_deref(),
             );
-            if run_failed(&report, invocation.allow_failed_calls) {
+            if run_failed(
+                &report,
+                if invocation.allow_failed_calls {
+                    FailedCallsPolicy::Allow
+                } else {
+                    FailedCallsPolicy::Disallow
+                },
+            ) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -2530,16 +2549,16 @@ fn start_run(invocation: &Invocation, admission: Admission) -> Result<RunSession
             return Err(ExitCode::from(2));
         }
     };
-    let live = match live_transport_with_timeout(
-        admission.admitted.kind,
-        &invocation.provider,
-        &admission.entry,
-        &invocation.task,
-        &session_dir,
-        mode_of(invocation, &config.providers),
-        &Broker::new(),
-        config.providers.timeout_ms,
-    ) {
+    let live = match live_transport_with_timeout(LiveTransportRequest {
+        kind: admission.admitted.kind,
+        provider: &invocation.provider,
+        entry: &admission.entry,
+        task: &invocation.task,
+        session: &session_dir,
+        mode: mode_of(invocation, &config.providers),
+        broker: &Broker::new(),
+        timeout_ms: config.providers.timeout_ms,
+    }) {
         Ok(live) => live,
         Err(error) => {
             output::err(&format!("automata run: {error}\n"));
@@ -3049,9 +3068,15 @@ impl Report {
 /// the model was told an error, and the digest says so. A workflow that stopped
 /// before its own end is the same kind of failure: the graph is the run's
 /// procedure, and a stopped graph did not complete it.
-fn run_failed(report: &Report, allow_failed_calls: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedCallsPolicy {
+    Disallow,
+    Allow,
+}
+
+fn run_failed(report: &Report, allow_failed_calls: FailedCallsPolicy) -> bool {
     !report.answered
-        || (!allow_failed_calls && report.failed != 0)
+        || (allow_failed_calls == FailedCallsPolicy::Disallow && report.failed != 0)
         || report
             .workflow
             .as_ref()
@@ -3124,6 +3149,13 @@ struct CellDigest {
     notices_truncated: bool,
     /// `out/<n>/`, where the cell's files are.
     artifacts: PathBuf,
+}
+
+/// Whether one dispatched call succeeded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallStatus {
+    Ok,
+    Failed,
 }
 
 /// One dispatched call, as the event log keeps it.
@@ -3288,7 +3320,7 @@ impl Tools for ReplTools {
             Err(error) => {
                 // Refused before it could run: still an attempt, and the log
                 // records it as one.
-                self.note(request.name(), raw, false, summary_of(&error));
+                self.note(request.name(), raw, CallStatus::Failed, summary_of(&error));
                 Err(error)
             }
         }
@@ -3322,21 +3354,26 @@ impl ReplTools {
                 self.note(
                     request.name(),
                     code,
-                    digest.status == "ok",
+                    if digest.status == "ok" {
+                        CallStatus::Ok
+                    } else {
+                        CallStatus::Failed
+                    },
                     cell_summary(&digest),
                 );
                 self.cells.borrow_mut().push(digest);
                 Ok(ToolOutput::text(reply))
             }
             Err(error) => {
-                self.note(request.name(), code, false, summary_of(&error));
+                self.note(request.name(), code, CallStatus::Failed, summary_of(&error));
                 Err(error)
             }
         }
     }
 
     /// Push one dispatch onto the record.
-    fn note(&self, tool: &str, arguments: &str, ok: bool, summary: String) {
+    fn note(&self, tool: &str, arguments: &str, status: CallStatus, summary: String) {
+        let ok = status == CallStatus::Ok;
         let stream_summary = self.visible(&summary);
         self.calls.borrow_mut().push(CallDigest {
             tool: tool.to_owned(),
@@ -4424,12 +4461,18 @@ fn artifact_report(root: &Path, session: &str) -> serde_json::Value {
 
 /// The result object printed by `--output json` and nested in the stream's
 /// final `result` event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunVerdict {
+    Failed,
+    Ok,
+}
+
 fn result_document(
     invocation: &Invocation,
     report: &Report,
     session_mode: &'static str,
     session_source: Option<&str>,
-    ok: bool,
+    verdict: RunVerdict,
     exit_code: u8,
     error: &serde_json::Value,
 ) -> serde_json::Value {
@@ -4464,7 +4507,7 @@ fn result_document(
         "schema": crate::run_schema::RESULT_SCHEMA,
         "version": crate::run_schema::SCHEMA_VERSION,
         "run": report.run.to_string(),
-        "ok": ok,
+        "ok": verdict == RunVerdict::Ok,
         "exit_code": exit_code,
         "session_name": invocation.session,
         "session_id": report.session_id.to_string(),
@@ -4511,14 +4554,25 @@ fn finish_run(
     session_mode: &'static str,
     session_source: Option<&str>,
 ) {
-    let failed = run_failed(report, invocation.allow_failed_calls);
+    let failed = run_failed(
+        report,
+        if invocation.allow_failed_calls {
+            FailedCallsPolicy::Allow
+        } else {
+            FailedCallsPolicy::Disallow
+        },
+    );
     let exit_code = u8::from(failed);
     let result = result_document(
         invocation,
         report,
         session_mode,
         session_source,
-        !failed,
+        if failed {
+            RunVerdict::Failed
+        } else {
+            RunVerdict::Ok
+        },
         exit_code,
         &serde_json::Value::Null,
     );
@@ -4578,7 +4632,7 @@ fn finish_error(
             &report,
             session_mode,
             session_source,
-            false,
+            RunVerdict::Failed,
             2,
             &serde_json::json!({"code": code, "message": message}),
         );
@@ -5380,7 +5434,7 @@ fn collect_body_runs(
 /// [`automata_kernel::artifact::ArtifactError`] when the directory cannot be listed,
 /// an entry cannot be inspected, or a flat body file cannot be removed.
 fn collect_flat_bodies(http: &SessionDir) -> Result<(), automata_kernel::artifact::ArtifactError> {
-    fn failed(
+    const fn failed(
         what: &'static str,
         path: PathBuf,
         source: std::io::Error,
@@ -7684,6 +7738,12 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TailTruncation {
+        Whole,
+        Truncated,
+    }
+
     /// A cell outcome with the fields the digest renderer reads.
     fn cell_outcome(
         root: &Path,
@@ -7691,7 +7751,7 @@ mod tests {
         stdout_bytes: u64,
         tail: &str,
         tail_bytes: u64,
-        truncated: bool,
+        truncated: TailTruncation,
     ) -> Result<CellOutcome, automata_kernel::ProtocolError> {
         Ok(CellOutcome {
             id: CellId::new("cell-1")?,
@@ -7709,7 +7769,7 @@ mod tests {
             tail: Tail {
                 text: tail.to_owned(),
                 bytes: tail_bytes,
-                truncated,
+                truncated: truncated == TailTruncation::Truncated,
             },
             stderr_notices: Vec::new(),
             notices_dropped: 0,
@@ -7727,7 +7787,7 @@ mod tests {
     #[test]
     fn the_cell_reply_carries_the_tail_the_byte_counts_and_the_artifact() -> Fallible {
         let root = Path::new("/tmp/opencode/p137/session");
-        let outcome = cell_outcome(root, "3", 6, "hello\n", 6, false)?;
+        let outcome = cell_outcome(root, "3", 6, "hello\n", 6, TailTruncation::Whole)?;
         let rendered = render_cell(&digest_of(&outcome));
         for expected in [
             "cell cell-1 ok",
@@ -7753,7 +7813,14 @@ mod tests {
         // What the kernel hands the dispatcher for a 200 KiB stdout: the real
         // file length, and at most TAIL_CAP_BYTES of text.
         let tail = "x".repeat(automata_kernel::TAIL_CAP_BYTES);
-        let outcome = cell_outcome(root, "<no value>", 204_800, &tail, 204_800, true)?;
+        let outcome = cell_outcome(
+            root,
+            "<no value>",
+            204_800,
+            &tail,
+            204_800,
+            TailTruncation::Truncated,
+        )?;
         let rendered = render_cell(&digest_of(&outcome));
         assert!(
             rendered.len() <= DIGEST_BOUND_BYTES,
@@ -7924,7 +7991,7 @@ mod tests {
         let long_path = "/a".repeat(2_000);
         let root = Path::new(&long_path);
         let value = "v".repeat(automata_kernel::protocol::RESULT_INLINE_CAP_CHARS);
-        let outcome = cell_outcome(root, &value, 0, "", 0, false)?;
+        let outcome = cell_outcome(root, &value, 0, "", 0, TailTruncation::Whole)?;
         let rendered = render_cell(&digest_of(&outcome));
         assert!(
             rendered.len() > DIGEST_BOUND_BYTES,
@@ -7957,7 +8024,7 @@ mod tests {
     fn a_sixteen_kib_of_four_byte_characters_is_clipped_to_the_value_budget() -> Fallible {
         let root = Path::new("/tmp/opencode/p137/session");
         let value = "😀".repeat(16_384);
-        let outcome = cell_outcome(root, &value, 0, "", 0, false)?;
+        let outcome = cell_outcome(root, &value, 0, "", 0, TailTruncation::Whole)?;
         let rendered = render_cell(&digest_of(&outcome));
         assert!(
             rendered.contains("value clipped: "),

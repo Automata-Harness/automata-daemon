@@ -43,6 +43,81 @@ use crate::{ActionError, MAX_PROMPT_CHARS};
 
 type SocketClient = Client<BufReader<UnixStream>, UnixStream>;
 
+/// Which snapshot fields the web adapter returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotProfile {
+    /// Every field.
+    Full,
+    /// Only the frequently polled fields.
+    Lean,
+}
+
+impl SnapshotProfile {
+    pub const fn is_lean(self) -> bool {
+        matches!(self, Self::Lean)
+    }
+}
+
+impl From<bool> for SnapshotProfile {
+    fn from(lean: bool) -> Self {
+        if lean { Self::Lean } else { Self::Full }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionActivity {
+    Active,
+    Inactive,
+}
+
+impl SessionActivity {
+    const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+impl From<bool> for SessionActivity {
+    fn from(active: bool) -> Self {
+        if active { Self::Active } else { Self::Inactive }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceRestore {
+    Restore,
+    Skip,
+}
+
+impl From<bool> for WorkspaceRestore {
+    fn from(restore: bool) -> Self {
+        if restore { Self::Restore } else { Self::Skip }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOrigin {
+    Live,
+    Replay,
+}
+
+impl EventOrigin {
+    const fn is_replay(self) -> bool {
+        matches!(self, Self::Replay)
+    }
+}
+
+impl From<bool> for EventOrigin {
+    fn from(replay: bool) -> Self {
+        if replay { Self::Replay } else { Self::Live }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketWait {
+    Wait,
+    Immediate,
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -502,7 +577,7 @@ fn unmeasured_context() -> Value {
 /// Snapshot entry for one session tab or sidebar item. The tab strip reads the
 /// same rich metadata as the hover card, so every surface renders the same
 /// title, identity, branch, model, agent, status, cell count and context.
-fn session_summary(session: &DaemonSession, active: bool, workspace: &str) -> Value {
+fn session_summary(session: &DaemonSession, activity: SessionActivity, workspace: &str) -> Value {
     let context = &session.context;
     let window = context.get("window").cloned().unwrap_or_else(|| json!(0));
     let measured = context
@@ -517,7 +592,7 @@ fn session_summary(session: &DaemonSession, active: bool, workspace: &str) -> Va
         "title": session.title,
         "status": session.status,
         "cells": session.cells,
-        "active": active,
+        "active": activity.is_active(),
         "updated_at": session.updated_at,
         "branch": session.branch,
         "model": session.model,
@@ -616,18 +691,18 @@ impl DaemonUi {
     }
 
     fn snapshot(&self) -> Value {
-        self.snapshot_with(false)
+        self.snapshot_with(SnapshotProfile::Full)
     }
 
     fn snapshot_tui(&self) -> Value {
-        self.snapshot_with(true)
+        self.snapshot_with(SnapshotProfile::Lean)
     }
 
-    fn snapshot_with(&self, lean: bool) -> Value {
+    fn snapshot_with(&self, profile: SnapshotProfile) -> Value {
         #[cfg(test)]
         SNAPSHOT_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
         let active = self.sessions.get(&self.active);
-        let parts = self.snapshot_parts(active, lean);
+        let parts = self.snapshot_parts(active, profile);
         let status = snapshot_status(active);
         let run_state = active.map_or(Value::Null, |session| {
             json!({
@@ -683,7 +758,7 @@ impl DaemonUi {
         finish_snapshot(
             &mut snapshot,
             active,
-            lean,
+            profile,
             parts,
             self.workspace_path.as_str(),
             self.revision,
@@ -695,40 +770,53 @@ impl DaemonUi {
         ids.iter()
             .filter_map(|id| self.sessions.get(id))
             .map(|session| {
-                session_summary(session, session.id == self.active, &self.workspace_path)
+                session_summary(
+                    session,
+                    SessionActivity::from(session.id == self.active),
+                    &self.workspace_path,
+                )
             })
             .collect()
     }
 
-    fn snapshot_parts(&self, active: Option<&DaemonSession>, lean: bool) -> SnapshotParts {
+    fn snapshot_parts(
+        &self,
+        active: Option<&DaemonSession>,
+        profile: SnapshotProfile,
+    ) -> SnapshotParts {
         let sessions = self.session_rows(&self.order);
         let open_sessions = self.session_rows(&self.open_sessions);
         let transcript_slice = active.map_or(&[][..], |session| session.transcript.as_slice());
         let transcript_total = transcript_slice.len();
-        let (transcript_start, transcript_blocks) = if lean {
+        let (transcript_start, transcript_blocks) = if profile.is_lean() {
             tui_transcript_window(transcript_slice)
         } else {
             (0, transcript_slice)
         };
-        let repl = snapshot_repl_payload(active, lean, transcript_slice, transcript_blocks);
-        let instructions = snapshot_instructions(active, lean);
+        let repl = snapshot_repl_payload(active, profile, transcript_slice, transcript_blocks);
+        let instructions = snapshot_instructions(active, profile);
         let active_id = active.map_or("", |session| session.id.as_str()).to_owned();
         // Project terminals once from the live transcript slice. Building a
         // detached transcript clone first made every REPL/terminal snapshot pay
         // for two full history copies before serialisation. The lean snapshot
         // keeps only a bounded event tail and drops the redundant runs list.
-        let (terminal_projection, terminal_deltas) = if lean {
+        let (terminal_projection, terminal_deltas) = if profile.is_lean() {
             (
                 crate::terminal::project_terminals_lean(
                     transcript_slice,
                     &active_id,
-                    false,
+                    crate::terminal::TerminalAccess::Writable,
                     self.revision,
                 ),
                 Vec::new(),
             )
         } else {
-            crate::terminal::project_terminals(transcript_slice, &active_id, false, self.revision)
+            crate::terminal::project_terminals(
+                transcript_slice,
+                &active_id,
+                crate::terminal::TerminalAccess::Writable,
+                self.revision,
+            )
         };
         let symbols: Vec<Value> = active.map_or_else(Vec::new, |session| {
             session
@@ -740,12 +828,12 @@ impl DaemonUi {
         let subagents: Vec<Value> =
             active.map_or_else(Vec::new, |session| session.subagents.clone());
         let queue: Vec<Value> = active.map_or_else(Vec::new, |session| session.queue.clone());
-        let hidden_transcript: Vec<Value> = if lean {
+        let hidden_transcript: Vec<Value> = if profile.is_lean() {
             Vec::new()
         } else {
             active.map_or_else(Vec::new, |session| session.hidden_transcript.clone())
         };
-        let run_events = if lean {
+        let run_events = if profile.is_lean() {
             Vec::new()
         } else {
             active.map_or_else(Vec::new, |session| session.run_events.clone())
@@ -994,7 +1082,7 @@ fn provider_presence_map(report: &BudgetReport) -> std::collections::BTreeMap<St
         .collect()
 }
 
-fn parse_rewind_request(action: &Value) -> Result<(String, usize, bool), ActionError> {
+fn parse_rewind_request(action: &Value) -> Result<(String, usize, WorkspaceRestore), ActionError> {
     let expected_revision = action
         .get("expected_revision")
         .and_then(Value::as_str)
@@ -1014,13 +1102,17 @@ fn parse_rewind_request(action: &Value) -> Result<(String, usize, bool), ActionE
         .get("restore_workspace")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok((expected_revision, index, restore_workspace))
+    Ok((
+        expected_revision,
+        index,
+        WorkspaceRestore::from(restore_workspace),
+    ))
 }
 
 fn prepare_rewind_target(
     session: &DaemonSession,
     index: usize,
-    restore_workspace: bool,
+    restore_workspace: WorkspaceRestore,
 ) -> Result<
     (
         String,
@@ -1055,7 +1147,7 @@ fn prepare_rewind_target(
         ));
     };
     let hidden = session.transcript.len().saturating_sub(index + 1);
-    let restore_checkpoint = if restore_workspace {
+    let restore_checkpoint = if matches!(restore_workspace, WorkspaceRestore::Restore) {
         let checkpoint = session
             .workspace_checkpoints
             .get(&kept_id)
@@ -1155,7 +1247,7 @@ impl DaemonRuntime {
         socket: PathBuf,
         signals: broadcast::Sender<crate::ChangeSignal>,
     ) -> Result<Arc<Self>, String> {
-        let client = connect_socket(&socket, true)?;
+        let client = connect_socket(&socket, SocketWait::Wait)?;
         Self::bootstrap(workspace, socket, client, None, signals)
     }
 
@@ -1284,7 +1376,7 @@ impl DaemonRuntime {
         // serve events is reported at startup rather than silently never
         // updating the UI.
         {
-            let mut probe = connect_socket(&self.socket, false)?;
+            let mut probe = connect_socket(&self.socket, SocketWait::Immediate)?;
             let _: Subscription = probe
                 .call(
                     Method::Subscribe,
@@ -1301,7 +1393,8 @@ impl DaemonRuntime {
             .spawn(move || {
                 let mut cursor = 0_u64;
                 loop {
-                    let Ok(mut subscriber) = connect_socket(&runtime.socket, false) else {
+                    let Ok(mut subscriber) = connect_socket(&runtime.socket, SocketWait::Immediate)
+                    else {
                         thread::sleep(Duration::from_millis(150));
                         continue;
                     };
@@ -1329,7 +1422,7 @@ impl DaemonRuntime {
                                     cursor = event.seq;
                                 }
                                 let replay = event.seq <= page_end;
-                                runtime.apply_event(&event, replay);
+                                runtime.apply_event(&event, EventOrigin::from(replay));
                                 if more && cursor >= page_end {
                                     break;
                                 }
@@ -1659,7 +1752,7 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    fn apply_event(&self, event: &EventEnvelope, replay: bool) {
+    fn apply_event(&self, event: &EventEnvelope, replay: EventOrigin) {
         {
             let mut ui = lock(&self.state);
             if event.seq <= ui.last_seq {
@@ -1716,7 +1809,7 @@ impl DaemonRuntime {
     fn apply_event_to_session(
         session: &mut DaemonSession,
         event: &EventEnvelope,
-        replay: bool,
+        replay: EventOrigin,
         pending_checkpoint: Option<crate::checkpoint::WorkspaceCheckpoint>,
     ) -> EventOutcome {
         let mut outcome = EventOutcome::default();
@@ -1761,7 +1854,9 @@ impl DaemonRuntime {
             "display" => Self::apply_display_event(session, event),
             "context.round" => Self::apply_context_round_event(session, event),
             "tool_call.started" => Self::apply_tool_call_started_event(session, event, replay),
-            "tool_call.finished" if replay => Self::apply_tool_call_finished_replay(session, event),
+            "tool_call.finished" if replay.is_replay() => {
+                Self::apply_tool_call_finished_replay(session, event);
+            }
             "cell.finished" => Self::apply_cell_finished_event(session, event),
             "ask.asked" => Self::apply_ask_asked_event(session, event, replay),
             "ask.answered" => Self::apply_ask_answered_event(session, event, replay),
@@ -1950,13 +2045,13 @@ impl DaemonRuntime {
     fn apply_prompt_submitted_event(
         session: &mut DaemonSession,
         event: &EventEnvelope,
-        replay: bool,
+        replay: EventOrigin,
         pending_checkpoint: Option<crate::checkpoint::WorkspaceCheckpoint>,
     ) {
         let data = &event.data;
         session.status = String::from("streaming");
-        session.run_active = !replay;
-        session.run_phase = if replay {
+        session.run_active = !replay.is_replay();
+        session.run_phase = if replay.is_replay() {
             String::new()
         } else {
             String::from("waiting_model")
@@ -2087,11 +2182,15 @@ impl DaemonRuntime {
             }
         }
     }
-    fn apply_run_started_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+    fn apply_run_started_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: EventOrigin,
+    ) {
         let data = &event.data;
         session.status = String::from("streaming");
-        session.run_active = !replay;
-        session.run_phase = if replay {
+        session.run_active = !replay.is_replay();
+        session.run_phase = if replay.is_replay() {
             String::new()
         } else {
             String::from("waiting_model")
@@ -2102,11 +2201,15 @@ impl DaemonRuntime {
         session.delta_block = None;
         session.section_open = false;
     }
-    fn apply_turn_delta_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+    fn apply_turn_delta_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: EventOrigin,
+    ) {
         let data = &event.data;
         let text = data.get("text").and_then(Value::as_str).unwrap_or("");
         if !text.is_empty() {
-            if !replay {
+            if !replay.is_replay() {
                 session.run_active = true;
                 session.run_phase = String::from("streaming");
                 session.last_activity_ms = now_ms();
@@ -2138,9 +2241,9 @@ impl DaemonRuntime {
     fn apply_reasoning_delta_event(
         session: &mut DaemonSession,
         event: &EventEnvelope,
-        replay: bool,
+        replay: EventOrigin,
     ) {
-        if !replay {
+        if !replay.is_replay() {
             session.run_active = true;
             session.run_phase = String::from("streaming");
             session.last_activity_ms = now_ms();
@@ -2214,11 +2317,11 @@ impl DaemonRuntime {
     fn apply_tool_call_started_event(
         session: &mut DaemonSession,
         event: &EventEnvelope,
-        replay: bool,
+        replay: EventOrigin,
     ) {
         let data = &event.data;
         let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
-        if !replay {
+        if !replay.is_replay() {
             session.run_active = true;
             session.run_phase = String::from("tool");
             session.last_activity_ms = now_ms();
@@ -2316,7 +2419,11 @@ impl DaemonRuntime {
             }
         }
     }
-    fn apply_ask_asked_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+    fn apply_ask_asked_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: EventOrigin,
+    ) {
         let data = &event.data;
         let question = data
             .get("question")
@@ -2344,12 +2451,16 @@ impl DaemonRuntime {
             "state": "pending"
         }));
         session.status = String::from("permission");
-        if !replay {
+        if !replay.is_replay() {
             session.run_phase = String::from("permission");
             session.last_activity_ms = now_ms();
         }
     }
-    fn apply_ask_answered_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+    fn apply_ask_answered_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: EventOrigin,
+    ) {
         let data = &event.data;
         let question = data.get("question").and_then(Value::as_str).unwrap_or("");
         let state = data
@@ -2375,7 +2486,7 @@ impl DaemonRuntime {
         }
         if session.status == "permission" {
             session.status = String::from("streaming");
-            if !replay {
+            if !replay.is_replay() {
                 session.run_phase = String::from("tool");
                 session.last_activity_ms = now_ms();
             }
@@ -3682,10 +3793,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn connect_socket(socket: &Path, timeout: bool) -> Result<SocketClient, String> {
+fn connect_socket(socket: &Path, wait: SocketWait) -> Result<SocketClient, String> {
     let stream = UnixStream::connect(socket)
         .map_err(|error| format!("cannot connect to {}: {error}", socket.display()))?;
-    if timeout {
+    if matches!(wait, SocketWait::Wait) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
     }
@@ -3796,7 +3907,7 @@ fn attach_or_spawn(
     trust_record: Option<&Path>,
 ) -> Result<(SocketClient, Option<Child>), String> {
     if socket.exists()
-        && let Ok(client) = connect_socket(socket, true)
+        && let Ok(client) = connect_socket(socket, SocketWait::Wait)
     {
         return Ok((client, None));
     }
@@ -3854,7 +3965,7 @@ fn attach_or_spawn(
         .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if let Ok(client) = connect_socket(socket, true) {
+        if let Ok(client) = connect_socket(socket, SocketWait::Wait) {
             return Ok((client, Some(child)));
         }
         thread::sleep(Duration::from_millis(30));
@@ -3875,12 +3986,13 @@ fn attach_or_spawn(
 #[cfg(test)]
 mod tests {
     use super::{
-        DaemonRuntime, DaemonSession, DaemonUi, SNAPSHOT_BUILDS, TUI_TRANSCRIPT_WINDOW_BLOCKS,
-        TUI_TRANSCRIPT_WINDOW_BYTES, apply_closing_display, apply_reasoning_block,
-        apply_reasoning_delta, apply_reasoning_finished, apply_section_event,
-        ask_reply_from_action, context_from_view, ensure_section, fork_session_projection,
-        hide_rewound_suffix, invalidate_after_rewind, push_injected_system_block, push_run_recap,
-        restore_rewound_suffix, run_recap_text, transcript_page_value, tui_transcript_window,
+        DaemonRuntime, DaemonSession, DaemonUi, EventOrigin, SNAPSHOT_BUILDS,
+        TUI_TRANSCRIPT_WINDOW_BLOCKS, TUI_TRANSCRIPT_WINDOW_BYTES, apply_closing_display,
+        apply_reasoning_block, apply_reasoning_delta, apply_reasoning_finished,
+        apply_section_event, ask_reply_from_action, context_from_view, ensure_section,
+        fork_session_projection, hide_rewound_suffix, invalidate_after_rewind,
+        push_injected_system_block, push_run_recap, restore_rewound_suffix, run_recap_text,
+        transcript_page_value, tui_transcript_window,
     };
     use crate::ChangeSignal;
     use automata_core::SessionId;
@@ -3894,9 +4006,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::sync::broadcast;
 
-    fn runtime_for_test(ui: DaemonUi) -> (Arc<DaemonRuntime>, broadcast::Receiver<ChangeSignal>) {
-        let (stream, _peer) = UnixStream::pair().expect("socket pair");
-        let reader = BufReader::new(stream.try_clone().expect("dup stream"));
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn runtime_for_test(
+        ui: DaemonUi,
+    ) -> Result<(Arc<DaemonRuntime>, broadcast::Receiver<ChangeSignal>), Box<dyn std::error::Error>>
+    {
+        let (stream, _peer) = UnixStream::pair()?;
+        let reader = BufReader::new(stream.try_clone()?);
         let client = Client::new(reader, stream);
         let (signals, receiver) = broadcast::channel(8);
         let runtime = Arc::new(DaemonRuntime {
@@ -3907,59 +4024,61 @@ mod tests {
             signals,
             child: Mutex::new(None),
         });
-        (runtime, receiver)
+        Ok((runtime, receiver))
     }
 
     #[test]
-    fn replayed_run_without_terminal_event_is_interrupted_not_streaming() {
+    fn replayed_run_without_terminal_event_is_interrupted_not_streaming() -> TestResult {
         let mut ui = DaemonUi::new();
         let session = SessionId::generate().to_string();
         ui.active = session.clone();
         ui.ensure_session(&session);
-        let (runtime, _receiver) = runtime_for_test(ui);
+        let (runtime, _receiver) = runtime_for_test(ui)?;
         runtime.apply_event(
             &EventEnvelope {
                 seq: 1,
-                session: Some(SessionId::parse(&session).expect("session id")),
+                session: Some(SessionId::parse(&session)?),
                 kind: String::from("prompt.submitted"),
                 data: json!({"text": "hi", "origin": "user"}),
             },
-            true,
+            EventOrigin::Replay,
         );
         let snapshot = runtime.snapshot_tui();
         assert_eq!(snapshot["status"], json!("interrupted"));
         assert_eq!(snapshot["run_state"]["active"], json!(false));
+        Ok(())
     }
 
     #[test]
-    fn a_delta_event_signals_without_building_a_snapshot() {
+    fn a_delta_event_signals_without_building_a_snapshot() -> TestResult {
         let mut ui = DaemonUi::new();
         let session = SessionId::generate().to_string();
         ui.active = session.clone();
         ui.ensure_session(&session);
-        let (runtime, mut receiver) = runtime_for_test(ui);
+        let (runtime, mut receiver) = runtime_for_test(ui)?;
         let before = SNAPSHOT_BUILDS.with(std::cell::Cell::get);
         let revision_before = super::lock(&runtime.state).revision;
         runtime.apply_event(
             &EventEnvelope {
                 seq: 1,
-                session: Some(SessionId::parse(&session).expect("session id")),
+                session: Some(SessionId::parse(&session)?),
                 kind: String::from("turn.delta"),
                 data: json!({"run": "run_1", "call": 1, "attempt": 1, "text": "hi"}),
             },
-            false,
+            EventOrigin::Live,
         );
         let after = SNAPSHOT_BUILDS.with(std::cell::Cell::get);
         assert_eq!(after, before, "a delta broadcast must not build a snapshot");
-        let signal = receiver.try_recv().expect("revision signal");
+        let signal = receiver.try_recv()?;
         assert!(
             signal.revision > revision_before,
             "the signal names the advanced revision"
         );
+        Ok(())
     }
 
     #[test]
-    fn an_injected_agent_switch_is_a_collapsed_system_block() {
+    fn an_injected_agent_switch_is_a_collapsed_system_block() -> TestResult {
         let mut ui = DaemonUi::new();
         let session = ui.ensure_session("sess_switch");
         session.transcript.push(json!({
@@ -3982,10 +4101,11 @@ mod tests {
         assert_eq!(block["text"], "[agent switch] line one\nline two");
         assert_eq!(block["collapsed"], true);
         assert_eq!(session.transcript[1]["id"], "user-pending-1");
+        Ok(())
     }
 
     #[test]
-    fn recap_names_steps_calls_and_outcome_since_the_latest_prompt() {
+    fn recap_names_steps_calls_and_outcome_since_the_latest_prompt() -> TestResult {
         let transcript = vec![
             json!({"type": "user", "id": "u0", "text": "old task"}),
             json!({"type": "section", "title": "Old work"}),
@@ -4002,10 +4122,11 @@ mod tests {
             "Session recap: 2 steps (Fix parser tests; Run checks); 2 tool calls, 1 failed; answered."
         );
         assert!(!text.contains("Old work"), "{text}");
+        Ok(())
     }
 
     #[test]
-    fn recap_is_appended_after_the_answer_outside_the_activity_section() {
+    fn recap_is_appended_after_the_answer_outside_the_activity_section() -> TestResult {
         let mut ui = DaemonUi::new();
         let session = ui.ensure_session("sess_recap");
         session
@@ -4017,14 +4138,15 @@ mod tests {
         session.section_open = true;
         push_run_recap(session, 7, "stop.cancelled");
         assert!(!session.section_open);
-        let last = session.transcript.last().expect("a recap block");
+        let last = session.transcript.last().ok_or("a recap block missing")?;
         assert_eq!(last["type"], "recap");
         assert_eq!(last["id"], "recap-7");
         assert_eq!(last["text"], "Session recap: 1 tool call; cancelled.");
+        Ok(())
     }
 
     #[test]
-    fn context_projection_uses_provider_measurement_and_unknown_before_first_call() {
+    fn context_projection_uses_provider_measurement_and_unknown_before_first_call() -> TestResult {
         let unknown = context_from_view(None);
         assert!(unknown["used"].is_null());
         assert!(unknown["percent"].is_null());
@@ -4047,10 +4169,11 @@ mod tests {
         }));
         assert_eq!(capped["percent"], 100, "window meter stays bounded");
         assert_eq!(capped["used"], 200_000);
+        Ok(())
     }
 
     #[test]
-    fn lean_snapshot_omits_heavy_tab_payloads() {
+    fn lean_snapshot_omits_heavy_tab_payloads() -> TestResult {
         let mut ui = DaemonUi::new();
         ui.active = String::from("sess_test");
         let session = ui.ensure_session("sess_test");
@@ -4088,16 +4211,17 @@ mod tests {
         assert!(lean.get("terminal_deltas").is_none());
         assert!(lean.get("hidden_transcript").is_none());
         assert_eq!(lean["context"]["rounds"][0]["turn"], 1);
-        let full_bytes = serde_json::to_string(&full).expect("full snapshot").len();
-        let lean_bytes = serde_json::to_string(&lean).expect("lean snapshot").len();
+        let full_bytes = serde_json::to_string(&full)?.len();
+        let lean_bytes = serde_json::to_string(&lean)?.len();
         assert!(
             lean_bytes < full_bytes / 2,
             "lean snapshot {lean_bytes} bytes should be far smaller than {full_bytes}"
         );
+        Ok(())
     }
 
     #[test]
-    fn lean_snapshot_windows_the_transcript_and_serves_older_pages() {
+    fn lean_snapshot_windows_the_transcript_and_serves_older_pages() -> TestResult {
         let mut ui = DaemonUi::new();
         ui.active = String::from("sess_window");
         let blocks: Vec<Value> = (0..100)
@@ -4115,11 +4239,10 @@ mod tests {
         let full = ui.snapshot();
         assert_eq!(full["transcript"].as_array().map_or(0, Vec::len), 100);
         let lean = ui.snapshot_tui();
-        let window = lean["transcript"].as_array().expect("window");
+        let window = lean["transcript"].as_array().ok_or("window missing")?;
         assert!(window.len() <= TUI_TRANSCRIPT_WINDOW_BLOCKS);
         assert_ne!(window.as_slice(), &[] as &[Value]);
-        let start =
-            usize::try_from(lean["transcript_start"].as_u64().expect("start")).expect("usize");
+        let start = usize::try_from(lean["transcript_start"].as_u64().ok_or("start missing")?)?;
         assert_eq!(lean["transcript_total"], 100);
         assert_eq!(lean["transcript_windowed"], true);
         assert_eq!(start + window.len(), 100);
@@ -4137,10 +4260,11 @@ mod tests {
         let tail = transcript_page_value("sess_window", &blocks, None, 5);
         assert_eq!(tail["start"], 95);
         assert_eq!(tail["blocks"][4]["id"], "say-99");
+        Ok(())
     }
 
     #[test]
-    fn lean_terminal_projection_matches_the_trimmed_full_projection() {
+    fn lean_terminal_projection_matches_the_trimmed_full_projection() -> TestResult {
         let mut transcript = vec![json!({"type": "user", "id": "u0", "text": "start"})];
         for n in 0..200 {
             let state = if n % 7 == 0 { "error" } else { "ok" };
@@ -4160,18 +4284,28 @@ mod tests {
             }
             transcript.push(block);
         }
-        let full = crate::terminal::trim_terminals_for_lean(
-            crate::terminal::project_terminals_light(&transcript, "sess", false, 1),
+        let full =
+            crate::terminal::trim_terminals_for_lean(crate::terminal::project_terminals_light(
+                &transcript,
+                "sess",
+                crate::terminal::TerminalAccess::Writable,
+                1,
+            ));
+        let lean = crate::terminal::project_terminals_lean(
+            &transcript,
+            "sess",
+            crate::terminal::TerminalAccess::Writable,
+            1,
         );
-        let lean = crate::terminal::project_terminals_lean(&transcript, "sess", false, 1);
         assert_eq!(
             lean, full,
             "lean projection must match trimmed full projection"
         );
+        Ok(())
     }
 
     #[test]
-    fn lean_snapshot_bounds_terminal_history() {
+    fn lean_snapshot_bounds_terminal_history() -> TestResult {
         let mut ui = DaemonUi::new();
         ui.active = String::from("sess_long");
         let session = ui.ensure_session("sess_long");
@@ -4189,10 +4323,10 @@ mod tests {
         }
         session.cells = 220;
         let lean = ui.snapshot_tui();
-        let terminals = lean["terminals"].as_array().expect("terminals");
+        let terminals = lean["terminals"].as_array().ok_or("terminals missing")?;
         assert_ne!(terminals.as_slice(), &[] as &[Value]);
         for terminal in terminals {
-            let events = terminal["events"].as_array().expect("events");
+            let events = terminal["events"].as_array().ok_or("events missing")?;
             assert!(
                 events.len() <= crate::terminal::LEAN_TERMINAL_EVENT_LIMIT,
                 "lean terminal events {} exceed the cap {}",
@@ -4204,27 +4338,30 @@ mod tests {
                 "the redundant runs list must be dropped in the lean snapshot"
             );
         }
-        let annotations = lean["repl"]["annotations"].as_array().expect("annotations");
+        let annotations = lean["repl"]["annotations"]
+            .as_array()
+            .ok_or("annotations missing")?;
         assert_eq!(
             annotations.len(),
             0,
             "all cell annotations in the fixture are empty"
         );
-        let window = lean["transcript"].as_array().expect("window");
+        let window = lean["transcript"].as_array().ok_or("window missing")?;
         assert!(window.len() <= TUI_TRANSCRIPT_WINDOW_BLOCKS);
         assert!(
             lean["run"]["events"].as_array().is_some_and(Vec::is_empty),
             "the lean snapshot must not carry the per-turn run event log"
         );
-        let bytes = serde_json::to_string(&lean).expect("lean snapshot").len();
+        let bytes = serde_json::to_string(&lean)?.len();
         assert!(
             bytes < 160 * 1024,
             "lean snapshot for 220 cells grew to {bytes} bytes"
         );
+        Ok(())
     }
 
     #[test]
-    fn transcript_window_keeps_the_newest_block_past_the_byte_budget() {
+    fn transcript_window_keeps_the_newest_block_past_the_byte_budget() -> TestResult {
         let blocks = vec![json!({
             "type": "say",
             "id": "big",
@@ -4233,10 +4370,11 @@ mod tests {
         let (start, window) = tui_transcript_window(&blocks);
         assert_eq!(start, 0);
         assert_eq!(window.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn a_closing_display_replaces_the_raw_json_say_block() {
+    fn a_closing_display_replaces_the_raw_json_say_block() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_test"),
             String::from("Fix the parser"),
@@ -4256,7 +4394,7 @@ mod tests {
             "questions": [],
             "prose": "Yes, finished.",
         });
-        let object = fact.as_object().expect("the fact is an object");
+        let object = fact.as_object().ok_or("the fact is an object missing")?;
         apply_closing_display(
             &mut session.transcript,
             &mut session.delta_block,
@@ -4269,21 +4407,21 @@ mod tests {
         assert_eq!(session.transcript[0]["prose"], "Yes, finished.");
         assert_eq!(session.transcript[0]["id"], "closing-42");
         assert!(session.delta_block.is_none());
+        Ok(())
     }
 
     #[test]
-    fn an_ask_answer_action_builds_each_reply_shape() {
-        let by_index = ask_reply_from_action(&json!({"index": 1})).expect("index reply");
+    fn an_ask_answer_action_builds_each_reply_shape() -> TestResult {
+        let by_index = ask_reply_from_action(&json!({"index": 1}))?;
         assert_eq!(by_index.index, Some(1));
         assert!(!by_index.decline);
         assert!(by_index.text.is_none());
 
-        let by_text =
-            ask_reply_from_action(&json!({"text": "the second board"})).expect("text reply");
+        let by_text = ask_reply_from_action(&json!({"text": "the second board"}))?;
         assert_eq!(by_text.text.as_deref(), Some("the second board"));
         assert!(by_text.index.is_none());
 
-        let declined = ask_reply_from_action(&json!({"decline": true})).expect("decline reply");
+        let declined = ask_reply_from_action(&json!({"decline": true}))?;
         assert!(declined.decline);
 
         for bad in [
@@ -4297,10 +4435,11 @@ mod tests {
                 "invalid answer accepted: {bad}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn the_snapshot_carries_the_active_goal() {
+    fn the_snapshot_carries_the_active_goal() -> TestResult {
         let mut ui = super::DaemonUi::new();
         let session = ui.ensure_session("sess_goal");
         session.goal = json!({"objective": "finish", "status": "active"});
@@ -4308,10 +4447,11 @@ mod tests {
         let snapshot = ui.snapshot();
         assert_eq!(snapshot["goal"]["status"], "active");
         assert_eq!(snapshot["goal"]["objective"], "finish");
+        Ok(())
     }
 
     #[test]
-    fn a_closing_display_appends_when_no_say_block_is_open() {
+    fn a_closing_display_appends_when_no_say_block_is_open() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_test"),
             String::from("Fix the parser"),
@@ -4322,15 +4462,16 @@ mod tests {
             "suggestions": [],
             "questions": ["ship it?"],
         });
-        let object = fact.as_object().expect("the fact is an object");
+        let object = fact.as_object().ok_or("the fact is an object missing")?;
         apply_closing_display(&mut session.transcript, &mut session.delta_block, 7, object);
         assert_eq!(session.transcript.len(), 1);
         assert_eq!(session.transcript[0]["type"], "closing");
         assert_eq!(session.transcript[0]["questions"][0], "ship it?");
+        Ok(())
     }
 
     #[test]
-    fn reasoning_deltas_build_one_thought_block_without_answer_text() {
+    fn reasoning_deltas_build_one_thought_block_without_answer_text() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_thought"),
             String::from("Think"),
@@ -4357,10 +4498,11 @@ mod tests {
             session.delta_block.is_none(),
             "reasoning must not create answer text"
         );
+        Ok(())
     }
 
     #[test]
-    fn implicit_section_is_retitled_by_the_first_model_section() {
+    fn implicit_section_is_retitled_by_the_first_model_section() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_section"),
             String::from("Sections"),
@@ -4392,10 +4534,11 @@ mod tests {
         apply_section_event(&mut session, 3, "Next step", "");
         assert_eq!(session.transcript.len(), 3);
         assert_eq!(session.transcript[2]["title"], "Next step");
+        Ok(())
     }
 
     #[test]
-    fn rewind_invalidates_context_rounds_and_stream_block_handles() {
+    fn rewind_invalidates_context_rounds_and_stream_block_handles() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_rewind"),
             String::from("Rewind"),
@@ -4418,10 +4561,11 @@ mod tests {
         assert!(session.reasoning_run.is_none());
         assert!(session.current_run.is_none());
         assert_eq!(session.context["rounds"], json!([]));
+        Ok(())
     }
 
     #[test]
-    fn rewind_hides_suffix_but_keeps_it_in_debug_archive() {
+    fn rewind_hides_suffix_but_keeps_it_in_debug_archive() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_rewind"),
             String::from("Rewind"),
@@ -4441,10 +4585,11 @@ mod tests {
         assert_eq!(session.hidden_transcript.len(), 2);
         assert_eq!(session.hidden_transcript[0]["text"], "hidden one");
         assert_eq!(session.hidden_transcript[1]["text"], "hidden two");
+        Ok(())
     }
 
     #[test]
-    fn undo_rewind_restores_hidden_suffix_and_fork_copies_retained_prefix() {
+    fn undo_rewind_restores_hidden_suffix_and_fork_copies_retained_prefix() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_rewind"),
             String::from("Rewind"),
@@ -4481,10 +4626,11 @@ mod tests {
         assert_eq!(session.transcript[2]["id"], "u2");
         assert_eq!(session.hidden_transcript, Vec::<Value>::new());
         assert_eq!(session.rewind_hidden_count, 0);
+        Ok(())
     }
 
     #[test]
-    fn opaque_reasoning_blocks_get_an_unavailable_label_block() {
+    fn opaque_reasoning_blocks_get_an_unavailable_label_block() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_reasoning"),
             String::from("Reasoning"),
@@ -4511,10 +4657,11 @@ mod tests {
             &json!({"run": "run-2", "kind": "thinking", "displayable": true}),
         );
         assert_eq!(session.transcript.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn reasoning_and_answers_split_by_call_in_event_order() {
+    fn reasoning_and_answers_split_by_call_in_event_order() -> TestResult {
         let mut session = DaemonSession::new(
             String::from("sess_calls"),
             String::from("Calls"),
@@ -4542,6 +4689,7 @@ mod tests {
         assert_eq!(session.transcript[0]["text"], "plan one");
         assert_eq!(session.transcript[2]["text"], "plan two");
         assert_ne!(session.transcript[0]["id"], session.transcript[2]["id"]);
+        Ok(())
     }
 }
 
@@ -4608,7 +4756,7 @@ fn snapshot_status(active: Option<&DaemonSession>) -> &str {
 
 fn snapshot_repl_payload(
     active: Option<&DaemonSession>,
-    lean: bool,
+    profile: SnapshotProfile,
     transcript_slice: &[Value],
     transcript_blocks: &[Value],
 ) -> Value {
@@ -4624,7 +4772,7 @@ fn snapshot_repl_payload(
                 .cloned()
         })
         .collect();
-    let repl_cells: Vec<Value> = if lean {
+    let repl_cells: Vec<Value> = if profile.is_lean() {
         Vec::new()
     } else {
         transcript_slice
@@ -4642,15 +4790,15 @@ fn snapshot_repl_payload(
         String::from("annotations"),
         Value::Array(std::mem::take(&mut annotations)),
     );
-    if !lean {
+    if !profile.is_lean() {
         repl.insert(String::from("cells"), Value::Array(repl_cells));
     }
     Value::Object(repl)
 }
 
-fn snapshot_instructions(active: Option<&DaemonSession>, lean: bool) -> Vec<Value> {
+fn snapshot_instructions(active: Option<&DaemonSession>, profile: SnapshotProfile) -> Vec<Value> {
     active.map_or_else(Vec::new, |session| {
-        if lean {
+        if profile.is_lean() {
             lean_instructions(&session.instructions)
         } else {
             session.instructions.clone()
@@ -4661,7 +4809,7 @@ fn snapshot_instructions(active: Option<&DaemonSession>, lean: bool) -> Vec<Valu
 fn finish_snapshot(
     snapshot: &mut Value,
     active: Option<&DaemonSession>,
-    lean: bool,
+    profile: SnapshotProfile,
     parts: SnapshotParts,
     workspace_path: &str,
     revision: u64,
@@ -4713,7 +4861,7 @@ fn finish_snapshot(
         object.insert(String::from("instructions"), Value::Array(instructions));
         object.insert(String::from("symbols"), Value::Array(symbols));
         object.insert(String::from("subagents"), Value::Array(subagents));
-        if !lean {
+        if !profile.is_lean() {
             object.insert(
                 String::from("hidden_transcript"),
                 Value::Array(hidden_transcript),
@@ -4723,7 +4871,7 @@ fn finish_snapshot(
             }
         }
     }
-    if lean {
+    if profile.is_lean() {
         // The TUI reads terminals, never the legacy web snapshot/delta
         // envelope. Omitting the duplicate envelope keeps a running REPL
         // cell's output from being serialised twice on every fetch.
@@ -4741,7 +4889,7 @@ fn finish_snapshot(
             &terminal_projection,
             &terminal_deltas,
             &active_id,
-            false,
+            crate::terminal::TerminalAccess::Writable,
             revision,
         );
     }

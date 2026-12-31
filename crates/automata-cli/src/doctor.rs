@@ -139,12 +139,12 @@ pub enum Status {
 impl Status {
     /// The word that goes on the line and into the JSON.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Status::Ok => "ok",
-            Status::Warn => "warn",
-            Status::Fail => "fail",
-            Status::Skipped => "skipped",
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -257,7 +257,7 @@ where
         }
     }
 
-    let options = match crate::options::parse(rest.iter(), true) {
+    let options = match crate::options::parse(rest.iter(), crate::options::JsonSupport::Supported) {
         Ok(options) => options,
         Err(error) => {
             output::err(&format!("automata doctor: {error}\n\n{USAGE}"));

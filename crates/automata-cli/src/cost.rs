@@ -199,8 +199,8 @@ impl Source {
     /// The phrase the report prints.
     const fn phrase(self) -> &'static str {
         match self {
-            Source::Log => "the session log",
-            Source::Fixture => "the fixture log in automata-cli",
+            Self::Log => "the session log",
+            Self::Fixture => "the fixture log in automata-cli",
         }
     }
 }

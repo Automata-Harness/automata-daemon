@@ -98,7 +98,7 @@ impl WorkspaceSupervisor {
         &self,
         build: serve::WorkspaceBuild,
         socket: &Path,
-        start_remote: bool,
+        options: serve::ServeOptions,
     ) -> Result<WorkspaceEndpoint, ServeError> {
         let root = canonical(&build.config.root);
         let endpoint = WorkspaceEndpoint {
@@ -110,8 +110,7 @@ impl WorkspaceSupervisor {
         let handle = std::thread::Builder::new()
             .name(format!("automata-workspace-{}", workspace_key(&root)))
             .spawn(move || {
-                if let Err(error) = serve::serve_with_options(&config, backend, false, start_remote)
-                {
+                if let Err(error) = serve::serve_with_options(&config, backend, options) {
                     eprintln!(
                         "automatad: workspace {} stopped: {error}",
                         config.root.display()
@@ -170,7 +169,7 @@ impl WorkspaceSupervisor {
             self.ask_policy.clone(),
             Some(self.web_port),
         )?;
-        let result = self.install_built(build, &socket, false);
+        let result = self.install_built(build, &socket, serve::ServeOptions::WORKSPACE);
         self.starting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -327,7 +326,11 @@ pub fn start_multi(
         ask_policy,
     ));
     supervisor.load_registry(Some(&canonical(root)));
-    supervisor.install_built(initial, &initial_socket, true)?;
+    supervisor.install_built(
+        initial,
+        &initial_socket,
+        serve::ServeOptions::WORKSPACE_REMOTE,
+    )?;
     if std::env::var_os("AUTOMATA_WEB_MANAGED").is_some() {
         loop {
             std::thread::park();

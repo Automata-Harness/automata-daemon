@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::ActionError;
 use crate::ChangeSignal;
-use crate::daemon::DaemonRuntime;
+use crate::daemon::{DaemonRuntime, SnapshotProfile};
 
 /// The socket and root of one workspace hosted by the daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,12 +360,12 @@ impl MultiRuntime {
             }
             self.ensure_workspace(Path::new(root))
                 .map_err(|message| ActionError::new("workspace", message))?;
-            return Ok(self.merged(false, None));
+            return Ok(self.merged(SnapshotProfile::Full, None));
         }
         let (root, runtime) = self.route(action)?;
         let result = runtime.apply_sync(action)?;
         self.after_apply(&root, &result);
-        let mut snapshot = self.merged(false, None);
+        let mut snapshot = self.merged(SnapshotProfile::Full, None);
         copy_missing(&mut snapshot, &result);
         Ok(snapshot)
     }
@@ -382,7 +382,7 @@ impl MultiRuntime {
         let (root, runtime) = self.route(action)?;
         let result = runtime.apply(action)?;
         self.after_apply(&root, &result);
-        let mut snapshot = self.merged(false, None);
+        let mut snapshot = self.merged(SnapshotProfile::Full, None);
         copy_missing(&mut snapshot, &result);
         Ok(snapshot)
     }
@@ -404,19 +404,19 @@ impl MultiRuntime {
     /// Current merged snapshot.
     #[must_use]
     pub fn snapshot(&self) -> Value {
-        self.merged(false, None)
+        self.merged(SnapshotProfile::Full, None)
     }
 
     /// Current merged TUI snapshot, optionally filtered to one workspace.
     #[must_use]
     pub fn snapshot_tui_focus(&self, focus: Option<&Path>) -> Value {
-        self.merged(true, focus)
+        self.merged(SnapshotProfile::Lean, focus)
     }
 
     /// Current merged TUI snapshot.
     #[must_use]
     pub fn snapshot_tui(&self) -> Value {
-        self.merged(true, None)
+        self.merged(SnapshotProfile::Lean, None)
     }
 
     /// Every workspace known to the daemon.
@@ -529,7 +529,7 @@ impl MultiRuntime {
         self.runtime_for(&root)
     }
 
-    fn merged(&self, lean: bool, focus: Option<&Path>) -> Value {
+    fn merged(&self, profile: SnapshotProfile, focus: Option<&Path>) -> Value {
         let runtimes = self.runtimes();
         if runtimes.is_empty() {
             return json!({
@@ -552,7 +552,7 @@ impl MultiRuntime {
         let mut epoch = 0u64;
         let mut snapshot = Value::Null;
         for (root, runtime) in &runtimes {
-            let runtime_snapshot = if lean {
+            let runtime_snapshot = if profile.is_lean() {
                 runtime.snapshot_tui()
             } else {
                 runtime.snapshot()
@@ -721,7 +721,7 @@ pub struct StaticControl {
 impl StaticControl {
     /// Build a control that only knows one endpoint.
     #[must_use]
-    pub fn new(endpoint: WorkspaceEndpoint) -> Self {
+    pub const fn new(endpoint: WorkspaceEndpoint) -> Self {
         Self { endpoint }
     }
 }

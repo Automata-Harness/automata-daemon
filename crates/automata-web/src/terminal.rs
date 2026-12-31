@@ -9,6 +9,43 @@ pub const TERMINAL_SNAPSHOT_SCHEMA: &str = "automata.terminal-snapshot.v1";
 pub const TERMINAL_DELTA_SCHEMA: &str = "automata.terminal-delta.v1";
 pub const MAX_TERMINAL_TEXT: usize = 16_384;
 
+/// Whether a terminal projection is a read-only observer view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalAccess {
+    ReadOnly,
+    Writable,
+}
+
+impl TerminalAccess {
+    /// Whether the projection marks terminals and events read-only.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+impl From<bool> for TerminalAccess {
+    fn from(read_only: bool) -> Self {
+        if read_only {
+            Self::ReadOnly
+        } else {
+            Self::Writable
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeltasMode {
+    Include,
+    Omit,
+}
+
+impl DeltasMode {
+    const fn includes(self) -> bool {
+        matches!(self, Self::Include)
+    }
+}
+
 /// Remove ANSI escape sequences and control characters from display text.
 #[must_use]
 pub fn strip_ansi(input: &str) -> String {
@@ -331,7 +368,7 @@ fn terminal_event(
     run_id: Option<&str>,
     kind: &str,
     payload: &Value,
-    read_only: bool,
+    access: TerminalAccess,
 ) -> Value {
     let cursor = format!("c0:{seq}");
     json!({
@@ -343,7 +380,7 @@ fn terminal_event(
         "run_id": run_id,
         "kind": kind,
         "cursor": cursor,
-        "read_only": read_only,
+        "read_only": access.is_read_only(),
         "payload": payload,
     })
 }
@@ -354,7 +391,7 @@ struct TerminalBuilder {
     kind: String,
     purpose: String,
     state: String,
-    read_only: bool,
+    access: TerminalAccess,
     seq: u64,
     runs: Vec<Value>,
     events: Vec<Value>,
@@ -362,14 +399,14 @@ struct TerminalBuilder {
 }
 
 impl TerminalBuilder {
-    fn new(chat_session_id: &str, id: &str, read_only: bool) -> Self {
+    fn new(chat_session_id: &str, id: &str, access: TerminalAccess) -> Self {
         Self {
             id: id.to_owned(),
             chat_session_id: chat_session_id.to_owned(),
             kind: String::from("python"),
             purpose: format!("python terminal {id}"),
             state: String::from("idle"),
-            read_only,
+            access,
             seq: 0,
             runs: Vec::new(),
             events: Vec::new(),
@@ -403,7 +440,7 @@ impl TerminalBuilder {
             run_id,
             kind,
             payload,
-            self.read_only,
+            self.access,
         );
         let cursor = event
             .get("cursor")
@@ -427,7 +464,7 @@ impl TerminalBuilder {
             "kind": self.kind,
             "state": self.state,
             "owner_chat_session_id": self.chat_session_id,
-            "read_only": self.read_only,
+            "read_only": self.access.is_read_only(),
             "purpose": self.purpose,
             "created_at_ms": 0,
             "cursor": cursor,
@@ -446,10 +483,16 @@ impl TerminalBuilder {
 pub fn project_terminals(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) -> (Vec<Value>, Vec<Value>) {
-    project_terminals_inner(transcript, chat_session_id, read_only, revision, true)
+    project_terminals_inner(
+        transcript,
+        chat_session_id,
+        access,
+        revision,
+        DeltasMode::Include,
+    )
 }
 
 /// Project only the terminal view rows, skipping the legacy delta envelope.
@@ -460,10 +503,17 @@ pub fn project_terminals(
 pub fn project_terminals_light(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) -> Vec<Value> {
-    project_terminals_inner(transcript, chat_session_id, read_only, revision, false).0
+    project_terminals_inner(
+        transcript,
+        chat_session_id,
+        access,
+        revision,
+        DeltasMode::Omit,
+    )
+    .0
 }
 
 /// Maximum events kept per terminal in the lean TUI snapshot.
@@ -562,20 +612,20 @@ struct LeanTerminal {
     kind: String,
     purpose: String,
     state: String,
-    read_only: bool,
+    access: TerminalAccess,
     seq: u64,
     events: Vec<Value>,
     tools_executed: Vec<String>,
 }
 impl LeanTerminal {
-    fn new(chat_session_id: &str, id: &str, read_only: bool) -> Self {
+    fn new(chat_session_id: &str, id: &str, access: TerminalAccess) -> Self {
         Self {
             chat_session_id: chat_session_id.to_owned(),
             id: id.to_owned(),
             kind: String::from("python"),
             purpose: format!("python terminal {id}"),
             state: String::from("idle"),
-            read_only,
+            access,
             seq: 0,
             events: Vec::new(),
             tools_executed: Vec::new(),
@@ -608,7 +658,7 @@ impl LeanTerminal {
             Some(run_id),
             kind,
             payload,
-            self.read_only,
+            self.access,
         ));
     }
 
@@ -695,7 +745,7 @@ impl LeanTerminal {
             "kind": self.kind,
             "state": self.state,
             "owner_chat_session_id": self.chat_session_id,
-            "read_only": self.read_only,
+            "read_only": self.access.is_read_only(),
             "purpose": self.purpose,
             "created_at_ms": 0,
             "cursor": cursor,
@@ -721,14 +771,14 @@ impl LeanTerminal {
 pub fn project_terminals_lean(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) -> Vec<Value> {
     let _ = revision;
     let mut builders: BTreeMap<String, LeanTerminal> = BTreeMap::new();
     builders.insert(
         String::from("main"),
-        LeanTerminal::new(chat_session_id, "main", read_only),
+        LeanTerminal::new(chat_session_id, "main", access),
     );
     // The tail bound is per terminal: a terminal used only early in the
     // session still keeps its own bounded event history, matching what the
@@ -770,7 +820,7 @@ pub fn project_terminals_lean(
         };
         let builder = builders
             .entry(terminal_id.clone())
-            .or_insert_with(|| LeanTerminal::new(chat_session_id, &terminal_id, read_only));
+            .or_insert_with(|| LeanTerminal::new(chat_session_id, &terminal_id, access));
         if let Some(purpose) = block.get("purpose").and_then(Value::as_str) {
             purpose.clone_into(&mut builder.purpose);
         }
@@ -797,14 +847,16 @@ pub fn project_terminals_lean(
 
 fn finish_terminal_projection(
     builders: BTreeMap<String, TerminalBuilder>,
-    include_deltas: bool,
+    deltas_mode: DeltasMode,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut terminals = Vec::new();
     let mut deltas = Vec::new();
     let mut sequence = 0u64;
     for builder in builders.into_values() {
         let terminal = builder.finish();
-        if include_deltas && let Some(events) = terminal.get("events").and_then(Value::as_array) {
+        if deltas_mode.includes()
+            && let Some(events) = terminal.get("events").and_then(Value::as_array)
+        {
             for event in events {
                 sequence += 1;
                 let terminal_id = event
@@ -828,15 +880,15 @@ fn finish_terminal_projection(
 fn project_terminals_inner(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
-    include_deltas: bool,
+    deltas_mode: DeltasMode,
 ) -> (Vec<Value>, Vec<Value>) {
     let _ = revision;
     let mut builders: BTreeMap<String, TerminalBuilder> = BTreeMap::new();
     builders.insert(
         String::from("main"),
-        TerminalBuilder::new(chat_session_id, "main", read_only),
+        TerminalBuilder::new(chat_session_id, "main", access),
     );
     for (index, block) in transcript.iter().enumerate() {
         if block.get("type").and_then(Value::as_str) != Some("cell") {
@@ -850,7 +902,7 @@ fn project_terminals_inner(
             .to_owned();
         let builder = builders
             .entry(terminal_id.clone())
-            .or_insert_with(|| TerminalBuilder::new(chat_session_id, &terminal_id, read_only));
+            .or_insert_with(|| TerminalBuilder::new(chat_session_id, &terminal_id, access));
         if let Some(purpose) = block.get("purpose").and_then(Value::as_str) {
             purpose.clone_into(&mut builder.purpose);
         }
@@ -917,7 +969,7 @@ fn project_terminals_inner(
             builder.state = String::from("running");
         }
     }
-    finish_terminal_projection(builders, include_deltas)
+    finish_terminal_projection(builders, deltas_mode)
 }
 
 /// Build the canonical terminal snapshot envelope for one session view.
@@ -925,7 +977,7 @@ fn project_terminals_inner(
 pub fn terminal_snapshot(
     chat_session_id: &str,
     caller_chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     generated_at_ms: u64,
     terminals: &[Value],
     deltas: &[Value],
@@ -940,7 +992,7 @@ pub fn terminal_snapshot(
         "chat_session_id": chat_session_id,
         "caller_chat_session_id": caller_chat_session_id,
         "generated_at_ms": generated_at_ms,
-        "read_only": read_only,
+        "read_only": access.is_read_only(),
         "generated_from": "registry",
         "sequence": sequence,
         "terminals": terminals,
@@ -956,16 +1008,16 @@ pub fn attach_terminal_projection(
     snapshot: &mut Value,
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) {
-    let (terminals, deltas) = project_terminals(transcript, chat_session_id, read_only, revision);
+    let (terminals, deltas) = project_terminals(transcript, chat_session_id, access, revision);
     attach_terminal_values(
         snapshot,
         &terminals,
         &deltas,
         chat_session_id,
-        read_only,
+        access,
         revision,
     );
 }
@@ -979,13 +1031,13 @@ pub fn attach_terminal_values(
     terminals: &[Value],
     deltas: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) {
     let envelope = terminal_snapshot(
         chat_session_id,
         chat_session_id,
-        read_only,
+        access,
         revision.saturating_mul(1000),
         terminals,
         deltas,
@@ -993,7 +1045,7 @@ pub fn attach_terminal_values(
     snapshot["terminals"] = json!(terminals);
     snapshot["terminal_snapshot"] = envelope;
     snapshot["terminal_deltas"] = json!(deltas);
-    snapshot["read_only"] = json!(read_only);
+    snapshot["read_only"] = json!(access.is_read_only());
 }
 
 /// Mark an existing snapshot as an observer read-only projection.

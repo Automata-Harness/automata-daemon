@@ -89,6 +89,7 @@ const SUBVERB_COLUMN: usize = 21;
 /// dispatches; a refused subverb's line is rendered, so its owner is written
 /// once, in the table the stale-owner check reads, and the text cannot name an
 /// item the code does not.
+#[must_use]
 pub fn usage() -> String {
     let mut text = String::from(
         "usage: automata skills <verb> [options]
@@ -190,7 +191,7 @@ fn lifecycle(options: &options::Options) -> Result<Lifecycle, LifecycleError> {
 
 /// `automata skills list`: one line per active skill.
 fn list(args: &[String]) -> u8 {
-    let options = match options::parse(args, false) {
+    let options = match options::parse(args, crate::options::JsonSupport::Unsupported) {
         Ok(options) if options.help => {
             output::out(&usage());
             return OK;
@@ -222,7 +223,7 @@ fn show(args: &[String]) -> u8 {
     // `automata skills show --help` asks about the verb, not about a skill named
     // `--help`, so a leading flag is parsed as one.
     if name.starts_with('-') {
-        return match options::parse(args, false) {
+        return match options::parse(args, crate::options::JsonSupport::Unsupported) {
             Ok(options) if options.help => {
                 output::out(&usage());
                 OK
@@ -234,7 +235,7 @@ fn show(args: &[String]) -> u8 {
         };
     }
 
-    let options = match options::parse(tail, false) {
+    let options = match options::parse(tail, crate::options::JsonSupport::Unsupported) {
         Ok(options) if options.help => {
             output::out(&usage());
             return OK;
@@ -256,7 +257,7 @@ fn show(args: &[String]) -> u8 {
 
 /// `automata skills validate`: every declaration, and every refusal.
 fn validate(args: &[String]) -> u8 {
-    let options = match options::parse(args, false) {
+    let options = match options::parse(args, crate::options::JsonSupport::Unsupported) {
         Ok(options) if options.help => {
             output::out(&usage());
             return OK;
@@ -300,7 +301,7 @@ fn install(args: &[String]) -> u8 {
 
     // A leading flag asks about the verb, not about a package named `--help`.
     if source.starts_with('-') {
-        return match options::parse(args, false) {
+        return match options::parse(args, crate::options::JsonSupport::Unsupported) {
             Ok(options) if options.help => {
                 output::out(&usage());
                 OK
@@ -312,7 +313,7 @@ fn install(args: &[String]) -> u8 {
         };
     }
 
-    let options = match options::parse(tail, false) {
+    let options = match options::parse(tail, crate::options::JsonSupport::Unsupported) {
         Ok(options) if options.help => {
             output::out(&usage());
             return OK;
@@ -350,7 +351,7 @@ fn remove(args: &[String]) -> u8 {
     };
 
     if name.starts_with('-') {
-        return match options::parse(args, false) {
+        return match options::parse(args, crate::options::JsonSupport::Unsupported) {
             Ok(options) if options.help => {
                 output::out(&usage());
                 OK
@@ -362,7 +363,7 @@ fn remove(args: &[String]) -> u8 {
         };
     }
 
-    let options = match options::parse(tail, false) {
+    let options = match options::parse(tail, crate::options::JsonSupport::Unsupported) {
         Ok(options) if options.help => {
             output::out(&usage());
             return OK;
@@ -632,7 +633,7 @@ fn activate(root: &Path, destination: &Path) -> Result<(), SkillFailure> {
 
 /// The exit code a lifecycle refusal earns: a decision is `1`, a failure to run
 /// is `2`.
-fn lifecycle_code(error: &LifecycleError) -> u8 {
+const fn lifecycle_code(error: &LifecycleError) -> u8 {
     match error {
         LifecycleError::Name { .. }
         | LifecycleError::Read { .. }
@@ -1012,8 +1013,18 @@ fn render_show(skill: &Skill) -> String {
                 .collect();
             parts.push(format!("filesystem: {}", grants.join(", ")));
         }
-        parts.push(format!("network: {}", yes_no(permissions.network())));
-        parts.push(format!("subprocess: {}", yes_no(permissions.subprocess())));
+        parts.push(format!(
+            "network: {}",
+            if permissions.network() { "yes" } else { "no" }
+        ));
+        parts.push(format!(
+            "subprocess: {}",
+            if permissions.subprocess() {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
         field(&mut text, "permissions", parts.join("; "));
     }
 
@@ -1035,11 +1046,6 @@ fn render_show(skill: &Skill) -> String {
 /// One labelled line of `show`.
 fn field(text: &mut String, label: &str, value: impl std::fmt::Display) {
     let _ = writeln!(text, "  {label:<LABEL_WIDTH$}  {value}");
-}
-
-/// `yes` or `no`, for a permission that is declared rather than listed.
-fn yes_no(flag: bool) -> &'static str {
-    if flag { "yes" } else { "no" }
 }
 
 #[cfg(test)]
@@ -1143,7 +1149,8 @@ mod tests {
 
     #[test]
     fn a_flag_the_verb_does_not_have_is_refused() {
-        let Err(error) = options::parse(["--json"], false) else {
+        let Err(error) = options::parse(["--json"], crate::options::JsonSupport::Unsupported)
+        else {
             panic!("`list` has no JSON mode, so the flag must be refused");
         };
         assert!(error.contains("--json"), "{error}");

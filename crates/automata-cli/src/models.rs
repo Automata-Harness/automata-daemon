@@ -341,7 +341,11 @@ fn question(
             criteria.size,
             criteria.language,
             criteria.context,
-            criteria.vision,
+            if criteria.vision {
+                Vision::Requested
+            } else {
+                Vision::NotRequested
+            },
             criteria.max_cost,
         ))),
         (None, None) => Ok(Question::Route(Err(String::from(
@@ -359,12 +363,18 @@ const DEFAULT_SIZE: u8 = 2;
 /// The size is validated by [`Criteria::new`] and the rest are added in the
 /// order the item lists them, so the report's rows appear in a fixed order
 /// whatever order the flags were typed in.
+#[derive(Clone, Copy)]
+enum Vision {
+    NotRequested,
+    Requested,
+}
+
 fn build_criteria(
     role: &str,
     size: Option<u8>,
     language: Option<&str>,
     context: Option<u32>,
-    vision: bool,
+    vision: Vision,
     max_cost: Option<CostTier>,
 ) -> Result<Criteria, String> {
     let mut criteria = Criteria::new(role.to_owned(), size.unwrap_or(DEFAULT_SIZE))
@@ -375,7 +385,7 @@ fn build_criteria(
     if let Some(tokens) = context {
         criteria = criteria.with_context(tokens);
     }
-    if vision {
+    if matches!(vision, Vision::Requested) {
         criteria = criteria.with_vision();
     }
     if let Some(tier) = max_cost {
@@ -462,6 +472,7 @@ pub struct ExplainReport {
 /// Endpoint facts win over config for context, vision and efforts; config
 /// fills an unknown fact. Operator policy fields (`cost`, `languages`,
 /// `max_size`) are left as configured.
+#[must_use]
 pub fn effective_routing(config: &Effective) -> automata_config::EffectiveRouting {
     let mut routing = config.routing.clone();
     for (key, route) in &mut routing.models {
@@ -518,7 +529,7 @@ pub fn route_report(layers: &Layers, criteria: &Criteria) -> Result<ExplainRepor
 ///
 /// The usage sentence for a bad role or size, or the report's own error.
 pub fn role_report(layers: &Layers, role: &str, size: Option<u8>) -> Result<ExplainReport, String> {
-    let criteria = build_criteria(role, size, None, None, false, None)?;
+    let criteria = build_criteria(role, size, None, None, Vision::NotRequested, None)?;
     route_report(layers, &criteria).map_err(|error| error.to_string())
 }
 
@@ -552,7 +563,7 @@ fn line(out: &mut String, label: &str, value: &str) {
 /// `proven` always says what proved it, and an absent fixture is stated rather
 /// than left blank: the one failure this design must not have is an operator
 /// believing a default was a measurement.
-fn conformance_line(verdict: Verdict) -> &'static str {
+const fn conformance_line(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Proven => "proven: every fixture this provider has passes",
         Verdict::Failed => "failed: a fixture exists and the adapter does not satisfy it",
@@ -727,7 +738,13 @@ struct ActionArgs {
     store_dir: Option<PathBuf>,
 }
 
-fn parse_action(args: &[String], allow_model: bool) -> Result<ActionArgs, UsageError> {
+#[derive(Clone, Copy)]
+enum ModelPositional {
+    Forbidden,
+    Allowed,
+}
+
+fn parse_action(args: &[String], allow_model: ModelPositional) -> Result<ActionArgs, UsageError> {
     let mut iter = args.iter();
     let mut provider = None;
     let mut model = None;
@@ -755,7 +772,7 @@ fn parse_action(args: &[String], allow_model: bool) -> Result<ActionArgs, UsageE
             other => {
                 if provider.is_none() {
                     provider = Some(other.to_owned());
-                } else if allow_model && model.is_none() {
+                } else if matches!(allow_model, ModelPositional::Allowed) && model.is_none() {
                     model = Some(other.to_owned());
                 } else {
                     return Err(UsageError(format!("unexpected argument `{other}`")));
@@ -1047,6 +1064,7 @@ fn report_fact<T: std::fmt::Display + Clone + PartialEq>(
 }
 
 /// A human-readable report for one profile, with config conflicts.
+#[must_use]
 pub fn profile_report(profile: &ModelProfile, config: &Effective) -> String {
     let route = route_for(config, &profile.provider, &profile.model);
     let mut out = String::new();
@@ -1118,14 +1136,14 @@ enum ActionKind {
 }
 
 impl ActionKind {
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Discover => "automata models discover",
             Self::Probe => "automata models probe",
         }
     }
 
-    fn allows_model(self) -> bool {
+    const fn allows_model(self) -> bool {
         matches!(self, Self::Probe)
     }
 }
@@ -1141,7 +1159,14 @@ struct ActionSetup {
 
 fn action_setup(args: &[String], kind: ActionKind) -> Result<ActionSetup, ExitCode> {
     let label = kind.label();
-    let invocation = match parse_action(args, kind.allows_model()) {
+    let invocation = match parse_action(
+        args,
+        if kind.allows_model() {
+            ModelPositional::Allowed
+        } else {
+            ModelPositional::Forbidden
+        },
+    ) {
         Ok(invocation) => invocation,
         Err(error) => {
             output::err(&format!("{label}: {error}\n\n{USAGE}"));
@@ -1499,6 +1524,7 @@ pub fn stored_profile(config: &Effective, provider: &str, model: &str) -> Option
 }
 
 /// Capability names this profile measured true, for display and protocol.
+#[must_use]
 pub fn profile_capabilities(profile: &ModelProfile) -> Vec<String> {
     let mut names = Vec::new();
     for (name, value) in [
@@ -1525,6 +1551,7 @@ pub fn profile_capabilities(profile: &ModelProfile) -> Vec<String> {
 }
 
 /// Configured values that disagree with the stored endpoint profile.
+#[must_use]
 pub fn profile_conflicts(
     profile: &ModelProfile,
     route: &automata_config::ModelRoute,
@@ -1826,7 +1853,7 @@ mod tests {
             root.path().to_string_lossy().into_owned(),
             String::from("llama"),
         ];
-        let invocation = super::parse_action(&args, true)?;
+        let invocation = super::parse_action(&args, super::ModelPositional::Allowed)?;
         let isolated =
             || automata_config::Layers::new().with_workspace(root.path().join(WORKSPACE_MARKER));
         let layers = isolated();

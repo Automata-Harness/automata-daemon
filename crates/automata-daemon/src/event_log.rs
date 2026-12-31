@@ -47,7 +47,7 @@ impl std::fmt::Debug for SessionEventLogs {
 impl SessionEventLogs {
     /// Logs rooted at `root`; an empty root disables persistence.
     #[must_use]
-    pub fn new(root: PathBuf) -> Self {
+    pub const fn new(root: PathBuf) -> Self {
         Self {
             root,
             logs: Mutex::new(BTreeMap::new()),
@@ -352,7 +352,6 @@ impl SessionEventLogs {
     /// Append an audit event recording a conversation rewind to `kept_seq`.
     /// The append-only log keeps every event; rewind facts make the cut
     /// explicit for replay and context rebuilding.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_rewind(
         &self,
         session: SessionId,
@@ -1028,8 +1027,10 @@ mod conversation_reasoning_tests {
     use super::{conversation_from_json, conversation_to_json};
     use automata_provider::{Completion, Conversation, ReasoningBlock, Role};
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
-    fn reasoning_blocks_survive_conversation_serialisation_and_restore() {
+    fn reasoning_blocks_survive_conversation_serialisation_and_restore() -> TestResult {
         let mut completion = Completion::empty();
         completion.text = String::from("answer");
         completion.reasoning = vec![ReasoningBlock {
@@ -1041,19 +1042,21 @@ mod conversation_reasoning_tests {
         conversation.user("question").assistant(&completion);
         let encoded = conversation_to_json(conversation.messages());
         assert!(encoded.contains("sig-keep-me"));
-        let restored = conversation_from_json(&encoded).expect("restore");
+        let restored =
+            conversation_from_json(&encoded).map_err(|error| format!("restore: {error}"))?;
         let assistant = restored
             .messages()
             .iter()
             .find(|message| message.role == Role::Assistant)
-            .expect("assistant message");
+            .ok_or("assistant message")?;
         assert_eq!(assistant.reasoning.len(), 1);
         assert_eq!(assistant.reasoning[0].signature, "sig-keep-me");
         assert_eq!(assistant.reasoning[0].text, "summary");
+        Ok(())
     }
 
     #[test]
-    fn rewind_fact_is_appended_and_trims_rebuilt_conversation() {
+    fn rewind_fact_is_appended_and_trims_rebuilt_conversation() -> TestResult {
         use super::{SessionEventLogs, conversation_to_json};
         use automata_core::{RunId, SessionId};
         use std::fs;
@@ -1064,7 +1067,7 @@ mod conversation_reasoning_tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |t| t.as_nanos())
         ));
-        fs::create_dir_all(&dir).expect("temp");
+        fs::create_dir_all(&dir).map_err(|error| format!("temp: {error}"))?;
         let logs = SessionEventLogs::new(dir.clone());
         let session = SessionId::generate();
         let mut conversation = automata_provider::Conversation::new();
@@ -1076,8 +1079,8 @@ mod conversation_reasoning_tests {
             1,
         );
         logs.record_rewind(session, 2, 1, "second", "rev-before", 2)
-            .expect("record rewind");
-        let rebuilt = logs.conversation_after_rewinds(session).expect("rebuilt");
+            .map_err(|error| format!("record rewind: {error}"))?;
+        let rebuilt = logs.conversation_after_rewinds(session).ok_or("rebuilt")?;
         let messages = rebuilt.messages();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content.text(), "first");
@@ -1092,14 +1095,15 @@ mod conversation_reasoning_tests {
         );
         let after = logs
             .conversation_after_rewinds(session)
-            .expect("after snapshot");
+            .ok_or("after snapshot")?;
         assert_eq!(after.messages().len(), 2);
         assert_eq!(after.messages()[1].content.text(), "second");
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn reasoning_block_kinds_and_signatures_survive_tool_loop_serialisation() {
+    fn reasoning_block_kinds_and_signatures_survive_tool_loop_serialisation() -> TestResult {
         use automata_provider::ToolCall;
         let mut completion = Completion::empty();
         completion.text = String::from("calling tool");
@@ -1132,27 +1136,29 @@ mod conversation_reasoning_tests {
         conversation.user("question").assistant(&completion);
         conversation
             .tool_result(automata_provider::ToolResult::for_call("call-1", "2"))
-            .expect("tool result");
+            .map_err(|error| format!("tool result: {error}"))?;
         let encoded = conversation_to_json(conversation.messages());
-        let restored = conversation_from_json(&encoded).expect("restore");
+        let restored =
+            conversation_from_json(&encoded).map_err(|error| format!("restore: {error}"))?;
         let assistant = restored
             .messages()
             .iter()
             .find(|message| message.role == Role::Assistant)
-            .expect("assistant");
+            .ok_or("assistant")?;
         assert_eq!(assistant.reasoning, completion.reasoning);
         assert_eq!(assistant.tool_calls, completion.tool_calls);
         let tool = restored
             .messages()
             .iter()
             .find(|message| message.role == Role::Tool)
-            .expect("tool");
+            .ok_or("tool")?;
         assert_eq!(tool.tool_call_id.as_deref(), Some("call-1"));
         assert_eq!(tool.content.text(), "2");
+        Ok(())
     }
 
     #[test]
-    fn startup_sweep_closes_orphaned_runs_and_persists_the_terminal_event() {
+    fn startup_sweep_closes_orphaned_runs_and_persists_the_terminal_event() -> TestResult {
         use super::{SessionEventLogs, json};
         use automata_core::SessionId;
         use automata_proto::event::EventEnvelope;
@@ -1161,7 +1167,8 @@ mod conversation_reasoning_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let logs = SessionEventLogs::new(dir.clone());
         let session = SessionId::generate();
-        logs.create_session(session, "sweep", 1).expect("create");
+        logs.create_session(session, "sweep", 1)
+            .map_err(|error| format!("create: {error}"))?;
         logs.record_protocol(
             &EventEnvelope {
                 seq: 1,
@@ -1172,7 +1179,7 @@ mod conversation_reasoning_tests {
             2,
         );
         let swept = logs.swept_protocol_history();
-        let last = swept.last().expect("terminal event");
+        let last = swept.last().ok_or("terminal event")?;
         assert_eq!(last.kind, "run.finished");
         assert_eq!(last.data["stop"], json!("interrupted"));
         assert_eq!(last.data["reason"], json!("daemon_restart"));
@@ -1183,5 +1190,6 @@ mod conversation_reasoning_tests {
             .count();
         assert_eq!(terminal_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

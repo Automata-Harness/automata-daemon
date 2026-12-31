@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use automata_cli::admin::AdminStore;
-use automata_cli::background::{BackgroundManager, TaskSpec as BackgroundTaskSpec};
+use automata_cli::background::{BackgroundManager, CleanupForce, TaskSpec as BackgroundTaskSpec};
 use automata_cli::delegation::{DelegationManager, SubagentSpec, WorkflowTemplate};
-use automata_cli::session_memory::{MemoryService, SearchService};
+use automata_cli::session_memory::{MemoryService, MemoryToggle, SearchService};
 use automata_net::notify::{
     DispatchReport, EventKind, NotificationEvent, NotificationSettings, Severity,
     now_ms as notify_now_ms,
 };
+use automata_plugins::automation::{Automation, AutomationError, Enablement, OccurrenceDecision};
 use automata_plugins::manager::{RegistryManager, RegistryOptions, RegistryState};
 use automata_plugins::registry::RegistryIndex;
 use automata_proto::identity::{
@@ -42,6 +43,59 @@ use futures_util::stream;
 use multi::{MultiRuntime, StaticControl, WorkspaceControl, WorkspaceEndpoint};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+
+/// Whether a snapshot requests the read-only observer projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObserverView {
+    Owner,
+    Observer,
+}
+
+impl ObserverView {
+    const fn is_observer(self) -> bool {
+        matches!(self, Self::Observer)
+    }
+}
+
+impl From<bool> for ObserverView {
+    fn from(observer: bool) -> Self {
+        if observer {
+            Self::Observer
+        } else {
+            Self::Owner
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamFailure {
+    Succeeds,
+    Fails,
+}
+
+impl StreamFailure {
+    const fn is_failure(self) -> bool {
+        matches!(self, Self::Fails)
+    }
+}
+
+impl From<bool> for StreamFailure {
+    fn from(fail: bool) -> Self {
+        if fail { Self::Fails } else { Self::Succeeds }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareFormat {
+    Html,
+    Json,
+}
+
+impl ShareFormat {
+    const fn is_json(self) -> bool {
+        matches!(self, Self::Json)
+    }
+}
 
 /// The metadata stamp the todolist cache keys one state file by.
 fn file_stamp(path: &Path) -> String {
@@ -212,7 +266,7 @@ pub(crate) struct ChangeSignal {
 }
 
 impl ChangeSignal {
-    pub(crate) fn from_parts(epoch: u64, revision: u64) -> Self {
+    pub(crate) const fn from_parts(epoch: u64, revision: u64) -> Self {
         Self { epoch, revision }
     }
 
@@ -651,7 +705,7 @@ impl WebState {
 
     /// Whether this state is connected to a real daemon.
     #[must_use]
-    pub fn is_daemon(&self) -> bool {
+    pub const fn is_daemon(&self) -> bool {
         self.daemon.is_some()
     }
 
@@ -719,10 +773,10 @@ impl WebState {
     pub fn snapshot_for_surface_with_observer(
         &self,
         surface: automata_core::Surface,
-        observer: bool,
+        observer: ObserverView,
     ) -> Value {
         let mut snapshot = self.snapshot_for_surface(surface);
-        if observer {
+        if observer.is_observer() {
             crate::terminal::mark_observer(&mut snapshot);
         }
         snapshot
@@ -736,7 +790,7 @@ impl WebState {
     pub fn lean_snapshot_for_surface_with_observer(
         &self,
         surface: automata_core::Surface,
-        observer: bool,
+        observer: ObserverView,
     ) -> Value {
         let mut snapshot = self.daemon.as_ref().map_or_else(
             || {
@@ -758,7 +812,7 @@ impl WebState {
         self.attach_admin(&mut snapshot);
         self.attach_session_memory(&mut snapshot);
         self.attach_integrations(&mut snapshot);
-        if observer {
+        if observer.is_observer() {
             crate::terminal::mark_observer(&mut snapshot);
         }
         snapshot
@@ -799,15 +853,19 @@ impl WebState {
 
     /// Lean TUI snapshot with an optional read-only observer projection.
     #[must_use]
-    pub fn snapshot_tui_with_observer(&self, observer: bool) -> Value {
+    pub fn snapshot_tui_with_observer(&self, observer: ObserverView) -> Value {
         self.snapshot_tui_focus_with_observer(None, observer)
     }
 
     /// Lean TUI snapshot for a focused workspace with an observer projection.
     #[must_use]
-    pub fn snapshot_tui_focus_with_observer(&self, focus: Option<&Path>, observer: bool) -> Value {
+    pub fn snapshot_tui_focus_with_observer(
+        &self,
+        focus: Option<&Path>,
+        observer: ObserverView,
+    ) -> Value {
         let mut snapshot = self.snapshot_tui_focus(focus);
-        if observer {
+        if observer.is_observer() {
             crate::terminal::mark_observer(&mut snapshot);
         }
         snapshot
@@ -951,12 +1009,10 @@ impl WebState {
         let executor = WebAutomationExecutor { web: self.clone() };
         let detail = {
             let mut engine = lock(&self.automations);
-            let result: Result<Value, automata_plugins::automation::AutomationError> = match kind {
+            let result: Result<Value, AutomationError> = match kind {
                 "automation_get" => {
                     if engine.get(id).is_none() {
-                        Err(automata_plugins::automation::AutomationError::NotFound(
-                            id.to_owned(),
-                        ))
+                        Err(AutomationError::NotFound(id.to_owned()))
                     } else {
                         Ok(engine.snapshot_json(now))
                     }
@@ -964,18 +1020,10 @@ impl WebState {
                 "automation_upsert" | "automation_create" => action
                     .get("automation")
                     .cloned()
-                    .ok_or_else(|| {
-                        automata_plugins::automation::AutomationError::Invalid(String::from(
-                            "automation is required",
-                        ))
-                    })
+                    .ok_or_else(|| AutomationError::Invalid(String::from("automation is required")))
                     .and_then(|raw| {
-                        let mut parsed: automata_plugins::automation::Automation =
-                            serde_json::from_value(raw).map_err(|error| {
-                                automata_plugins::automation::AutomationError::Invalid(
-                                    error.to_string(),
-                                )
-                            })?;
+                        let mut parsed: Automation = serde_json::from_value(raw)
+                            .map_err(|error| AutomationError::Invalid(error.to_string()))?;
                         if parsed.created_ms == 0 {
                             parsed.created_ms = now;
                         }
@@ -986,10 +1034,10 @@ impl WebState {
                     }),
                 "automation_delete" => engine.remove(id).map(|removed| json!({"removed": removed})),
                 "automation_enable" => engine
-                    .set_enabled(id, true)
+                    .set_enabled(id, Enablement::Enabled)
                     .map(|automation| json!({"automation": automation})),
                 "automation_disable" => engine
-                    .set_enabled(id, false)
+                    .set_enabled(id, Enablement::Disabled)
                     .map(|automation| json!({"automation": automation})),
                 "automation_run_now" => engine
                     .run_now(id, now, &executor, budget)
@@ -1011,20 +1059,16 @@ impl WebState {
                         .or_else(|| action.get("occurrence_id"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let approve = action
-                        .get("approve")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
                     engine
-                        .approve_occurrence(occurrence_id, approve)
+                        .approve_occurrence(occurrence_id, Self::automation_decision(action))
                         .map(|occurrence| json!({"occurrence": occurrence}))
                 }
                 "automation_pause" => engine.pause().map(|()| json!({"paused": true})),
                 "automation_resume" => engine.resume().map(|()| json!({"paused": false})),
                 "automation_list" | "automation_logs" => Ok(engine.snapshot_json(now)),
-                _ => Err(automata_plugins::automation::AutomationError::Invalid(
-                    format!("unknown automation action {kind}"),
-                )),
+                _ => Err(AutomationError::Invalid(format!(
+                    "unknown automation action {kind}"
+                ))),
             };
             result.map_err(automation_action_error)?
         };
@@ -1038,6 +1082,18 @@ impl WebState {
         snapshot["automation_command"] = json!({"type": kind});
         snapshot["automation_result"] = detail;
         Ok(snapshot)
+    }
+
+    fn automation_decision(action: &Value) -> OccurrenceDecision {
+        let approve = action
+            .get("approve")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if approve {
+            OccurrenceDecision::Approve
+        } else {
+            OccurrenceDecision::Deny
+        }
     }
 
     fn execute_automation_action(
@@ -2879,7 +2935,12 @@ impl WebState {
         if text_lower.contains("permission") || text_lower.contains("write") {
             return Ok(snapshot);
         }
-        self.spawn_prompt_stream(session_id, run_id, cell_number, text_lower.contains("fail"));
+        self.spawn_prompt_stream(
+            session_id,
+            run_id,
+            cell_number,
+            StreamFailure::from(text_lower.contains("fail")),
+        );
         Ok(snapshot)
     }
 
@@ -2924,8 +2985,8 @@ impl WebState {
         };
         self.commit();
         let (session_id, text, cell) = next;
-        let fail = text.to_lowercase().contains("fail");
-        self.spawn_prompt_stream(session_id, format!("run-queued-{cell}"), cell, fail);
+        let failure = StreamFailure::from(text.to_lowercase().contains("fail"));
+        self.spawn_prompt_stream(session_id, format!("run-queued-{cell}"), cell, failure);
     }
 
     fn spawn_prompt_stream(
@@ -2933,22 +2994,22 @@ impl WebState {
         session_id: String,
         run_id: String,
         cell_number: usize,
-        fail: bool,
+        failure: StreamFailure,
     ) {
         let web = self.clone();
         let step = Duration::from_millis(self.step_ms);
         tokio::spawn(async move {
             tokio::time::sleep(step).await;
-            if web.cancelled_before_thought(&session_id, &run_id, cell_number, fail) {
+            if web.cancelled_before_thought(&session_id, &run_id, cell_number, failure) {
                 return;
             }
             web.commit();
             tokio::time::sleep(step).await;
-            let next_prompt = web.finish_stream_cell(&session_id, &run_id, cell_number, fail);
+            let next_prompt = web.finish_stream_cell(&session_id, &run_id, cell_number, failure);
             let completed = next_prompt.is_none();
             web.commit();
             if completed {
-                let (kind, severity, summary) = if fail {
+                let (kind, severity, summary) = if failure.is_failure() {
                     (EventKind::TurnError, Severity::Error, "turn failed")
                 } else {
                     (EventKind::TurnDone, Severity::Info, "turn completed")
@@ -2956,12 +3017,12 @@ impl WebState {
                 let _ = web.dispatch_notification_event(kind, severity, summary);
             }
             if let Some((next_text, next_cell)) = next_prompt {
-                let next_fail = next_text.to_lowercase().contains("fail");
+                let next_failure = StreamFailure::from(next_text.to_lowercase().contains("fail"));
                 web.spawn_prompt_stream(
                     session_id,
                     format!("run-queued-{next_cell}"),
                     next_cell,
-                    next_fail,
+                    next_failure,
                 );
             }
         });
@@ -2972,7 +3033,7 @@ impl WebState {
         session_id: &str,
         run_id: &str,
         cell_number: usize,
-        fail: bool,
+        failure: StreamFailure,
     ) -> bool {
         let mut state = lock(&self.inner);
         let Some(session) = state.sessions.iter_mut().find(|item| item.id == session_id) else {
@@ -2991,7 +3052,7 @@ impl WebState {
             "type": "say", "id": format!("say-{run_id}-1"), "say_kind": "markdown", "title": "",
             "text": "Running a small real Python probe and showing its output."
         }));
-        let code = if fail {
+        let code = if failure.is_failure() {
             "raise ValueError('deliberate failure')"
         } else {
             "value = 6 * 7\nprint('computed', value)\nvalue"
@@ -3010,8 +3071,9 @@ impl WebState {
         session_id: &str,
         run_id: &str,
         cell_number: usize,
-        fail: bool,
+        failure: StreamFailure,
     ) -> Option<(String, usize)> {
+        let fail = failure.is_failure();
         let mut next_prompt: Option<(String, usize)> = None;
         {
             let mut state = lock(&self.inner);
@@ -3276,7 +3338,7 @@ impl ActionError {
 
     /// Stable error code.
     #[must_use]
-    pub fn code(&self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         self.code
     }
 
@@ -3286,6 +3348,14 @@ impl ActionError {
         &self.message
     }
 }
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ActionError {}
 
 fn valid_style_name(style: &str) -> bool {
     style == "pulse"
@@ -3928,7 +3998,7 @@ impl State {
             &mut snapshot,
             &active.transcript,
             &active.id,
-            false,
+            crate::terminal::TerminalAccess::Writable,
             self.revision,
         );
         snapshot
@@ -5107,14 +5177,16 @@ fn request_surface(
     Ok(surface)
 }
 
-fn query_observer(query: &HashMap<String, String>) -> bool {
-    query
-        .get("observer")
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+fn query_observer(query: &HashMap<String, String>) -> ObserverView {
+    ObserverView::from(
+        query
+            .get("observer")
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+    )
 }
 
 fn base64_decode_bytes(data: &str) -> Result<Vec<u8>, ()> {
-    fn value(byte: u8) -> Option<u8> {
+    const fn value(byte: u8) -> Option<u8> {
         match byte {
             b'A'..=b'Z' => Some(byte - b'A'),
             b'a'..=b'z' => Some(byte - b'a' + 26),
@@ -5497,14 +5569,14 @@ async fn share_public(
     AxumState(web): AxumState<WebState>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
-    web.share_public_response(&token, wall_clock_ms(), false)
+    web.share_public_response(&token, wall_clock_ms(), ShareFormat::Html)
 }
 
 async fn share_state(
     AxumState(web): AxumState<WebState>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
-    web.share_public_response(&token, wall_clock_ms(), true)
+    web.share_public_response(&token, wall_clock_ms(), ShareFormat::Json)
 }
 
 impl WebState {
@@ -5809,7 +5881,7 @@ impl WebState {
         Ok(json!({"shares": items}))
     }
 
-    fn share_public_response(&self, token: &str, now: i64, json_mode: bool) -> Response {
+    fn share_public_response(&self, token: &str, now: i64, format: ShareFormat) -> Response {
         let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
         let mut shares = self
             .shares
@@ -5821,7 +5893,7 @@ impl WebState {
         else {
             drop(shares);
             self.append_share_audit("-", "view", "refused", "unknown_share");
-            return share_error_response(StatusCode::NOT_FOUND, json_mode, "unknown_share");
+            return share_error_response(StatusCode::NOT_FOUND, format, "unknown_share");
         };
         let share_id = record.id.clone();
         if record.revoked {
@@ -5833,7 +5905,7 @@ impl WebState {
             }));
             drop(shares);
             self.append_share_audit(&share_id, "view", "refused", "revoked");
-            return share_error_response(StatusCode::GONE, json_mode, "share_revoked");
+            return share_error_response(StatusCode::GONE, format, "share_revoked");
         }
         if now >= record.expires_at_ms {
             record.audit.push(json!({
@@ -5844,7 +5916,7 @@ impl WebState {
             }));
             drop(shares);
             self.append_share_audit(&share_id, "view", "refused", "expired");
-            return share_error_response(StatusCode::GONE, json_mode, "share_expired");
+            return share_error_response(StatusCode::GONE, format, "share_expired");
         }
         record.views = record.views.saturating_add(1);
         let views = record.views;
@@ -5862,7 +5934,7 @@ impl WebState {
         }
         drop(shares);
         self.append_share_audit(&share_id, "view", "ok", "viewed");
-        if json_mode {
+        if format.is_json() {
             let body = json!({
                 "share": {
                     "id": share_id,
@@ -5892,8 +5964,8 @@ impl WebState {
     }
 }
 
-fn share_error_response(status: StatusCode, json_mode: bool, code: &str) -> Response {
-    let mut response = if json_mode {
+fn share_error_response(status: StatusCode, format: ShareFormat, code: &str) -> Response {
+    let mut response = if format.is_json() {
         let mut response =
             (status, json!({"error": code, "code": code}).to_string()).into_response();
         response.headers_mut().insert(
@@ -7255,7 +7327,14 @@ impl WebState {
         };
         let state = self
             .memory_service()
-            .configure(enabled, scopes)
+            .configure(
+                if enabled {
+                    MemoryToggle::Enable
+                } else {
+                    MemoryToggle::Disable
+                },
+                scopes,
+            )
             .map_err(admin_action_error)?;
         self.session_memory_response(surface, Some(("memory", json!(state))))
     }
@@ -7641,7 +7720,14 @@ fn background_task_result(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let task = manager
-                .cleanup(&background_action_id(action)?, force)
+                .cleanup(
+                    &background_action_id(action)?,
+                    if force {
+                        CleanupForce::Yes
+                    } else {
+                        CleanupForce::No
+                    },
+                )
                 .map_err(|error| ActionError::new("background_error", error))?;
             Ok(Some(("background_task", json!(task))))
         }
@@ -7958,7 +8044,7 @@ async fn action(
     Query(query): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if query_observer(&query) {
+    if query_observer(&query).is_observer() {
         return json_response(
             StatusCode::FORBIDDEN,
             &json!({"error": "observer is read-only", "code": "terminal.read_only"}),
@@ -8147,28 +8233,42 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
-    fn showcase_snapshot_has_blocks_and_sessions() {
+    fn showcase_snapshot_has_blocks_and_sessions() -> TestResult {
         let state = State::showcase();
         let snapshot = state.snapshot();
         assert_eq!(snapshot["style"], "pulse");
         assert_eq!(snapshot["theme"], "signal");
         assert_eq!(snapshot["session"]["title"], "Fix streamed parser");
-        assert!(snapshot["transcript"].as_array().unwrap().len() > 8);
-        assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 5);
+        assert!(
+            snapshot["transcript"]
+                .as_array()
+                .ok_or("array missing")?
+                .len()
+                > 8
+        );
+        assert_eq!(
+            snapshot["sessions"]
+                .as_array()
+                .ok_or("array missing")?
+                .len(),
+            5
+        );
         assert!(ThemeCatalog::bundled().themes().len() >= 45);
         assert_eq!(ThemeCatalog::bundled().default_name(), "signal");
         assert_eq!(snapshot["ui_document"]["schema_version"], 1);
         assert_eq!(snapshot["ui_document"]["root"]["id"], "surface.panels");
+        Ok(())
     }
 
     #[test]
-    fn document_override_scenario_patches_shared_snapshot_document() {
+    fn document_override_scenario_patches_shared_snapshot_document() -> TestResult {
         let web = WebState::new(0);
         let default_snapshot = web.snapshot();
-        let overridden = web
-            .apply_sync(&json!({"type": "reset", "scenario": "document_override"}))
-            .expect("document override scenario");
+        let overridden =
+            web.apply_sync(&json!({"type": "reset", "scenario": "document_override"}))?;
         let document = &overridden["ui_document"];
         assert_eq!(document["root"]["title"], "Workspace panels override");
         assert_eq!(document["root"]["children"][0]["id"], "override.banner");
@@ -8183,55 +8283,60 @@ mod tests {
             Some(5),
             "network snapshot contract remains present"
         );
+        Ok(())
     }
 
-    fn tab_ids(snapshot: &Value) -> Vec<String> {
+    fn tab_ids(snapshot: &Value) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         snapshot["open_sessions"]
             .as_array()
-            .unwrap()
+            .ok_or("open_sessions missing")?
             .iter()
-            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .map(|item| {
+                item["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "open session id missing".into())
+            })
             .collect()
     }
 
     #[test]
-    fn open_session_tabs_are_separate_from_living_sessions() {
+    fn open_session_tabs_are_separate_from_living_sessions() -> TestResult {
         let web = WebState::new(0);
         let snapshot = web.snapshot();
         assert_eq!(snapshot["sessions"].as_array().map(Vec::len), Some(5));
         assert_eq!(snapshot["open_sessions"].as_array().map(Vec::len), Some(5));
-        let closed = web
-            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
-            .unwrap();
+        let closed =
+            web.apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))?;
         assert_eq!(closed["sessions"].as_array().map(Vec::len), Some(5));
         assert_eq!(closed["open_sessions"].as_array().map(Vec::len), Some(4));
         assert!(
             !closed["open_sessions"]
                 .as_array()
-                .unwrap()
+                .ok_or("array missing")?
                 .iter()
                 .any(|item| item["id"] == "sess_review")
         );
-        let reopened = web
-            .apply_sync(&json!({"type": "select_session", "session": "sess_review"}))
-            .unwrap();
+        let reopened =
+            web.apply_sync(&json!({"type": "select_session", "session": "sess_review"}))?;
         assert_eq!(reopened["session"]["title"], "Review parser patch");
         assert_eq!(reopened["open_sessions"].as_array().map(Vec::len), Some(5));
-        let created = web
-            .apply_sync(&json!({"type": "new_session", "title": "Fresh tab"}))
-            .unwrap();
+        let created = web.apply_sync(&json!({"type": "new_session", "title": "Fresh tab"}))?;
         assert_eq!(
-            created["open_sessions"].as_array().unwrap().last().unwrap()["title"],
+            created["open_sessions"]
+                .as_array()
+                .ok_or("array missing")?
+                .last()
+                .ok_or("last item missing")?["title"],
             "Fresh tab"
         );
-        let active_closed = web
-            .apply_sync(&json!({"type": "close_session_tab"}))
-            .unwrap();
+        let active_closed = web.apply_sync(&json!({"type": "close_session_tab"}))?;
         assert_eq!(active_closed["sessions"].as_array().map(Vec::len), Some(6));
         assert_eq!(
             active_closed["open_sessions"].as_array().map(Vec::len),
             Some(5)
         );
+        Ok(())
     }
 
     fn assert_tab_fields(items: &[Value]) {
@@ -8259,9 +8364,9 @@ mod tests {
     }
 
     #[test]
-    fn session_tabs_append_right_preserve_order_and_restore_reopen_index() {
+    fn session_tabs_append_right_preserve_order_and_restore_reopen_index() -> TestResult {
         let web = WebState::new(0);
-        let initial = tab_ids(&web.snapshot());
+        let initial = tab_ids(&web.snapshot())?;
         assert_eq!(
             initial,
             [
@@ -8273,9 +8378,7 @@ mod tests {
             ]
         );
 
-        let created = web
-            .apply_sync(&json!({"type": "new_session", "title": "Appended tab"}))
-            .unwrap();
+        let created = web.apply_sync(&json!({"type": "new_session", "title": "Appended tab"}))?;
         assert_eq!(created["session"]["title"], "Appended tab");
         assert_eq!(
             created["sessions"][0]["title"], "Appended tab",
@@ -8284,7 +8387,7 @@ mod tests {
         let mut expected = initial;
         expected.push(String::from("sess_new_2"));
         assert_eq!(
-            tab_ids(&created),
+            tab_ids(&created)?,
             expected,
             "creation must append on the right"
         );
@@ -8295,23 +8398,21 @@ mod tests {
         assert_eq!(created["open_sessions"][5]["context"]["measured"], true);
         assert!(created["open_sessions"][5]["workspace"].is_string());
 
-        assert_tab_fields(created["open_sessions"].as_array().unwrap());
+        assert_tab_fields(created["open_sessions"].as_array().ok_or("array missing")?);
 
-        let selected = web
-            .apply_sync(&json!({"type": "select_session", "session": "sess_parser"}))
-            .unwrap();
+        let selected =
+            web.apply_sync(&json!({"type": "select_session", "session": "sess_parser"}))?;
         assert_eq!(selected["session"]["id"], "sess_parser");
         assert_eq!(
-            tab_ids(&selected),
+            tab_ids(&selected)?,
             expected,
             "selection must not reorder tabs"
         );
 
-        let closed = web
-            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
-            .unwrap();
+        let closed =
+            web.apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))?;
         assert_eq!(
-            tab_ids(&closed),
+            tab_ids(&closed)?,
             [
                 "sess_parser",
                 "sess_new",
@@ -8321,26 +8422,23 @@ mod tests {
             ]
         );
 
-        let reopened = web
-            .apply_sync(&json!({"type": "select_session", "session": "sess_review", "position": 2}))
-            .unwrap();
+        let reopened = web.apply_sync(
+            &json!({"type": "select_session", "session": "sess_review", "position": 2}),
+        )?;
         assert_eq!(
-            tab_ids(&reopened),
+            tab_ids(&reopened)?,
             expected,
             "reopen must restore the stored index"
         );
 
-        let clamped = web
-            .apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))
-            .unwrap();
-        assert!(!tab_ids(&clamped).contains(&String::from("sess_review")));
-        let reopened_end = web
-            .apply_sync(
-                &json!({"type": "select_session", "session": "sess_review", "position": 999}),
-            )
-            .unwrap();
+        let clamped =
+            web.apply_sync(&json!({"type": "close_session_tab", "session": "sess_review"}))?;
+        assert!(!tab_ids(&clamped)?.contains(&String::from("sess_review")));
+        let reopened_end = web.apply_sync(
+            &json!({"type": "select_session", "session": "sess_review", "position": 999}),
+        )?;
         assert_eq!(
-            tab_ids(&reopened_end).last().map(String::as_str),
+            tab_ids(&reopened_end)?.last().map(String::as_str),
             Some("sess_review")
         );
 
@@ -8351,33 +8449,27 @@ mod tests {
             refused.is_err(),
             "a non-numeric reopen position must be refused"
         );
+        Ok(())
     }
 
     #[test]
-    fn style_and_effort_actions_mutate_the_snapshot() {
+    fn style_and_effort_actions_mutate_the_snapshot() -> TestResult {
         let web = WebState::new(0);
         let initial = web.snapshot();
         assert_eq!(initial["style"], "pulse");
         assert_eq!(initial["theme"], "signal");
         // Custom styles stay accepted, while builtin selection begins at Pulse.
-        let custom = web
-            .apply_sync(&json!({"type": "set_style", "style": "custom-soft"}))
-            .unwrap();
+        let custom = web.apply_sync(&json!({"type": "set_style", "style": "custom-soft"}))?;
         assert_eq!(custom["style"], "custom-soft");
         assert_eq!(custom["theme"], "signal");
-        let themed = web
-            .apply_sync(&json!({"type": "set_style", "style": "pulse", "theme": "dracula"}))
-            .unwrap();
+        let themed =
+            web.apply_sync(&json!({"type": "set_style", "style": "pulse", "theme": "dracula"}))?;
         assert_eq!(themed["style"], "pulse");
         assert_eq!(themed["theme"], "dracula");
-        let theme = web
-            .apply_sync(&json!({"type": "set_theme", "theme": "tokyo-night-storm"}))
-            .unwrap();
+        let theme = web.apply_sync(&json!({"type": "set_theme", "theme": "tokyo-night-storm"}))?;
         assert_eq!(theme["style"], "pulse");
         assert_eq!(theme["theme"], "tokyo-night-storm");
-        let effort = web
-            .apply_sync(&json!({"type": "set_effort", "level": "high"}))
-            .unwrap();
+        let effort = web.apply_sync(&json!({"type": "set_effort", "level": "high"}))?;
         assert_eq!(effort["effort"]["level"], "high");
         assert!(
             web.apply_sync(&json!({"type": "set_style", "style": "bad style"}))
@@ -8387,19 +8479,19 @@ mod tests {
             web.apply_sync(&json!({"type": "set_theme", "theme": "bad theme"}))
                 .is_err()
         );
+        Ok(())
     }
 
     #[test]
-    fn model_agent_context_and_credential_actions_mutate_snapshot() {
+    fn model_agent_context_and_credential_actions_mutate_snapshot() -> TestResult {
         let web = WebState::new(0);
         let snapshot = web.snapshot();
         assert_eq!(snapshot["models"].as_array().map(Vec::len), Some(3));
         assert_eq!(snapshot["agents"].as_array().map(Vec::len), Some(2));
         assert_eq!(snapshot["context"]["used"], 53760);
         assert_eq!(snapshot["context"]["window"], 1_048_576);
-        let model = web
-            .apply_sync(&json!({"type": "set_model", "model": "glm-5.3-abliterated"}))
-            .unwrap();
+        let model =
+            web.apply_sync(&json!({"type": "set_model", "model": "glm-5.3-abliterated"}))?;
         assert_eq!(model["session"]["model"], "glm-5.3-abliterated");
         assert_eq!(model["session"]["provider"], "refuseless");
         assert_eq!(
@@ -8407,13 +8499,9 @@ mod tests {
             json!(["off", "low", "high", "max"])
         );
         assert_eq!(model["effort"]["level"], "low");
-        let effort = web
-            .apply_sync(&json!({"type": "set_effort", "level": "max"}))
-            .unwrap();
+        let effort = web.apply_sync(&json!({"type": "set_effort", "level": "max"}))?;
         assert_eq!(effort["effort"]["level"], "max");
-        let agent = web
-            .apply_sync(&json!({"type": "set_agent", "agent": "plan"}))
-            .unwrap();
+        let agent = web.apply_sync(&json!({"type": "set_agent", "agent": "plan"}))?;
         assert_eq!(agent["session"]["agent"], "plan");
         assert!(
             web.apply_sync(&json!({"type": "set_agent", "agent": "nope"}))
@@ -8427,45 +8515,49 @@ mod tests {
             web.apply_sync(&json!({"type": "set_model", "model": "nope"}))
                 .is_err()
         );
-        let credential = web
-            .apply_sync(&json!({"type": "credential_set", "provider": "refuseless", "value": "placeholder"}))
-            .unwrap();
+        let credential = web.apply_sync(
+            &json!({"type": "credential_set", "provider": "refuseless", "value": "placeholder"}),
+        )?;
         assert!(credential["error"].is_null());
         assert!(
             !credential.to_string().contains("placeholder"),
             "credential value must never enter the snapshot"
         );
-        let styled = web
-            .apply_sync(&json!({"type": "set_theme", "theme": "dracula"}))
-            .unwrap();
+        let styled = web.apply_sync(&json!({"type": "set_theme", "theme": "dracula"}))?;
         assert_eq!(styled["style"], "pulse");
         assert_eq!(styled["theme"], "dracula");
+        Ok(())
     }
 
     #[test]
-    fn actions_validate_prompt_and_permission() {
+    fn actions_validate_prompt_and_permission() -> TestResult {
         let web = WebState::new(0);
         let state = web;
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async move {
             assert!(state.apply(&json!({"type": "submit", "text": "   "})).await.is_err());
             assert!(state.apply(&json!({"type": "submit", "text": "a".repeat(20_001)})).await.is_err());
-            state.apply(&json!({"type": "reset", "scenario": "permission"})).await.unwrap();
+            state
+                .apply(&json!({"type": "reset", "scenario": "permission"}))
+                .await
+                .map_err(|error| error.to_string())?;
             let answered = state
                 .apply(&json!({"type": "permission_answer", "permission": "perm_demo", "decision": "approve"}))
                 .await
-                .unwrap();
+                .map_err(|error| error.to_string())?;
             assert_eq!(answered["status"], "complete");
-            assert!(!answered["transcript"].as_array().unwrap().iter().any(|b| b["type"] == "permission"), "an answered permission shows no result block");
+            assert!(!answered["transcript"].as_array().ok_or("array missing")?.iter().any(|b| b["type"] == "permission"), "an answered permission shows no result block");
             assert!(state
                 .apply(&json!({"type": "permission_answer", "permission": "perm_demo", "decision": "deny"}))
                 .await
                 .is_err());
-        });
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+        Ok(())
     }
 
     #[test]
-    fn action_guard_requires_marker_and_same_origin() {
+    fn action_guard_requires_marker_and_same_origin() -> TestResult {
         let mut headers = HeaderMap::new();
         assert!(guard_action(&headers).is_err());
         let _ = headers.insert(UI_MARKER, HeaderValue::from_static("1"));
@@ -8481,10 +8573,11 @@ mod tests {
         );
         let _ = headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         assert!(guard_action(&headers).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn action_guard_refuses_spoofed_host_null_origin_and_csrf() {
+    fn action_guard_refuses_spoofed_host_null_origin_and_csrf() -> TestResult {
         let mut headers = HeaderMap::new();
         let _ = headers.insert(UI_MARKER, HeaderValue::from_static("1"));
         let _ = headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
@@ -8502,10 +8595,11 @@ mod tests {
         assert!(guard_action(&headers).is_ok());
         let _ = headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(guard_action(&headers).is_err(), "cross-site write refused");
+        Ok(())
     }
 
     #[test]
-    fn action_rate_window_limits_bursts_and_recovers_after_window() {
+    fn action_rate_window_limits_bursts_and_recovers_after_window() -> TestResult {
         let start = std::time::Instant::now();
         let mut window = ActionWindow::new(2, std::time::Duration::from_secs(10));
         window.start = start;
@@ -8513,15 +8607,17 @@ mod tests {
         assert!(window.allow(start));
         assert!(!window.allow(start), "third action in window is limited");
         assert!(window.allow(start + std::time::Duration::from_secs(10)));
+        Ok(())
     }
 
     #[test]
-    fn argument_parser_refuses_bad_input() {
+    fn argument_parser_refuses_bad_input() -> TestResult {
         assert_eq!(
-            parse_args(&["--port".to_owned(), "9000".to_owned()]).unwrap(),
+            parse_args(&["--port".to_owned(), "9000".to_owned()])?,
             (9000, 40)
         );
         assert!(parse_args(&["--host".to_owned(), "0.0.0.0".to_owned()]).is_err());
+        Ok(())
     }
 
     fn plugin_source(name: &str) -> PathBuf {
@@ -8636,25 +8732,24 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -1, "message": "unknown"}})
 "#;
 
-    fn build_interceptor_plugin(workspace: &std::path::Path) {
+    fn build_interceptor_plugin(workspace: &std::path::Path) -> TestResult {
         let dir = workspace.join(".automata/plugins/interceptor-fixture");
-        std::fs::create_dir_all(&dir).expect("interceptor plugin dir");
+        std::fs::create_dir_all(&dir)?;
         let script = dir.join("interceptor-fixture");
-        std::fs::write(&script, INTERCEPTOR_PLUGIN_SCRIPT).expect("interceptor script");
+        std::fs::write(&script, INTERCEPTOR_PLUGIN_SCRIPT)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod interceptor script");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         }
         std::fs::write(
             dir.join("plugin.toml"),
             "name = \"interceptor-fixture\"\nversion = \"0.1.0\"\nentry = \"interceptor-fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"interceptor:register\", \"command:register\"]\n\n[ui.web]\ncapabilities = [\"ui:keys\"]\n",
-        )
-        .expect("interceptor manifest");
+        )?;
+        Ok(())
     }
 
-    fn build_todo_plugin(workspace: &std::path::Path) {
+    fn build_todo_plugin(workspace: &std::path::Path) -> TestResult {
         for (source_name, plugin_id, binary_name) in [
             ("ui-panels", "automata-ui", "automata-plugin-ui-panels"),
             ("todo", "automata-todo", "automata-plugin-todo"),
@@ -8662,94 +8757,89 @@ for line in sys.stdin:
         ] {
             let source = plugin_source(source_name);
             let dir = workspace.join(".automata").join("plugins").join(plugin_id);
-            std::fs::create_dir_all(&dir).expect("plugin fixture directory");
-            std::fs::copy(source.join("plugin.toml"), dir.join("plugin.toml"))
-                .expect("copy plugin manifest");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::copy(source.join("plugin.toml"), dir.join("plugin.toml"))?;
             let binary = dir.join(binary_name);
             let status = std::process::Command::new("go")
-                .args(["build", "-o", binary.to_str().unwrap(), "."])
+                .args([
+                    "build",
+                    "-o",
+                    binary.to_str().ok_or("utf-8 path missing")?,
+                    ".",
+                ])
                 .current_dir(&source)
-                .status()
-                .expect("go build must run for the plugin test");
+                .status()?;
             assert!(status.success(), "go build {plugin_id} plugin failed");
         }
+        Ok(())
     }
 
     #[test]
-    fn merged_plugins_route_goal_command_and_render_goal_panel() {
-        let workspace = automata_testkit::TempDir::new("web-goal").expect("fixture dir");
-        build_todo_plugin(workspace.path());
+    fn merged_plugins_route_goal_command_and_render_goal_panel() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-goal")?;
+        build_todo_plugin(workspace.path())?;
         let web = WebState::new_with_workspace(workspace.path(), 0);
-        let snapshot = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-goal.command",
-                "context": {"args": "set --tokens 500 --turns 8 ship the goal plugin"},
-            }))
-            .expect("goal.command action");
+        let snapshot = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-goal.command",
+            "context": {"args": "set --tokens 500 --turns 8 ship the goal plugin"},
+        }))?;
         assert_eq!(snapshot["goal"]["objective"], "ship the goal plugin");
         assert_eq!(snapshot["goal"]["status"], "active");
         assert_eq!(snapshot["goal"]["token_budget"], 500);
         assert_eq!(snapshot["goal"]["turn_budget"], 8);
         let sidebar = snapshot["plugin_control"]["sidebar"]
             .as_array()
-            .expect("sidebar array");
+            .ok_or("sidebar array missing")?;
         let panel = sidebar
             .iter()
             .find(|panel| panel["id"] == "goal")
-            .expect("goal panel present");
+            .ok_or("goal panel missing")?;
         assert_eq!(panel["plugin"], "automata-goal");
         assert!(
             panel["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|item| item["id"] == "tokens"))
         );
-        let paused = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-goal.command",
-                "context": {"args": "pause"},
-            }))
-            .expect("goal pause");
+        let paused = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-goal.command",
+            "context": {"args": "pause"},
+        }))?;
         assert_eq!(paused["goal"]["status"], "paused");
-        let resumed = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-goal.command",
-                "context": {"args": "resume"},
-            }))
-            .expect("goal resume");
+        let resumed = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-goal.command",
+            "context": {"args": "resume"},
+        }))?;
         assert_eq!(resumed["goal"]["status"], "active");
-        let completed = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-goal.command",
-                "context": {"args": "complete cargo test green"},
-            }))
-            .expect("goal complete");
+        let completed = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-goal.command",
+            "context": {"args": "complete cargo test green"},
+        }))?;
         assert_eq!(completed["goal"]["status"], "complete");
         assert_eq!(completed["goal"]["evidence"], "cargo test green");
-        let cleared = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-goal.command",
-                "context": {"args": "clear"},
-            }))
-            .expect("goal clear");
+        let cleared = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-goal.command",
+            "context": {"args": "clear"},
+        }))?;
         assert!(cleared["goal"].is_null());
+        Ok(())
     }
 
     #[test]
-    fn merged_plugins_project_todo_sidebar_and_route_keybinding() {
-        let fixture = automata_testkit::TempDir::new("web-todo").expect("fixture dir");
-        build_todo_plugin(fixture.path());
+    fn merged_plugins_project_todo_sidebar_and_route_keybinding() -> TestResult {
+        let fixture = automata_testkit::TempDir::new("web-todo")?;
+        build_todo_plugin(fixture.path())?;
         let web = WebState::new_with_workspace(fixture.path(), 0);
         lock(&web.inner).workspace_path = fixture.path().display().to_string();
         let session = web.snapshot()["session"]["id"]
             .as_str()
-            .expect("scenario session id")
+            .ok_or("scenario session id missing")?
             .to_owned();
         let session_dir = fixture
             .path()
             .join(".automata")
             .join("sessions")
             .join(&session);
-        std::fs::create_dir_all(&session_dir).expect("session dir");
+        std::fs::create_dir_all(&session_dir)?;
         std::fs::write(
             session_dir.join("todo.json"),
             r#"{
@@ -8775,26 +8865,29 @@ for line in sys.stdin:
                 }
               }
             }"#,
-        )
-        .expect("write todo fixture");
+        )?;
         let snapshot = web.snapshot();
         let control = &snapshot["plugin_control"];
         assert_eq!(control["label"], "Automata UI");
-        let sidebar = control["sidebar"].as_array().expect("sidebar array");
+        let sidebar = control["sidebar"]
+            .as_array()
+            .ok_or("sidebar array missing")?;
         assert!(sidebar.iter().any(|panel| panel["id"] == "plugin.activity"));
         let todo = sidebar
             .iter()
             .find(|panel| panel["id"] == "todo")
-            .expect("todo panel present");
+            .ok_or("todo panel missing")?;
         assert_eq!(todo["title"], "Todos");
         assert_eq!(todo["plugin"], "automata-todo");
-        let items = todo["items"].as_array().expect("todo items");
+        let items = todo["items"].as_array().ok_or("todo items missing")?;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["id"], "t1");
         assert_eq!(items[0]["state"], "active");
         assert_eq!(items[0]["detail"]["title"], "t1 · Write the store");
         assert_eq!(items[1]["id"], "t2");
-        let bindings = control["keybindings"].as_array().expect("keybindings");
+        let bindings = control["keybindings"]
+            .as_array()
+            .ok_or("keybindings missing")?;
         assert!(
             bindings
                 .iter()
@@ -8806,22 +8899,18 @@ for line in sys.stdin:
                 .iter()
                 .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
-        let opened = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-todo.open",
-                "context": {"tab": "conversation"},
-            }))
-            .expect("todo.open action");
+        let opened = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-todo.open",
+            "context": {"tab": "conversation"},
+        }))?;
         assert_eq!(
             opened["plugin_effects"],
             json!([{"type": "open_pane", "pane": "todo"}])
         );
-        let cycled = web
-            .apply_sync(&json!({
-                "type": "plugin_action", "id": "automata-ui.cycle-theme",
-                "context": {"tab": "conversation"},
-            }))
-            .expect("automata-ui action");
+        let cycled = web.apply_sync(&json!({
+            "type": "plugin_action", "id": "automata-ui.cycle-theme",
+            "context": {"tab": "conversation"},
+        }))?;
         assert!(
             cycled["plugin_effects"]
                 .as_array()
@@ -8829,24 +8918,25 @@ for line in sys.stdin:
                     .iter()
                     .any(|effect| effect["type"] == "apply_theme"))
         );
+        Ok(())
     }
 
     #[test]
-    fn merged_plugins_project_the_session_plan_into_the_todo_panel() {
-        let fixture = automata_testkit::TempDir::new("web-plan-todo").expect("fixture dir");
-        build_todo_plugin(fixture.path());
+    fn merged_plugins_project_the_session_plan_into_the_todo_panel() -> TestResult {
+        let fixture = automata_testkit::TempDir::new("web-plan-todo")?;
+        build_todo_plugin(fixture.path())?;
         let web = WebState::new_with_workspace(fixture.path(), 0);
         lock(&web.inner).workspace_path = fixture.path().display().to_string();
         let session = web.snapshot()["session"]["id"]
             .as_str()
-            .expect("scenario session id")
+            .ok_or("scenario session id missing")?
             .to_owned();
         let session_dir = fixture
             .path()
             .join(".automata")
             .join("sessions")
             .join(&session);
-        std::fs::create_dir_all(&session_dir).expect("session dir");
+        std::fs::create_dir_all(&session_dir)?;
         std::fs::write(
             session_dir.join("todo.json"),
             r#"{
@@ -8861,10 +8951,9 @@ for line in sys.stdin:
                 }
               }
             }"#,
-        )
-        .expect("write todo fixture");
+        )?;
         let plans = fixture.path().join(".automata").join("plans");
-        std::fs::create_dir_all(&plans).expect("plans dir");
+        std::fs::create_dir_all(&plans)?;
         std::fs::write(
             plans.join("default.json"),
             r#"{
@@ -8886,28 +8975,26 @@ for line in sys.stdin:
                 }
               }
             }"#,
-        )
-        .expect("write plan fixture");
+        )?;
         std::fs::write(
             session_dir.join("plan.json"),
             r#"{"version": 1, "kind": "automata.todo.session-plan", "plan": "default", "path": ".automata/plans/default.json"}
 "#,
-        )
-        .expect("write plan pointer");
+        )?;
         let snapshot = web.snapshot();
         let sidebar = snapshot["plugin_control"]["sidebar"]
             .as_array()
-            .expect("sidebar array");
+            .ok_or("sidebar array missing")?;
         let todo = sidebar
             .iter()
             .find(|panel| panel["id"] == "todo")
-            .expect("todo panel present");
+            .ok_or("todo panel missing")?;
         assert_eq!(todo["always"], true);
         assert_eq!(
             todo["text"],
             "Plan default · draft\nGoal: Ship the plan tab"
         );
-        let items = todo["items"].as_array().expect("todo items");
+        let items = todo["items"].as_array().ok_or("todo items missing")?;
         assert_eq!(items.len(), 2, "plan and session items merge: {items:?}");
         assert_eq!(items[0]["id"], "plan:default:t1");
         assert_eq!(items[0]["label"], "t1 Show the plan task");
@@ -8915,7 +9002,7 @@ for line in sys.stdin:
         assert_eq!(items[0]["detail"]["title"], "t1 · Show the plan task");
         let sections = items[0]["detail"]["sections"]
             .as_array()
-            .expect("detail sections");
+            .ok_or("detail sections missing")?;
         let labels: Vec<&str> = sections
             .iter()
             .filter_map(|section| section["label"].as_str())
@@ -8932,21 +9019,22 @@ for line in sys.stdin:
         );
         assert_eq!(items[1]["id"], "s1");
         assert_eq!(items[1]["label"], "s1 Session item");
+        Ok(())
     }
 
     #[test]
-    fn plugin_commands_run_from_palette_slash_and_keys_with_effects_and_audit() {
-        let workspace = automata_testkit::TempDir::new("web-plugin-commands").expect("fixture dir");
-        build_todo_plugin(workspace.path());
+    fn plugin_commands_run_from_palette_slash_and_keys_with_effects_and_audit() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-plugin-commands")?;
+        build_todo_plugin(workspace.path())?;
         let web = WebState::new_with_workspace(workspace.path(), 0);
         let snapshot = web.snapshot();
         let commands = snapshot["plugin_commands"]
             .as_array()
-            .expect("plugin commands projected");
+            .ok_or("plugin commands projected missing")?;
         let status = commands
             .iter()
             .find(|command| command["id"] == "automata-ui.status")
-            .expect("automata-ui status command");
+            .ok_or("automata-ui command missing")?;
         assert_eq!(status["plugin"], "automata-ui");
         assert_eq!(status["title"], "Show automata-ui status");
         assert_eq!(status["palette"], true);
@@ -8957,16 +9045,14 @@ for line in sys.stdin:
             json!(["global", "palette", "slash"]),
             "command contexts are projected for palette/slash/key clients"
         );
-        let result = web
-            .apply_sync_for(
-                &json!({
-                    "type": "plugin_command",
-                    "id": "automata-ui.status",
-                    "context": {"token": "sk-context-secret"},
-                }),
-                automata_core::Surface::Web,
-            )
-            .expect("plugin command action");
+        let result = web.apply_sync_for(
+            &json!({
+                "type": "plugin_command",
+                "id": "automata-ui.status",
+                "context": {"token": "sk-context-secret"},
+            }),
+            automata_core::Surface::Web,
+        )?;
         assert_eq!(result["plugin_command"]["id"], "automata-ui.status");
         assert_eq!(result["plugin_command"]["plugin"], "automata-ui");
         assert!(
@@ -8981,8 +9067,7 @@ for line in sys.stdin:
             "validated notify effect returned: {}",
             result["plugin_effects"]
         );
-        let audit_json =
-            serde_json::to_string(&result["plugin_projections"]["audit"]).expect("audit json");
+        let audit_json = serde_json::to_string(&result["plugin_projections"]["audit"])?;
         assert!(audit_json.contains("automata-ui.status"));
         assert!(!audit_json.contains("sk-context-secret"));
         let refused = web
@@ -8990,59 +9075,56 @@ for line in sys.stdin:
                 &json!({"type": "plugin_command", "id": "automata-ui.missing"}),
                 automata_core::Surface::Web,
             )
-            .expect_err("unknown command must be refused");
+            .err()
+            .ok_or("unknown command must be refused")?;
         assert_eq!(refused.code, "unsupported_plugin_command");
+        Ok(())
     }
 
     #[test]
-    fn automations_persist_schedules_events_approvals_and_plugin_actions() {
-        let workspace = automata_testkit::TempDir::new("web-automations").expect("fixture dir");
-        build_todo_plugin(workspace.path());
+    fn automations_persist_schedules_events_approvals_and_plugin_actions() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-automations")?;
+        build_todo_plugin(workspace.path())?;
         let web = WebState::new_with_workspace(workspace.path(), 0);
-        automation_interval_phase(&web);
-        automation_event_phase(&web);
-        automation_approval_phase(&web);
-        automation_persistence_phase(&web, workspace.path());
+        automation_interval_phase(&web)?;
+        automation_event_phase(&web)?;
+        automation_approval_phase(&web)?;
+        automation_persistence_phase(&web, workspace.path())?;
+        Ok(())
     }
 
-    fn automation_interval_phase(web: &WebState) {
-        let created = web
-            .apply_sync(&json!({
-                "type": "automation_create",
-                "now_ms": 1_000_000_u64,
-                "automation": {
-                    "id": "daily",
-                    "name": "Daily review",
-                    "trigger": {"type": "interval", "seconds": 60},
-                    "action": {
-                        "type": "host_effect",
-                        "effect": {"type": "notify", "text": "daily review"}
-                    },
-                    "catch_up": "all",
-                    "created_ms": 1_000_000_u64
-                }
-            }))
-            .expect("create automation");
+    fn automation_interval_phase(web: &WebState) -> TestResult {
+        let created = web.apply_sync(&json!({
+            "type": "automation_create",
+            "now_ms": 1_000_000_u64,
+            "automation": {
+                "id": "daily",
+                "name": "Daily review",
+                "trigger": {"type": "interval", "seconds": 60},
+                "action": {
+                    "type": "host_effect",
+                    "effect": {"type": "notify", "text": "daily review"}
+                },
+                "catch_up": "all",
+                "created_ms": 1_000_000_u64
+            }
+        }))?;
         assert_eq!(created["automation_result"]["automation"]["id"], "daily");
         let listed = created["automations"]["automations"]
             .as_array()
-            .expect("automations list");
+            .ok_or("automations list missing")?;
         assert_eq!(listed.len(), 1);
         assert!(listed[0]["next_run_ms"].as_u64().unwrap_or(0) > 1_000_000);
 
-        let ticked = web
-            .apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))
-            .expect("tick schedule");
+        let ticked =
+            web.apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))?;
         assert_eq!(ticked["automation_result"]["report"]["succeeded"], 1);
         assert_eq!(ticked["automations"]["runs"][0]["status"], "succeeded");
         assert_eq!(ticked["automations"]["runs"][0]["automation_id"], "daily");
-        let duplicate = web
-            .apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))
-            .expect("duplicate tick");
+        let duplicate =
+            web.apply_sync(&json!({"type": "automation_tick", "now_ms": 1_060_000_u64}))?;
         assert_eq!(duplicate["automation_result"]["report"]["succeeded"], 0);
-        let disabled = web
-            .apply_sync(&json!({"type": "automation_disable", "id": "daily"}))
-            .expect("disable automation");
+        let disabled = web.apply_sync(&json!({"type": "automation_disable", "id": "daily"}))?;
         assert_eq!(
             disabled["automation_result"]["automation"]["enabled"],
             false
@@ -9053,65 +9135,62 @@ for line in sys.stdin:
                 "id": "daily",
                 "now_ms": 1_100_000_u64
             }))
-            .expect_err("disabled automation cannot fire");
+            .err()
+            .ok_or("disabled automation cannot fire")?;
         assert_eq!(refused.code, "automation_refused");
+        Ok(())
     }
 
-    fn automation_event_phase(web: &WebState) {
-        let event_created = web
-            .apply_sync(&json!({
-                "type": "automation_create",
-                "now_ms": 2_000_000_u64,
-                "automation": {
-                    "id": "ci-failure",
-                    "name": "CI failure prompt",
-                    "trigger": {
-                        "type": "event",
-                        "topic": "tool.completed",
-                        "filters": {"status": "failed"}
-                    },
-                    "action": {
-                        "type": "plugin_command",
-                        "id": "automata-ui.status",
-                        "context": {"tab": "conversation"}
-                    }
+    fn automation_event_phase(web: &WebState) -> TestResult {
+        let event_created = web.apply_sync(&json!({
+            "type": "automation_create",
+            "now_ms": 2_000_000_u64,
+            "automation": {
+                "id": "ci-failure",
+                "name": "CI failure prompt",
+                "trigger": {
+                    "type": "event",
+                    "topic": "tool.completed",
+                    "filters": {"status": "failed"}
+                },
+                "action": {
+                    "type": "plugin_command",
+                    "id": "automata-ui.status",
+                    "context": {"tab": "conversation"}
                 }
-            }))
-            .expect("create event automation");
+            }
+        }))?;
         assert_eq!(
             event_created["automation_result"]["automation"]["id"],
             "ci-failure"
         );
-        let fired = web
-            .apply_sync(&json!({
-                "type": "automation_fire_event",
-                "event_id": "evt-ci-1",
-                "topic": "tool.completed",
-                "payload": {"status": "failed"},
-                "now_ms": 2_100_000_u64
-            }))
-            .expect("fire event automation");
+        let fired = web.apply_sync(&json!({
+            "type": "automation_fire_event",
+            "event_id": "evt-ci-1",
+            "topic": "tool.completed",
+            "payload": {"status": "failed"},
+            "now_ms": 2_100_000_u64
+        }))?;
         assert_eq!(fired["automation_result"]["report"]["succeeded"], 1);
         assert_eq!(
             fired["automations"]["runs"][0]["automation_id"],
             "ci-failure"
         );
-        let duplicate_event = web
-            .apply_sync(&json!({
-                "type": "automation_fire_event",
-                "event_id": "evt-ci-1",
-                "topic": "tool.completed",
-                "payload": {"status": "failed"},
-                "now_ms": 2_100_000_u64
-            }))
-            .expect("duplicate event");
+        let duplicate_event = web.apply_sync(&json!({
+            "type": "automation_fire_event",
+            "event_id": "evt-ci-1",
+            "topic": "tool.completed",
+            "payload": {"status": "failed"},
+            "now_ms": 2_100_000_u64
+        }))?;
         assert_eq!(
             duplicate_event["automation_result"]["report"]["succeeded"],
             0
         );
+        Ok(())
     }
 
-    fn automation_approval_phase(web: &WebState) {
+    fn automation_approval_phase(web: &WebState) -> TestResult {
         web.apply_sync(&json!({
             "type": "automation_create",
             "now_ms": 3_000_000_u64,
@@ -9125,52 +9204,41 @@ for line in sys.stdin:
                 },
                 "policy": {"requires_approval": true}
             }
-        }))
-        .expect("create approval automation");
-        let awaiting = web
-            .apply_sync(&json!({
-                "type": "automation_run_now",
-                "id": "risky",
-                "now_ms": 3_100_000_u64
-            }))
-            .expect("awaiting approval");
+        }))?;
+        let awaiting = web.apply_sync(&json!({
+            "type": "automation_run_now",
+            "id": "risky",
+            "now_ms": 3_100_000_u64
+        }))?;
         assert_eq!(
             awaiting["automation_result"]["report"]["awaiting_approval"],
             1
         );
         let pending = awaiting["automations"]["pending_approvals"]
             .as_array()
-            .expect("pending approvals");
+            .ok_or("pending approvals missing")?;
         assert_eq!(pending.len(), 1);
-        let denied = web
-            .apply_sync(&json!({
-                "type": "automation_approve",
-                "occurrence": pending[0]["id"],
-                "approve": true
-            }))
-            .expect("approve occurrence");
+        let denied = web.apply_sync(&json!({
+            "type": "automation_approve",
+            "occurrence": pending[0]["id"],
+            "approve": true
+        }))?;
         assert_eq!(denied["automation_result"]["occurrence"]["approved"], true);
-        let approved_run = web
-            .apply_sync(&json!({"type": "automation_tick", "now_ms": 3_100_000_u64}))
-            .expect("approved tick");
+        let approved_run =
+            web.apply_sync(&json!({"type": "automation_tick", "now_ms": 3_100_000_u64}))?;
         assert_eq!(approved_run["automation_result"]["report"]["succeeded"], 1);
+        Ok(())
     }
 
-    fn automation_persistence_phase(web: &WebState, workspace_path: &Path) {
-        web.apply_sync(&json!({"type": "automation_enable", "id": "daily"}))
-            .expect("enable automation");
-        web.apply_sync(&json!({"type": "automation_pause"}))
-            .expect("pause");
-        let paused = web
-            .apply_sync(&json!({"type": "automation_tick", "now_ms": 3_300_000_u64}))
-            .expect("paused tick");
+    fn automation_persistence_phase(web: &WebState, workspace_path: &Path) -> TestResult {
+        web.apply_sync(&json!({"type": "automation_enable", "id": "daily"}))?;
+        web.apply_sync(&json!({"type": "automation_pause"}))?;
+        let paused =
+            web.apply_sync(&json!({"type": "automation_tick", "now_ms": 3_300_000_u64}))?;
         assert_eq!(paused["automation_result"]["report"]["paused"], true);
-        web.apply_sync(&json!({"type": "automation_resume"}))
-            .expect("resume");
+        web.apply_sync(&json!({"type": "automation_resume"}))?;
 
-        let logs = web
-            .apply_sync(&json!({"type": "automation_logs"}))
-            .expect("automation logs");
+        let logs = web.apply_sync(&json!({"type": "automation_logs"}))?;
         assert!(logs["automations"]["runs"].as_array().is_some_and(|runs| {
             runs.iter()
                 .any(|run| run["automation_id"] == "ci-failure" && run["status"] == "succeeded")
@@ -9180,11 +9248,7 @@ for line in sys.stdin:
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&state_path)
-                .expect("state metadata")
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = std::fs::metadata(&state_path)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
         let reopened = WebState::new_with_workspace(workspace_path, 0);
@@ -9200,22 +9264,21 @@ for line in sys.stdin:
                 .as_array()
                 .is_some_and(|runs| runs.len() >= 3)
         );
-        let replay = reopened
-            .apply_sync(&json!({
-                "type": "automation_fire_event",
-                "event_id": "evt-ci-1",
-                "topic": "tool.completed",
-                "payload": {"status": "failed"},
-                "now_ms": 4_000_000_u64
-            }))
-            .expect("replayed event after restart");
+        let replay = reopened.apply_sync(&json!({
+            "type": "automation_fire_event",
+            "event_id": "evt-ci-1",
+            "topic": "tool.completed",
+            "payload": {"status": "failed"},
+            "now_ms": 4_000_000_u64
+        }))?;
         assert_eq!(replay["automation_result"]["report"]["succeeded"], 0);
+        Ok(())
     }
 
     #[test]
-    fn plugin_interceptors_transform_allowed_points_and_cannot_bypass_authority() {
-        let workspace = automata_testkit::TempDir::new("web-interceptors").expect("fixture dir");
-        build_interceptor_plugin(workspace.path());
+    fn plugin_interceptors_transform_allowed_points_and_cannot_bypass_authority() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-interceptors")?;
+        build_interceptor_plugin(workspace.path())?;
         let runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
             workspace.path(),
             Some(&workspace.path().join(".automata/state")),
@@ -9223,17 +9286,18 @@ for line in sys.stdin:
             None,
         ));
         let web = WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        assert_interceptor_registration(&web);
-        interceptor_happy_path_checks(&web, &rt);
-        interceptor_deny_and_timeout_checks(&web, &runtime, &workspace, &rt);
+        let rt = tokio::runtime::Runtime::new()?;
+        assert_interceptor_registration(&web)?;
+        interceptor_happy_path_checks(&web, &rt)?;
+        interceptor_deny_and_timeout_checks(&web, &runtime, &workspace, &rt)?;
+        Ok(())
     }
 
-    fn assert_interceptor_registration(web: &WebState) {
+    fn assert_interceptor_registration(web: &WebState) -> TestResult {
         let initial = web.snapshot();
         let registered = initial["plugin_interceptors"]
             .as_array()
-            .expect("interceptor registry");
+            .ok_or("interceptor registry missing")?;
         assert_eq!(registered.len(), 4);
         assert!(registered.iter().any(|item| {
             item["point"] == "session_naming" && item["failure_policy"] == "fail_open"
@@ -9242,12 +9306,12 @@ for line in sys.stdin:
             item["point"] == "prompt_augmentation" && item["failure_policy"] == "fail_closed"
         }));
         assert_eq!(initial["plugin_interceptor_metrics"]["total"], 0);
+        Ok(())
     }
 
-    fn interceptor_happy_path_checks(web: &WebState, rt: &tokio::runtime::Runtime) {
-        let created = web
-            .apply_sync(&json!({"type": "new_session", "topic": "Intercepted topic"}))
-            .expect("new session through naming interceptor");
+    fn interceptor_happy_path_checks(web: &WebState, rt: &tokio::runtime::Runtime) -> TestResult {
+        let created =
+            web.apply_sync(&json!({"type": "new_session", "topic": "Intercepted topic"}))?;
         let created_title = created["open_sessions"]
             .as_array()
             .and_then(|items| items.last())
@@ -9257,14 +9321,10 @@ for line in sys.stdin:
             created_title.ends_with(" :: Intercepted topic"),
             "unexpected intercepted title: {created_title}"
         );
-        let styled = web
-            .apply_sync(&json!({"type": "set_style", "style": "loom"}))
-            .expect("set style through presentation interceptor");
+        let styled = web.apply_sync(&json!({"type": "set_style", "style": "loom"}))?;
         assert_eq!(styled["style"], "folio");
 
-        let submitted = rt
-            .block_on(web.apply(&json!({"type": "submit", "text": "hello"})))
-            .expect("submit through prompt interceptor");
+        let submitted = rt.block_on(web.apply(&json!({"type": "submit", "text": "hello"})))?;
         let user_text = submitted["transcript"]
             .as_array()
             .and_then(|blocks| {
@@ -9277,13 +9337,11 @@ for line in sys.stdin:
             .unwrap_or_default();
         assert_eq!(user_text, "hello [intercepted]");
 
-        let routed = web
-            .apply_sync(&json!({
-                "type": "plugin_command",
-                "id": "interceptor-fixture.alias",
-                "context": {"tab": "conversation"},
-            }))
-            .expect("plugin command routing interceptor");
+        let routed = web.apply_sync(&json!({
+            "type": "plugin_command",
+            "id": "interceptor-fixture.alias",
+            "context": {"tab": "conversation"},
+        }))?;
         assert_eq!(routed["plugin_command"]["id"], "interceptor-fixture.status");
         assert_eq!(
             routed["plugin_command"]["requested_id"],
@@ -9300,11 +9358,11 @@ for line in sys.stdin:
         let metrics = &snapshot["plugin_interceptor_metrics"];
         assert!(metrics["total"].as_u64().unwrap_or(0) >= 4);
         assert!(metrics["modified"].as_u64().unwrap_or(0) >= 4);
-        let audit_json =
-            serde_json::to_string(&snapshot["plugin_projections"]["audit"]).expect("audit json");
+        let audit_json = serde_json::to_string(&snapshot["plugin_projections"]["audit"])?;
         assert!(audit_json.contains("interceptor-fixture.naming"));
         assert!(!audit_json.contains("hello"));
         assert!(!audit_json.contains("Intercepted topic"));
+        Ok(())
     }
 
     fn interceptor_deny_and_timeout_checks(
@@ -9312,14 +9370,15 @@ for line in sys.stdin:
         runtime: &Arc<automata_plugins::PluginRuntime>,
         workspace: &automata_testkit::TempDir,
         rt: &tokio::runtime::Runtime,
-    ) {
+    ) -> TestResult {
         let plugin_dir = workspace
             .path()
             .join(".automata/plugins/interceptor-fixture");
-        std::fs::write(plugin_dir.join("behavior"), "deny").expect("deny mode");
+        std::fs::write(plugin_dir.join("behavior"), "deny")?;
         let denied = web
             .apply_sync(&json!({"type": "set_style", "style": "loom"}))
-            .expect_err("explicit interceptor deny refuses action");
+            .err()
+            .ok_or("explicit interceptor deny refuses action")?;
         assert_eq!(denied.code, "interceptor_denied");
 
         let before = runtime.metrics().rpc_calls;
@@ -9328,7 +9387,8 @@ for line in sys.stdin:
                 "permissions.answer",
                 json!({"secret": "must-not-reach-plugin"}),
             )
-            .expect_err("permissions cannot be intercepted");
+            .err()
+            .ok_or("permissions cannot be intercepted")?;
         assert!(matches!(
             protected,
             automata_plugins::PluginError::CapabilityDenied(_)
@@ -9340,22 +9400,19 @@ for line in sys.stdin:
         );
         rt.block_on(async {
             web.apply(&json!({"type": "reset", "scenario": "permission"}))
-                .await
-                .expect("permission scenario");
+                .await?;
             web.apply(&json!({
                 "type": "permission_answer",
                 "permission": "perm_demo",
                 "decision": "approve",
             }))
-            .await
-            .expect("approval must stay a host authority decision");
-        });
+            .await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
 
-        std::fs::remove_file(plugin_dir.join("behavior")).expect("clear deny");
-        std::fs::write(plugin_dir.join("behavior"), "hang").expect("hang mode");
-        let fallback = web
-            .apply_sync(&json!({"type": "new_session", "topic": "Open fallback"}))
-            .expect("session naming fails open");
+        std::fs::remove_file(plugin_dir.join("behavior"))?;
+        std::fs::write(plugin_dir.join("behavior"), "hang")?;
+        let fallback = web.apply_sync(&json!({"type": "new_session", "topic": "Open fallback"}))?;
         let fallback_title = fallback["open_sessions"]
             .as_array()
             .and_then(|items| items.last())
@@ -9367,7 +9424,8 @@ for line in sys.stdin:
         );
         let prompt_error = rt
             .block_on(web.apply(&json!({"type": "submit", "text": "closed prompt"})))
-            .expect_err("prompt augmentation fails closed");
+            .err()
+            .ok_or("prompt augmentation fails closed")?;
         assert_eq!(prompt_error.code, "interceptor_failed");
         let metrics = runtime.interceptor_metrics();
         assert!(metrics.fail_open >= 1);
@@ -9388,25 +9446,25 @@ for line in sys.stdin:
                 .iter()
                 .any(|record| record.decision == "protected_refused")
         );
+        Ok(())
     }
 
     #[test]
-    fn plugin_targets_and_config_narrow_surfaces_and_refuse_cross_surface_actions() {
-        let workspace = automata_testkit::TempDir::new("web-surfaces").expect("fixture dir");
-        build_todo_plugin(workspace.path());
+    fn plugin_targets_and_config_narrow_surfaces_and_refuse_cross_surface_actions() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-surfaces")?;
+        build_todo_plugin(workspace.path())?;
         let config = workspace.path().join(".automata").join("config.toml");
-        std::fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+        std::fs::create_dir_all(config.parent().ok_or("config parent missing")?)?;
         std::fs::write(
             &config,
             "schema_version = 1\n\n[extensions.plugins.automata-ui]\ntargets = [\"tui\"]\n\n[extensions.plugins.automata-todo]\ntargets = [\"web\"]\n\n[extensions.plugins.automata-goal]\nenabled = false\n",
-        )
-        .expect("write config");
+        )?;
         let web = WebState::new_with_workspace(workspace.path(), 0);
         let web_snapshot = web.snapshot();
         assert!(web_snapshot.get("plugin_pane").is_none());
         let web_bindings = web_snapshot["plugin_control"]["keybindings"]
             .as_array()
-            .expect("web keybindings");
+            .ok_or("web keybindings missing")?;
         assert!(
             web_bindings
                 .iter()
@@ -9422,7 +9480,7 @@ for line in sys.stdin:
         assert!(tui_snapshot.get("plugin_pane").is_some());
         let tui_bindings = tui_snapshot["plugin_control"]["keybindings"]
             .as_array()
-            .expect("tui keybindings");
+            .ok_or("tui keybindings missing")?;
         assert!(
             tui_bindings
                 .iter()
@@ -9443,17 +9501,16 @@ for line in sys.stdin:
                 "type": "plugin_action", "id": "automata-ui.cycle-theme",
                 "context": {"tab": "conversation"},
             }))
-            .expect_err("web surface must not run a tui-only plugin action");
+            .err()
+            .ok_or("web surface must not run a tui-only plugin action")?;
         assert_eq!(refused.code, "unsupported_plugin_action");
-        let allowed = web
-            .apply_sync_for(
-                &json!({
-                    "type": "plugin_action", "id": "automata-ui.cycle-theme",
-                    "context": {"tab": "conversation"},
-                }),
-                automata_core::Surface::Tui,
-            )
-            .expect("tui surface runs its plugin action");
+        let allowed = web.apply_sync_for(
+            &json!({
+                "type": "plugin_action", "id": "automata-ui.cycle-theme",
+                "context": {"tab": "conversation"},
+            }),
+            automata_core::Surface::Tui,
+        )?;
         assert!(
             allowed["plugin_effects"]
                 .as_array()
@@ -9461,19 +9518,19 @@ for line in sys.stdin:
                     .iter()
                     .any(|effect| effect["type"] == "apply_theme"))
         );
+        Ok(())
     }
 
     #[test]
-    fn plugin_v2_runtime_part_stays_active_when_ui_is_web_only() {
-        let workspace = automata_testkit::TempDir::new("web-runtime-ui").expect("fixture dir");
-        build_todo_plugin(workspace.path());
-        write_web_only_ui_manifest(workspace.path());
+    fn plugin_v2_runtime_part_stays_active_when_ui_is_web_only() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-runtime-ui")?;
+        build_todo_plugin(workspace.path())?;
+        write_web_only_ui_manifest(workspace.path())?;
         let web = WebState::new_with_workspace(workspace.path(), 0);
-        let host = web.plugin_host().expect("runtime plugin host loaded");
+        let host = web.plugin_host().ok_or("plugin host missing")?;
         let echoed = {
             let mut host = lock(&host);
-            host.call_tool("echo", json!({"text": "runtime active"}))
-                .expect("runtime tool callable through shared process")
+            host.call_tool("echo", json!({"text": "runtime active"}))?
         };
         assert_eq!(echoed["output"], "echo:runtime active");
 
@@ -9481,7 +9538,7 @@ for line in sys.stdin:
         assert!(web_snapshot.get("plugin_pane").is_some());
         let web_bindings = web_snapshot["plugin_control"]["keybindings"]
             .as_array()
-            .expect("web keybindings");
+            .ok_or("web keybindings missing")?;
         assert!(
             web_bindings
                 .iter()
@@ -9494,7 +9551,7 @@ for line in sys.stdin:
         );
         let tui_bindings = tui_snapshot["plugin_control"]["keybindings"]
             .as_array()
-            .expect("tui keybindings");
+            .ok_or("tui keybindings missing")?;
         assert!(
             !tui_bindings
                 .iter()
@@ -9502,16 +9559,14 @@ for line in sys.stdin:
         );
         let gui_snapshot = web.snapshot_for_surface(automata_core::Surface::Gui);
         assert!(gui_snapshot.get("plugin_pane").is_none());
-        let web_effect = web
-            .apply_sync_for(
-                &json!({
-                    "type": "plugin_action",
-                    "id": "automata-ui.cycle-theme",
-                    "context": {"tab": "conversation"},
-                }),
-                automata_core::Surface::Web,
-            )
-            .expect("web surface runs automata-ui action");
+        let web_effect = web.apply_sync_for(
+            &json!({
+                "type": "plugin_action",
+                "id": "automata-ui.cycle-theme",
+                "context": {"tab": "conversation"},
+            }),
+            automata_core::Surface::Web,
+        )?;
         assert!(
             web_effect["plugin_effects"]
                 .as_array()
@@ -9528,14 +9583,13 @@ for line in sys.stdin:
                 }),
                 automata_core::Surface::Tui,
             )
-            .expect_err("tui surface has no automata-ui UI contribution");
+            .err()
+            .ok_or("tui surface has no automata-ui UI contribution")?;
         assert_eq!(refused.code, "unsupported_plugin_action");
-        let command = web
-            .apply_sync_for(
-                &json!({"type": "plugin_command", "id": "automata-ui.status"}),
-                automata_core::Surface::Web,
-            )
-            .expect("web plugin command runs on web");
+        let command = web.apply_sync_for(
+            &json!({"type": "plugin_command", "id": "automata-ui.status"}),
+            automata_core::Surface::Web,
+        )?;
         assert!(
             command["plugin_effects"]
                 .as_array()
@@ -9552,11 +9606,13 @@ for line in sys.stdin:
                     automata_core::Surface::Web,
                 )
             })
-            .expect_err("unknown command refused on web");
+            .err()
+            .ok_or("unknown command refused on web")?;
         assert_eq!(refused_command.code, "unsupported_plugin_command");
+        Ok(())
     }
 
-    fn write_web_only_ui_manifest(workspace_path: &Path) {
+    fn write_web_only_ui_manifest(workspace_path: &Path) -> TestResult {
         let manifest = workspace_path
             .join(".automata")
             .join("plugins")
@@ -9582,14 +9638,14 @@ capabilities = ["ui:pane", "ui:block", "ui:theme", "ui:control", "ui:keys"]
 [ui.gui]
 capabilities = ["ui:block"]
 "#,
-        )
-        .expect("write v2 manifest");
+        )?;
+        Ok(())
     }
 
     #[test]
-    fn shared_plugin_runtime_is_consistent_and_cached_across_clients() {
-        let workspace = automata_testkit::TempDir::new("web-shared-runtime").expect("fixture dir");
-        build_todo_plugin(workspace.path());
+    fn shared_plugin_runtime_is_consistent_and_cached_across_clients() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-shared-runtime")?;
+        build_todo_plugin(workspace.path())?;
         let runtime = Arc::new(automata_plugins::PluginRuntime::load(workspace.path()));
         let first = WebState::new_with_workspace_runtime(workspace.path(), 0, Arc::clone(&runtime));
         let second =
@@ -9623,16 +9679,14 @@ capabilities = ["ui:block"]
             warmed_rpc_calls,
             "cached snapshots perform no plugin RPC"
         );
-        let action = first
-            .apply_sync_for(
-                &json!({
-                    "type": "plugin_action",
-                    "id": "automata-ui.cycle-theme",
-                    "context": {"tab": "conversation"},
-                }),
-                automata_core::Surface::Web,
-            )
-            .expect("web client plugin action");
+        let action = first.apply_sync_for(
+            &json!({
+                "type": "plugin_action",
+                "id": "automata-ui.cycle-theme",
+                "context": {"tab": "conversation"},
+            }),
+            automata_core::Surface::Web,
+        )?;
         assert!(
             action["plugin_effects"]
                 .as_array()
@@ -9658,107 +9712,92 @@ capabilities = ["ui:block"]
                 .unwrap_or(0)
                 >= warmed_rpc_calls
         );
+        Ok(())
     }
 
     #[test]
-    fn daily_driver_actions_cover_goal_question_queue_rewind_and_attachments() {
+    fn daily_driver_actions_cover_goal_question_queue_rewind_and_attachments() -> TestResult {
         let web = WebState::new(0);
-        let goal = web
-            .apply_sync(&json!({
-                "type": "goal_action", "action": "set",
-                "objective": "Ship SW-04", "tokens": 500, "turns": 8
-            }))
-            .expect("goal set");
+        let goal = web.apply_sync(&json!({
+            "type": "goal_action", "action": "set",
+            "objective": "Ship SW-04", "tokens": 500, "turns": 8
+        }))?;
         assert_eq!(goal["goal"]["objective"], "Ship SW-04");
         assert_eq!(goal["goal"]["token_budget"], 500);
-        let paused_goal = web
-            .apply_sync(&json!({"type": "goal_action", "action": "pause"}))
-            .expect("goal pause");
+        let paused_goal = web.apply_sync(&json!({"type": "goal_action", "action": "pause"}))?;
         assert_eq!(paused_goal["goal"]["status"], "paused");
-        let completed_goal = web
-            .apply_sync(
-                &json!({"type": "goal_action", "action": "complete", "evidence": "tests green"}),
-            )
-            .expect("goal complete");
+        let completed_goal = web.apply_sync(
+            &json!({"type": "goal_action", "action": "complete", "evidence": "tests green"}),
+        )?;
         assert_eq!(completed_goal["goal"]["status"], "complete");
-        let cleared_goal = web
-            .apply_sync(&json!({"type": "goal_action", "action": "clear"}))
-            .expect("goal clear");
+        let cleared_goal = web.apply_sync(&json!({"type": "goal_action", "action": "clear"}))?;
         assert!(cleared_goal["goal"].is_null());
-        let put = web
-            .apply_sync(&json!({
-                "type": "attachment_put", "name": "note.txt", "data": "aGVsbG8="
-            }))
-            .expect("attachment put");
+        let put = web.apply_sync(&json!({
+            "type": "attachment_put", "name": "note.txt", "data": "aGVsbG8="
+        }))?;
         let id = put["attachment"]["id"]
             .as_str()
-            .expect("attachment id")
+            .ok_or("attachment id missing")?
             .to_owned();
         assert_eq!(put["attachment"]["kind"], "text");
-        let got = web
-            .apply_sync(&json!({"type": "attachment_get", "id": id}))
-            .expect("attachment get");
+        let got = web.apply_sync(&json!({"type": "attachment_get", "id": id}))?;
         assert_eq!(got["data"], "aGVsbG8=");
-        let listed = web
-            .apply_sync(&json!({"type": "attachment_list"}))
-            .expect("attachment list");
+        let listed = web.apply_sync(&json!({"type": "attachment_list"}))?;
         assert_eq!(listed["items"].as_array().map_or(0, Vec::len), 1);
-        web.apply_sync(&json!({"type": "harness_pause"}))
-            .expect("harness pause");
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        web.apply_sync(&json!({"type": "harness_pause"}))?;
+        let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(web.apply(&json!({
             "type": "submit", "text": "queued while paused", "mode": "next_round"
-        })))
-        .expect("queued submit");
+        })))?;
         let snapshot = web.snapshot();
         assert_eq!(snapshot["paused"], true);
         assert_eq!(snapshot["queue"][0]["text"], "queued while paused");
         assert_eq!(snapshot["queue"][0]["mode"], "next_round");
-        let taken = web
-            .apply_sync(&json!({"type": "queue_take"}))
-            .expect("queue take");
+        let taken = web.apply_sync(&json!({"type": "queue_take"}))?;
         assert_eq!(taken["taken"]["text"], "queued while paused");
         let question = WebState::new(0);
-        question
-            .apply_sync(&json!({"type": "reset", "scenario": "question"}))
-            .expect("question scenario");
+        question.apply_sync(&json!({"type": "reset", "scenario": "question"}))?;
         let answered = question
-            .apply_sync(&json!({"type": "ask_answer", "question": "ask_demo", "index": 0}))
-            .expect("ask answer");
+            .apply_sync(&json!({"type": "ask_answer", "question": "ask_demo", "index": 0}))?;
         assert_eq!(answered["transcript"][1]["state"], "answered");
         assert_eq!(answered["transcript"][1]["answer"], "Ship it");
         let rewind = WebState::new(0);
-        let revision = rewind
-            .apply_sync(&json!({"type": "rewind_revision"}))
-            .expect("rewind revision");
+        let revision = rewind.apply_sync(&json!({"type": "rewind_revision"}))?;
         let expected = revision["revision"]
             .as_str()
-            .expect("revision string")
+            .ok_or("revision string missing")?
             .to_owned();
-        let rewound = rewind
-            .apply_sync(&json!({
-                "type": "rewind", "index": 0, "expected_revision": expected
-            }))
-            .expect("rewind");
+        let rewound = rewind.apply_sync(&json!({
+            "type": "rewind", "index": 0, "expected_revision": expected
+        }))?;
         assert_ne!(
-            rewound["hidden_transcript"].as_array().unwrap().as_slice(),
+            rewound["hidden_transcript"]
+                .as_array()
+                .ok_or("array missing")?
+                .as_slice(),
             &[] as &[Value]
         );
         assert_eq!(
-            rewound["transcript"].as_array().unwrap().last().unwrap()["type"],
+            rewound["transcript"]
+                .as_array()
+                .ok_or("array missing")?
+                .last()
+                .ok_or("last item missing")?["type"],
             "note"
         );
-        let undone = rewind
-            .apply_sync(&json!({"type": "rewind_undo"}))
-            .expect("rewind undo");
+        let undone = rewind.apply_sync(&json!({"type": "rewind_undo"}))?;
         assert_eq!(
-            undone["hidden_transcript"].as_array().unwrap().as_slice(),
+            undone["hidden_transcript"]
+                .as_array()
+                .ok_or("array missing")?
+                .as_slice(),
             &[] as &[Value]
         );
+        Ok(())
     }
 
     #[test]
-    fn action_claims_are_idempotent_conflict_on_change_and_presence_tracks_clients() {
+    fn action_claims_are_idempotent_conflict_on_change_and_presence_tracks_clients() -> TestResult {
         let web = WebState::new(0);
         assert!(matches!(
             web.claim_action("idem-1", "fp-a"),
@@ -9786,6 +9825,7 @@ capabilities = ["ui:block"]
         drop(guard);
         let after = web.snapshot_for_surface(automata_core::Surface::Web);
         assert_eq!(after["presence"]["count"], before);
+        Ok(())
     }
 
     #[test]
@@ -9812,7 +9852,7 @@ capabilities = ["ui:block"]
         let token = share["token"].as_str().ok_or("share token")?.to_owned();
         let id = share["id"].as_str().ok_or("share id")?.to_owned();
         assert!(share["redacted_fields"].as_u64().unwrap_or(0) >= 1);
-        let response = web.share_public_response(&token, wall_clock_ms(), true);
+        let response = web.share_public_response(&token, wall_clock_ms(), ShareFormat::Json);
         assert_eq!(response.status(), StatusCode::OK);
         let body = rt.block_on(axum::body::to_bytes(response.into_body(), usize::MAX))?;
         let text = String::from_utf8(body.to_vec())?;
@@ -9853,7 +9893,7 @@ capabilities = ["ui:block"]
             ))
             .map_err(|error| error.message().to_owned())?;
         assert_eq!(revoked["share"]["revoked"], true);
-        let refused = web.share_public_response(&token, wall_clock_ms(), true);
+        let refused = web.share_public_response(&token, wall_clock_ms(), ShareFormat::Json);
         assert_eq!(refused.status(), StatusCode::GONE);
         {
             let mut shares = web
@@ -9865,7 +9905,7 @@ capabilities = ["ui:block"]
             record.expires_at_ms = 1;
             drop(shares);
         }
-        let expired = web.share_public_response(&token, wall_clock_ms(), true);
+        let expired = web.share_public_response(&token, wall_clock_ms(), ShareFormat::Json);
         assert_eq!(expired.status(), StatusCode::GONE);
         Ok(())
     }
@@ -11222,21 +11262,20 @@ capabilities = ["ui:block"]
     }
 
     #[test]
-    fn legacy_plugin_config_and_actions_resolve_to_canonical_names() {
-        let workspace = automata_testkit::TempDir::new("web-legacy-plugins").expect("fixture dir");
-        build_todo_plugin(workspace.path());
+    fn legacy_plugin_config_and_actions_resolve_to_canonical_names() -> TestResult {
+        let workspace = automata_testkit::TempDir::new("web-legacy-plugins")?;
+        build_todo_plugin(workspace.path())?;
         let config = workspace.path().join(".automata").join("config.toml");
-        std::fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+        std::fs::create_dir_all(config.parent().ok_or("config parent missing")?)?;
         std::fs::write(
             &config,
             "schema_version = 1\n\n[extensions.plugins.ui-panels]\ntargets = [\"tui\"]\n\n[extensions.plugins.todo]\ntargets = [\"web\"]\n\n[extensions.plugins.goal]\nenabled = false\n",
-        )
-        .expect("write legacy config");
+        )?;
         let web = WebState::new_with_workspace(workspace.path(), 0);
         let tui = web.snapshot_for_surface(automata_core::Surface::Tui);
         let tui_bindings = tui["plugin_control"]["keybindings"]
             .as_array()
-            .expect("tui bindings");
+            .ok_or("tui bindings missing")?;
         assert!(
             tui_bindings
                 .iter()
@@ -11250,7 +11289,7 @@ capabilities = ["ui:block"]
         let web_snapshot = web.snapshot();
         let web_bindings = web_snapshot["plugin_control"]["keybindings"]
             .as_array()
-            .expect("web bindings");
+            .ok_or("web bindings missing")?;
         assert!(
             web_bindings
                 .iter()
@@ -11261,12 +11300,10 @@ capabilities = ["ui:block"]
                 .iter()
                 .any(|binding| binding["id"] == "automata-ui.cycle-theme")
         );
-        let ui_action = web
-            .apply_sync_for(
-                &json!({"type": "plugin_action", "id": "ui-panels.cycle-theme"}),
-                automata_core::Surface::Tui,
-            )
-            .expect("legacy automata-ui action alias resolves");
+        let ui_action = web.apply_sync_for(
+            &json!({"type": "plugin_action", "id": "ui-panels.cycle-theme"}),
+            automata_core::Surface::Tui,
+        )?;
         assert!(
             ui_action["plugin_effects"]
                 .as_array()
@@ -11274,28 +11311,25 @@ capabilities = ["ui:block"]
                     .iter()
                     .any(|effect| effect["type"] == "apply_theme"))
         );
-        let todo_action = web
-            .apply_sync_for(
-                &json!({"type": "plugin_action", "id": "todo.open"}),
-                automata_core::Surface::Web,
-            )
-            .expect("legacy automata-todo action alias resolves");
+        let todo_action = web.apply_sync_for(
+            &json!({"type": "plugin_action", "id": "todo.open"}),
+            automata_core::Surface::Web,
+        )?;
         assert!(
             todo_action["plugin_effects"]
                 .as_array()
                 .is_some_and(|effects| effects.iter().any(|effect| effect["type"] == "open_pane"))
         );
-        let command = web
-            .apply_sync_for(
-                &json!({"type": "plugin_command", "id": "ui-panels.status"}),
-                automata_core::Surface::Tui,
-            )
-            .expect("legacy automata-ui command alias resolves");
+        let command = web.apply_sync_for(
+            &json!({"type": "plugin_command", "id": "ui-panels.status"}),
+            automata_core::Surface::Tui,
+        )?;
         assert_eq!(command["plugin_command"]["plugin"], "automata-ui");
+        Ok(())
     }
 
     #[test]
-    fn tui_fixture_snapshot_is_lean_like_the_daemon_projection() {
+    fn tui_fixture_snapshot_is_lean_like_the_daemon_projection() -> TestResult {
         let web = WebState::new(0);
         let lean = web.snapshot_tui();
         let full = web.snapshot();
@@ -11310,15 +11344,16 @@ capabilities = ["ui:block"]
         {
             assert!(round.get("messages").is_none());
         }
+        Ok(())
     }
 
     #[test]
-    fn tui_transcript_page_slices_the_active_transcript() {
+    fn tui_transcript_page_slices_the_active_transcript() -> TestResult {
         let web = WebState::new(0);
         let full = web.snapshot()["transcript"]
             .as_array()
             .cloned()
-            .expect("transcript");
+            .ok_or("transcript missing")?;
         assert!(full.len() > 2);
         let page = web.transcript_page(None, None, 2);
         assert_eq!(page["total"], full.len());
@@ -11327,15 +11362,14 @@ capabilities = ["ui:block"]
         let older = web.transcript_page(None, Some(full.len() - 2), 2);
         assert_eq!(older["start"], full.len() - 4);
         assert_eq!(older["end"], full.len() - 2);
+        Ok(())
     }
 
     #[test]
-    fn tui_change_feed_emits_a_compact_revision_signal() {
+    fn tui_change_feed_emits_a_compact_revision_signal() -> TestResult {
         let web = WebState::new(0);
         let mut signals = web.signals.subscribe();
-        let _ = web
-            .apply_sync(&json!({"type": "set_effort", "level": "high"}))
-            .expect("effort action");
+        let _ = web.apply_sync(&json!({"type": "set_effort", "level": "high"}))?;
         let (epoch, revision) = web.epoch_revision();
         let mut saw_signal = false;
         while let Ok(signal) = signals.try_recv() {
@@ -11351,5 +11385,6 @@ capabilities = ["ui:block"]
             saw_signal,
             "the compact signal names the committed revision"
         );
+        Ok(())
     }
 }

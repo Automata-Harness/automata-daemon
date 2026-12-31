@@ -222,7 +222,7 @@ impl ProviderSlot {
 
     /// Metadata for this slot.
     #[must_use]
-    pub fn metadata(&self) -> &ProviderMetadata {
+    pub const fn metadata(&self) -> &ProviderMetadata {
         &self.metadata
     }
 
@@ -382,7 +382,7 @@ impl ProviderLease {
     /// The underlying slot, for drain assertions.
     #[must_use]
     #[cfg(test)]
-    pub fn slot(&self) -> &Arc<ProviderSlot> {
+    pub const fn slot(&self) -> &Arc<ProviderSlot> {
         &self.slot
     }
 }
@@ -518,13 +518,26 @@ fn config_failure(error: &ConfigError) -> StageFailure {
         .with_key(error.key().map(str::to_owned))
 }
 
+/// Whether a provider's credential was resolved when its metadata was built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialResolution {
+    Resolved,
+    Unresolved,
+}
+
+impl CredentialResolution {
+    const fn is_resolved(self) -> bool {
+        matches!(self, Self::Resolved)
+    }
+}
+
 fn metadata_digest(
     name: &str,
     model: &str,
     base_url: &str,
     timeout_ms: u64,
     max_retries: u8,
-    credential_resolved: bool,
+    credential_resolved: CredentialResolution,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(name.as_bytes());
@@ -535,7 +548,7 @@ fn metadata_digest(
     hasher.update(&[0]);
     hasher.update(&timeout_ms.to_le_bytes());
     hasher.update(&[max_retries]);
-    hasher.update(&[u8::from(credential_resolved)]);
+    hasher.update(&[u8::from(credential_resolved.is_resolved())]);
     hasher.finalize().to_hex().to_string()
 }
 
@@ -560,7 +573,11 @@ fn provider_metadata(
             &build.base_url,
             timeout_ms,
             max_retries,
-            build.credential_resolved,
+            if build.credential_resolved {
+                CredentialResolution::Resolved
+            } else {
+                CredentialResolution::Unresolved
+            },
         ),
     }
 }
@@ -606,7 +623,11 @@ fn build_provider_catalog(
                     entry.base_url.as_deref().unwrap_or(""),
                     timeout_ms,
                     max_retries,
-                    credential_resolved,
+                    if credential_resolved {
+                        CredentialResolution::Resolved
+                    } else {
+                        CredentialResolution::Unresolved
+                    },
                 ),
             });
         catalog.insert(name.clone(), metadata);
@@ -638,6 +659,28 @@ impl std::fmt::Debug for GenerationManager {
     }
 }
 
+/// Whether a reload was hinted by an extension change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionHint {
+    Untouched,
+    Touched,
+}
+
+/// How a staged generation treats trust refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustEnforcement {
+    Lenient,
+    Strict,
+}
+
+/// The effects of one reload, for its announcement.
+#[derive(Clone, Copy)]
+struct ReloadEffects {
+    provider_changed: bool,
+    changes: ChangeSet,
+    env_changed: bool,
+}
+
 impl GenerationManager {
     /// Resolve and stage the initial generation.
     ///
@@ -651,8 +694,14 @@ impl GenerationManager {
         trust_path: Option<PathBuf>,
         builder: ProviderBuilder,
     ) -> Result<Arc<Self>, Diagnostic> {
-        let staged = stage_generation(&layers, &root, trust_path.as_deref(), &builder, false)
-            .map_err(|failure| failure.diagnostic(0, 1))?;
+        let staged = stage_generation(
+            &layers,
+            &root,
+            trust_path.as_deref(),
+            &builder,
+            TrustEnforcement::Lenient,
+        )
+        .map_err(|failure| failure.diagnostic(0, 1))?;
         let provider_meta = staged
             .provider
             .as_ref()
@@ -758,7 +807,8 @@ impl GenerationManager {
     }
 
     /// Reload the layers through the staging pipeline.
-    pub fn reload(&self, extension_hint: bool) -> ReloadReport {
+    pub fn reload(&self, extension_hint: ExtensionHint) -> ReloadReport {
+        let extension_hint = matches!(extension_hint, ExtensionHint::Touched);
         let _guard = self
             .reload_lock
             .lock()
@@ -770,7 +820,7 @@ impl GenerationManager {
             &self.root,
             self.trust_path.as_deref(),
             &self.builder,
-            true,
+            TrustEnforcement::Strict,
         ) {
             Ok(staged) => staged,
             Err(failure) => {
@@ -802,7 +852,14 @@ impl GenerationManager {
         }
         let snapshot = self.build_snapshot(staged, attempted, changes);
         self.install_snapshot(&previous, &snapshot);
-        self.announce_reload(&snapshot, provider_changed, changes, env_changed);
+        self.announce_reload(
+            &snapshot,
+            ReloadEffects {
+                provider_changed,
+                changes,
+                env_changed,
+            },
+        );
         ReloadReport::Updated { snapshot }
     }
 
@@ -859,13 +916,7 @@ impl GenerationManager {
         }
     }
 
-    fn announce_reload(
-        &self,
-        snapshot: &GenerationSnapshot,
-        provider_changed: bool,
-        changes: ChangeSet,
-        env_changed: bool,
-    ) {
+    fn announce_reload(&self, snapshot: &GenerationSnapshot, effects: ReloadEffects) {
         for warning in snapshot.resolved.warnings() {
             let diagnostic = Diagnostic {
                 component: String::from("config"),
@@ -877,8 +928,8 @@ impl GenerationManager {
             };
             self.publish_event("config.diagnostic", diagnostic.to_json());
         }
-        self.publish_reload_events(snapshot, provider_changed, changes);
-        if env_changed {
+        self.publish_reload_events(snapshot, effects);
+        if effects.env_changed {
             self.publish_event(
                 "environments.changed",
                 json!({
@@ -976,12 +1027,9 @@ impl GenerationManager {
         }
     }
 
-    fn publish_reload_events(
-        &self,
-        snapshot: &GenerationSnapshot,
-        provider_changed: bool,
-        changes: ChangeSet,
-    ) {
+    fn publish_reload_events(&self, snapshot: &GenerationSnapshot, effects: ReloadEffects) {
+        let provider_changed = effects.provider_changed;
+        let changes = effects.changes;
         self.publish_event(
             "config.changed",
             json!({
@@ -1063,7 +1111,7 @@ fn stage_generation(
     root: &Path,
     trust_path: Option<&Path>,
     builder: &ProviderBuilder,
-    strict_trust: bool,
+    strict_trust: TrustEnforcement,
 ) -> Result<StagedGeneration, StageFailure> {
     let resolved = resolve(layers).map_err(|error| config_failure(&error))?;
     let policies = crate::permissions::policies(&resolved, layers).map_err(|error| {
@@ -1096,7 +1144,9 @@ fn stage_generation(
             }
         }
     }
-    if strict_trust && let Some(failure) = trust_failure {
+    if matches!(strict_trust, TrustEnforcement::Strict)
+        && let Some(failure) = trust_failure
+    {
         return Err(failure);
     }
     let provider = builder(&resolved, root, trust_path)
@@ -1190,31 +1240,45 @@ mod tests {
         }
     }
 
-    fn write_config_text(path: &Path, history: &str, provider_bytes: &str) {
+    fn write_config_text(
+        path: &Path,
+        history: &str,
+        provider_bytes: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
+            fs::create_dir_all(parent)?;
         }
         fs::write(
             path,
             format!("schema_version = 1\n\n[git]\nhistory = \"{history}\"\n\n{provider_bytes}"),
-        )
-        .unwrap();
+        )?;
+        Ok(())
     }
 
-    fn write_config(root: &Path, history: &str, provider_bytes: &str) {
+    fn write_config(
+        root: &Path,
+        history: &str,
+        provider_bytes: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         write_config_text(
             &root.join("global").join("config.toml"),
             history,
             provider_bytes,
-        );
+        )?;
+        Ok(())
     }
 
-    fn write_workspace_config(root: &Path, history: &str, provider_bytes: &str) {
+    fn write_workspace_config(
+        root: &Path,
+        history: &str,
+        provider_bytes: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         write_config_text(
             &root.join(WORKSPACE_MARKER).join("config.toml"),
             history,
             provider_bytes,
-        );
+        )?;
+        Ok(())
     }
 
     fn provider_config(base_url: &str, model: &str) -> String {
@@ -1224,14 +1288,18 @@ mod tests {
         )
     }
 
-    fn write_permissions(root: &Path, mode: &str, allow: &str) {
+    fn write_permissions(
+        root: &Path,
+        mode: &str,
+        allow: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let layer = root.join(WORKSPACE_MARKER);
-        fs::create_dir_all(&layer).unwrap();
+        fs::create_dir_all(&layer)?;
         fs::write(
             layer.join("permissions.toml"),
             format!("schema_version = 1\n\n[permissions]\nmode = \"{mode}\"\nallow = [{allow}]\n"),
-        )
-        .unwrap();
+        )?;
+        Ok(())
     }
 
     fn builder_with(closed: Arc<AtomicUsize>) -> ProviderBuilder {
@@ -1279,8 +1347,8 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
-        write_permissions(root, "allow", "");
+        )?;
+        write_permissions(root, "allow", "")?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1297,9 +1365,9 @@ mod tests {
             root,
             "rebase",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
-        write_permissions(root, "deny", "");
-        let report = manager.reload(false);
+        )?;
+        write_permissions(root, "deny", "")?;
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected update, got {report:?}").into());
         };
@@ -1331,7 +1399,7 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
+        )?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1347,7 +1415,7 @@ mod tests {
             root.join("global").join("config.toml"),
             "schema_version = 1\n[git\n",
         )?;
-        let report = manager.reload(false);
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Rejected { diagnostic } = report else {
             return Err(format!("expected rejection, got {report:?}").into());
         };
@@ -1377,12 +1445,12 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
+        )?;
         fs::write(
             root.join("global").join("config.toml"),
             "schema_version = 1\n\n[git]\nunknown_key = true\n",
         )?;
-        let report = manager.reload(false);
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Rejected { diagnostic } = report else {
             return Err(format!("expected rejection, got {report:?}").into());
         };
@@ -1410,7 +1478,7 @@ mod tests {
             root,
             "merge",
             &provider_config("https://one.invalid/v1", "m1"),
-        );
+        )?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1427,8 +1495,8 @@ mod tests {
             root,
             "merge",
             &provider_config("https://two.invalid/v1", "m2"),
-        );
-        let report = manager.reload(false);
+        )?;
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Rejected { diagnostic } = report else {
             return Err(format!("expected trust rejection, got {report:?}").into());
         };
@@ -1455,7 +1523,7 @@ mod tests {
         for artifact in automata_config::inventory(root)? {
             gate.accept(&artifact, "2026-12-25T00:00:00Z")?;
         }
-        let report = manager.reload(false);
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected update after trust accept, got {report:?}").into());
         };
@@ -1485,7 +1553,7 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
+        )?;
         let calls = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
         let builder_calls = Arc::clone(&calls);
@@ -1525,8 +1593,8 @@ mod tests {
             root,
             "rebase",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
-        let report = manager.reload(false);
+        )?;
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Rejected { diagnostic } = report else {
             return Err(format!("expected stage rejection, got {report:?}").into());
         };
@@ -1560,7 +1628,7 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
+        )?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1578,14 +1646,19 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let old_model = old_meta.model.clone();
-        let request = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+        let request = thread::spawn(move || -> Result<String, String> {
+            started_tx
+                .send(())
+                .map_err(|_| String::from("started receiver dropped"))?;
+            release_rx
+                .recv()
+                .map_err(|_| String::from("release sender dropped"))?;
             old_provider
                 .complete(&CompletionRequest::new(old_model))
                 .map(|completion| completion.text)
+                .map_err(|error| error.to_string())
         });
-        started_rx.recv().unwrap();
+        started_rx.recv().map_err(|_| "started sender dropped")?;
         assert_eq!(old_meta.generation, 1);
         assert_eq!(old_meta.model, "m1");
 
@@ -1593,8 +1666,8 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m2"),
-        );
-        let report = manager.reload(false);
+        )?;
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected provider update, got {report:?}").into());
         };
@@ -1617,7 +1690,9 @@ mod tests {
         );
         assert_eq!(new_lease.metadata().model, "m2");
 
-        release_tx.send(()).unwrap();
+        release_tx
+            .send(())
+            .map_err(|_| "release receiver dropped")?;
         let old_text = request.join().map_err(|_| "old request panicked")??;
         assert_eq!(old_text, "ok");
         assert!(!old_slot.is_closed());
@@ -1659,8 +1734,8 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
-        write_permissions(root, "allow", "");
+        )?;
+        write_permissions(root, "allow", "")?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1679,16 +1754,20 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let old_ws = ws.clone();
-        let old_call = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+        let old_call = thread::spawn(move || -> Result<(bool, Decision), String> {
+            started_tx
+                .send(())
+                .map_err(|_| String::from("started receiver dropped"))?;
+            release_rx
+                .recv()
+                .map_err(|_| String::from("release sender dropped"))?;
             let decision = old_ws.broker().check("fs.write", "notes.md");
-            (old_allowed, decision.decision())
+            Ok((old_allowed, decision.decision()))
         });
-        started_rx.recv().unwrap();
+        started_rx.recv().map_err(|_| "started sender dropped")?;
 
-        write_permissions(root, "deny", "");
-        let report = manager.reload(false);
+        write_permissions(root, "deny", "")?;
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected permission update, got {report:?}").into());
         };
@@ -1699,8 +1778,10 @@ mod tests {
             Decision::Deny,
             "the next call in the existing run must use the current generation"
         );
-        release_tx.send(()).unwrap();
-        let (captured, _) = old_call.join().map_err(|_| "old call panicked")?;
+        release_tx
+            .send(())
+            .map_err(|_| "release receiver dropped")?;
+        let (captured, _) = old_call.join().map_err(|_| "old call panicked")??;
         assert!(
             captured,
             "the old tool implementation finished under the old decision"
@@ -1719,7 +1800,7 @@ mod tests {
         for artifact in automata_config::inventory(root)? {
             gate.accept(&artifact, "2026-12-25T00:00:00Z")?;
         }
-        let trust_report = manager.reload(false);
+        let trust_report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Updated { snapshot } = trust_report else {
             return Err(format!("expected trust update, got {trust_report:?}").into());
         };
@@ -1733,7 +1814,11 @@ mod tests {
         Ok(())
     }
 
-    fn reload_worker(root: &Path, manager: &GenerationManager, worker: usize) {
+    fn reload_worker(
+        root: &Path,
+        manager: &GenerationManager,
+        worker: usize,
+    ) -> Result<(), String> {
         for step in 0..12usize {
             let history = if (worker + step).is_multiple_of(2) {
                 "merge"
@@ -1753,10 +1838,12 @@ mod tests {
                 &temp,
                 history,
                 &provider_config("https://mock.invalid/v1", model),
-            );
+            )
+            .map_err(|error| error.to_string())?;
             let _ = fs::rename(&temp, &config_path);
-            let _ = manager.reload(false);
+            let _ = manager.reload(ExtensionHint::Untouched);
         }
+        Ok(())
     }
 
     fn observe_reloads(
@@ -1807,7 +1894,7 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
+        )?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1828,16 +1915,16 @@ mod tests {
             let root = root.to_path_buf();
             let manager = Arc::clone(&manager);
             handles.push(thread::spawn(move || {
-                reload_worker(&root, &manager, worker);
+                reload_worker(&root, &manager, worker)
             }));
         }
         let observer_manager = Arc::clone(&manager);
         let observer_stop = Arc::clone(&stop_rx);
         let observer = thread::spawn(move || observe_reloads(&observer_manager, &observer_stop));
         for handle in handles {
-            handle.join().map_err(|_| "reload worker panicked")?;
+            handle.join().map_err(|_| "reload worker panicked")??;
         }
-        stop_tx.send(()).unwrap();
+        stop_tx.send(()).map_err(|_| "observer receiver dropped")?;
         let checks = observer.join().map_err(|_| "observer panicked")?;
         assert!(checks > 0);
         let final_generation = manager.generation();
@@ -1886,7 +1973,7 @@ mod tests {
             root,
             "merge",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
+        )?;
         let closed = Arc::new(AtomicUsize::new(0));
         let manager = GenerationManager::new(
             layers_for(root),
@@ -1913,8 +2000,8 @@ mod tests {
             root,
             "rebase",
             &provider_config("https://mock.invalid/v1", "m1"),
-        );
-        let report = manager.reload(false);
+        )?;
+        let report = manager.reload(ExtensionHint::Untouched);
         let ReloadReport::Updated { snapshot } = report else {
             return Err(format!("expected update, got {report:?}").into());
         };

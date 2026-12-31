@@ -622,7 +622,7 @@ struct FirstLine<R> {
 
 impl<R> FirstLine<R> {
     /// Wrap a reader.
-    fn new(inner: R) -> Self {
+    const fn new(inner: R) -> Self {
         Self { inner, done: false }
     }
 }

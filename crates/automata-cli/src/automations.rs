@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use automata_plugins::automation::{
     Action, AttemptOutcome, Automation, AutomationContext, AutomationEngine, AutomationExecutor,
-    CatchUpPolicy, current_unix_ms,
+    CatchUpPolicy, Enablement, OccurrenceDecision, current_unix_ms,
 };
 use serde_json::{Value, json};
 
@@ -202,8 +202,12 @@ fn parse_budget(flags: &Flags) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
-fn print_snapshot(snapshot: &Value, json_output: bool, id_filter: Option<&str>) -> u8 {
-    if json_output {
+fn print_snapshot(
+    snapshot: &Value,
+    json_output: output::OutputFormat,
+    id_filter: Option<&str>,
+) -> u8 {
+    if json_output == output::OutputFormat::Json {
         output::out(&format!("{snapshot}\n"));
         return OK;
     }
@@ -275,7 +279,11 @@ fn run_command(args: &[String]) -> u8 {
     };
     let now = parse_now(&flags);
     let budget = parse_budget(&flags);
-    let json_output = flags.bools.contains("--json");
+    let json_output = if flags.bools.contains("--json") {
+        output::OutputFormat::Json
+    } else {
+        output::OutputFormat::Text
+    };
     let result = dispatch_verb(&mut engine, &flags, verb, now, &executor, budget);
     match result {
         Ok(value) => {
@@ -313,10 +321,10 @@ fn dispatch_verb(
             engine.upsert(item).map(|item| json!({"automation": item}))
         }
         "enable" => engine
-            .set_enabled(&flags.positional[0], true)
+            .set_enabled(&flags.positional[0], Enablement::Enabled)
             .map(|item| json!({"automation": item})),
         "disable" => engine
-            .set_enabled(&flags.positional[0], false)
+            .set_enabled(&flags.positional[0], Enablement::Disabled)
             .map(|item| json!({"automation": item})),
         "delete" => engine
             .remove(&flags.positional[0])
@@ -352,9 +360,13 @@ fn dispatch_verb(
         }
         "approve" => {
             let occurrence = flags.positional[0].clone();
-            let approve = !flags.bools.contains("--deny");
+            let decision = if flags.bools.contains("--deny") {
+                OccurrenceDecision::Deny
+            } else {
+                OccurrenceDecision::Approve
+            };
             engine
-                .approve_occurrence(&occurrence, approve)
+                .approve_occurrence(&occurrence, decision)
                 .map(|occurrence| json!({"occurrence": occurrence}))
         }
         "pause" => engine.pause().map(|()| json!({"paused": true})),
@@ -439,8 +451,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_manages_lifecycle_and_logs() {
-        let dir = automata_testkit::TempDir::new("automations-cli").expect("temp dir");
+    fn cli_manages_lifecycle_and_logs() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = automata_testkit::TempDir::new("automations-cli")?;
         let root = dir.path().to_string_lossy().to_string();
         let action =
             json!({"type":"host_effect","effect":{"type":"notify","text":"cli"}}).to_string();
@@ -516,8 +528,7 @@ mod tests {
             OK
         );
         let state =
-            std::fs::read_to_string(state_root(Path::new(&root)).join("automations/state.json"))
-                .expect("state file");
+            std::fs::read_to_string(state_root(Path::new(&root)).join("automations/state.json"))?;
         assert!(state.contains("\"status\": \"succeeded\""), "{state}");
         assert_eq!(
             run_command(&[
@@ -532,5 +543,6 @@ mod tests {
             ]),
             REFUSED
         );
+        Ok(())
     }
 }

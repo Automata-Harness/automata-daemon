@@ -214,7 +214,7 @@ pub enum RunStatus {
 impl RunStatus {
     /// Whether the run still occupies a queue/lane slot.
     #[must_use]
-    pub fn is_active(self) -> bool {
+    pub const fn is_active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::Paused)
     }
 
@@ -292,7 +292,7 @@ pub struct SubagentSpec {
     pub max_duration_ms: Option<u64>,
 }
 
-fn default_role() -> Role {
+const fn default_role() -> Role {
     Role::Implementer
 }
 
@@ -635,7 +635,7 @@ impl DelegationManager {
 
     /// Current limits.
     #[must_use]
-    pub fn limits(&self) -> &DelegationLimits {
+    pub const fn limits(&self) -> &DelegationLimits {
         &self.limits
     }
 
@@ -693,12 +693,28 @@ impl DelegationManager {
     /// # Errors
     ///
     /// Returns validation, permission escalation, budget or state errors.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn start(&mut self, spec: SubagentSpec) -> Result<SubagentRun, String> {
         self.refresh()?;
         let (title, task) = validate_spec(&spec)?;
         let (parent, depth) = self.admit_parent(&spec)?;
         let (allowed, max_tokens, max_duration_ms) = self.admit_grants(&spec, parent.as_ref())?;
+        let role_label = spec.role.as_str();
+        let SubagentSpec {
+            task: _,
+            title: _,
+            role,
+            model,
+            effort,
+            parent_session,
+            parent_run,
+            permissions: _,
+            program,
+            args,
+            brief,
+            env,
+            max_tokens: _,
+            max_duration_ms: _,
+        } = spec;
         let id = self.next_id();
         let scratch = self.state_dir.join("runs").join(&id);
         let context_dir = scratch.join("context");
@@ -711,10 +727,10 @@ impl DelegationManager {
         let stdout_log = scratch.join("stdout.log");
         let stderr_log = scratch.join("stderr.log");
         let trace_path = scratch.join("trace.jsonl");
-        let brief_text = if spec.brief.trim().is_empty() {
+        let brief_text = if brief.trim().is_empty() {
             task.clone()
         } else {
-            spec.brief.clone()
+            brief
         };
         fs::write(&brief_path, sanitize_text(&brief_text, 16_000))
             .map_err(|error| format!("cannot write brief: {error}"))?;
@@ -723,17 +739,17 @@ impl DelegationManager {
         let run = SubagentRun {
             id: id.clone(),
             session: format!("child-{id}"),
-            parent_session: sanitize_text(&spec.parent_session, 200),
-            parent_run: spec.parent_run.clone(),
+            parent_session: sanitize_text(&parent_session, 200),
+            parent_run,
             depth,
-            role: spec.role,
-            model: spec.model.clone(),
-            effort: spec.effort.clone(),
+            role,
+            model,
+            effort,
             title,
             task,
-            program: spec.program.clone(),
-            args: spec.args.clone(),
-            env: spec.env.clone(),
+            program,
+            args,
+            env,
             status: RunStatus::Queued,
             reason: String::from("queued"),
             permissions: allowed.into_iter().collect(),
@@ -761,11 +777,7 @@ impl DelegationManager {
         };
         self.runs.insert(id.clone(), run);
         self.save_runs()?;
-        self.append_trace(
-            &id,
-            "spawned",
-            &format!("role={} depth={depth}", spec.role.as_str()),
-        )?;
+        self.append_trace(&id, "spawned", &format!("role={role_label} depth={depth}"))?;
         self.schedule()?;
         self.runs
             .get(&id)
@@ -1661,7 +1673,7 @@ pub struct WorkflowTemplate {
     pub phases: Vec<WorkflowPhase>,
 }
 
-fn workflow_schema() -> u32 {
+const fn workflow_schema() -> u32 {
     1
 }
 
@@ -1860,7 +1872,6 @@ impl DelegationManager {
     /// # Errors
     ///
     /// Returns validation, process or state errors.
-    #[allow(clippy::too_many_lines)]
     pub fn run_workflow(&mut self, template: WorkflowTemplate) -> Result<WorkflowRun, String> {
         template.validate()?;
         let started = now_ms();
@@ -1889,142 +1900,19 @@ impl DelegationManager {
                 template.phases.len()
             ),
         )?;
-        let mut phases = Vec::new();
-        let mut failed = false;
-        let mut reviewed = false;
-        let mut verified_gate = false;
-        let mut failure_reason = String::new();
-        for phase in &template.phases {
-            if failed {
-                phases.push(WorkflowPhaseRun {
-                    id: phase.id.clone(),
-                    title: phase.title.clone(),
-                    status: String::from("skipped"),
-                    reason: String::from("previous_phase_failed"),
-                    exit_code: None,
-                    review: phase.review,
-                    verify: phase.verify,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    artifact: phase.artifact.clone(),
-                });
-                continue;
-            }
-            Self::workflow_trace(
-                &mut trace,
-                &mut seq,
-                "phase_started",
-                Some(&phase.id),
-                "running",
-                &phase.title,
-            )?;
-            let stdout_path = scratch.join(format!("{}.stdout.log", phase.id));
-            let stderr_path = scratch.join(format!("{}.stderr.log", phase.id));
-            let stdout_file = private_log(&stdout_path.display().to_string())?;
-            let stderr_file = private_log(&stderr_path.display().to_string())?;
-            let mut command = Command::new(&phase.program);
-            command
-                .args(&phase.args)
-                .current_dir(&work_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(stdout_file))
-                .stderr(Stdio::from(stderr_file))
-                .env_clear()
-                .env(
-                    "PATH",
-                    std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin")),
-                )
-                .env("LANG", "C.UTF-8")
-                .env("HOME", scratch.join("home"))
-                .env("TMPDIR", scratch.join("tmp"))
-                .env("XDG_CACHE_HOME", scratch.join("cache"))
-                .env("AUTOMATA_WORKFLOW_ID", &id)
-                .env("AUTOMATA_WORKFLOW_TEMPLATE", &template.name)
-                .env("AUTOMATA_WORKFLOW_PHASE", &phase.id)
-                .env("AUTOMATA_WORKFLOW_WORKDIR", &work_dir);
-            let mut child = command
-                .spawn()
-                .map_err(|error| format!("cannot start workflow phase '{}': {error}", phase.id))?;
-            let limit = i64::try_from(self.limits.max_duration_ms).unwrap_or(i64::MAX);
-            let mut code = None;
-            let mut reason = String::from("completed");
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        code = status.code();
-                        if !status.success() {
-                            reason = format!(
-                                "exit_{}",
-                                code.map_or_else(|| String::from("signal"), |n| n.to_string())
-                            );
-                        }
-                        break;
-                    }
-                    Ok(None) => {
-                        if now_ms().saturating_sub(started) > limit {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            reason = String::from("time_cap_exceeded");
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    Err(error) => {
-                        reason = format!("wait_failed:{error}");
-                        break;
-                    }
-                }
-            }
-            let stdout = sanitize_text(&read_tail(&stdout_path.display().to_string(), 4000), 4000);
-            let stderr = sanitize_text(&read_tail(&stderr_path.display().to_string(), 4000), 4000);
-            let mut passed = reason == "completed";
-            if passed && let Some(artifact) = &phase.artifact {
-                let path = work_dir.join(artifact);
-                let valid = fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-                if !valid {
-                    passed = false;
-                    reason = format!("artifact_missing:{artifact}");
-                }
-            }
-            if phase.verify {
-                verified_gate = passed;
-            }
-            if phase.review && passed {
-                reviewed = true;
-            }
-            Self::workflow_trace(
-                &mut trace,
-                &mut seq,
-                if passed {
-                    "phase_passed"
-                } else {
-                    "phase_failed"
-                },
-                Some(&phase.id),
-                if passed { "passed" } else { "failed" },
-                &reason,
-            )?;
-            phases.push(WorkflowPhaseRun {
-                id: phase.id.clone(),
-                title: phase.title.clone(),
-                status: if passed {
-                    String::from("passed")
-                } else {
-                    String::from("failed")
-                },
-                reason: reason.clone(),
-                exit_code: code,
-                review: phase.review,
-                verify: phase.verify,
-                stdout,
-                stderr,
-                artifact: phase.artifact.clone(),
-            });
-            if !passed {
-                failed = true;
-                failure_reason = format!("phase '{}': {reason}", phase.id);
-            }
-        }
+        let limit = i64::try_from(self.limits.max_duration_ms).unwrap_or(i64::MAX);
+        let context = WorkflowPhaseContext {
+            template: &template,
+            scratch: &scratch,
+            work_dir: &work_dir,
+            id: &id,
+            started,
+            limit,
+        };
+        let (phases, failed, reviewed, verified_gate, failure_reason) =
+            Self::run_phases(&context, &mut trace, &mut seq)?;
+        let mut failed = failed;
+        let mut failure_reason = failure_reason;
         let mut artifacts = Vec::new();
         if !failed {
             collect_artifacts(&work_dir, &work_dir, &mut artifacts)?;
@@ -2079,15 +1967,217 @@ impl DelegationManager {
             started_at_ms: started,
             finished_at_ms: finished,
         };
+        self.persist_workflow_run(&run)?;
+        Ok(run)
+    }
+
+    fn persist_workflow_run(&self, run: &WorkflowRun) -> Result<(), String> {
         let mut runs = self.load_workflow_runs()?;
         runs.push(run.clone());
         if runs.len() > 100 {
             let drop = runs.len() - 100;
             runs.drain(..drop);
         }
-        write_private_json(&self.workflow_runs_path(), &runs)?;
-        Ok(run)
+        write_private_json(&self.workflow_runs_path(), &runs)
     }
+
+    fn run_phases(
+        context: &WorkflowPhaseContext<'_>,
+        trace: &mut fs::File,
+        seq: &mut u32,
+    ) -> Result<(Vec<WorkflowPhaseRun>, bool, bool, bool, String), String> {
+        let template = context.template;
+        let mut phases = Vec::new();
+        let mut failed = false;
+        let mut reviewed = false;
+        let mut verified_gate = false;
+        let mut failure_reason = String::new();
+        for phase in &template.phases {
+            if failed {
+                phases.push(skipped_phase(phase));
+                continue;
+            }
+            Self::workflow_trace(
+                trace,
+                seq,
+                "phase_started",
+                Some(&phase.id),
+                "running",
+                &phase.title,
+            )?;
+            let outcome = Self::execute_phase(context, phase)?;
+            if phase.verify {
+                verified_gate = outcome.passed;
+            }
+            if phase.review && outcome.passed {
+                reviewed = true;
+            }
+            Self::workflow_trace(
+                trace,
+                seq,
+                if outcome.passed {
+                    "phase_passed"
+                } else {
+                    "phase_failed"
+                },
+                Some(&phase.id),
+                if outcome.passed { "passed" } else { "failed" },
+                &outcome.reason,
+            )?;
+            phases.push(phase_run(phase, &outcome));
+            if !outcome.passed {
+                failed = true;
+                failure_reason = format!("phase '{}': {}", phase.id, outcome.reason);
+            }
+        }
+        Ok((phases, failed, reviewed, verified_gate, failure_reason))
+    }
+
+    fn execute_phase(
+        context: &WorkflowPhaseContext<'_>,
+        phase: &WorkflowPhase,
+    ) -> Result<PhaseOutcome, String> {
+        let scratch = context.scratch;
+        let work_dir = context.work_dir;
+        let template_name = &context.template.name;
+        let workflow_id = context.id;
+        let limit = context.limit;
+        let started = context.started;
+        let stdout_path = scratch.join(format!("{}.stdout.log", phase.id));
+        let stderr_path = scratch.join(format!("{}.stderr.log", phase.id));
+        let stdout_file = private_log(&stdout_path.display().to_string())?;
+        let stderr_file = private_log(&stderr_path.display().to_string())?;
+        let mut command = Command::new(&phase.program);
+        command
+            .args(&phase.args)
+            .current_dir(work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin")),
+            )
+            .env("LANG", "C.UTF-8")
+            .env("HOME", scratch.join("home"))
+            .env("TMPDIR", scratch.join("tmp"))
+            .env("XDG_CACHE_HOME", scratch.join("cache"))
+            .env("AUTOMATA_WORKFLOW_ID", workflow_id)
+            .env("AUTOMATA_WORKFLOW_TEMPLATE", template_name)
+            .env("AUTOMATA_WORKFLOW_PHASE", &phase.id)
+            .env("AUTOMATA_WORKFLOW_WORKDIR", work_dir);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot start workflow phase '{}': {error}", phase.id))?;
+        let (code, mut reason) = wait_for_phase(&mut child, limit, started);
+        let stdout = sanitize_text(&read_tail(&stdout_path.display().to_string(), 4000), 4000);
+        let stderr = sanitize_text(&read_tail(&stderr_path.display().to_string(), 4000), 4000);
+        let mut passed = reason == "completed";
+        if passed && let Some(artifact) = &phase.artifact {
+            let path = work_dir.join(artifact);
+            let valid = fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+            if !valid {
+                passed = false;
+                reason = format!("artifact_missing:{artifact}");
+            }
+        }
+        Ok(PhaseOutcome {
+            passed,
+            reason,
+            exit_code: code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+struct WorkflowPhaseContext<'a> {
+    template: &'a WorkflowTemplate,
+    scratch: &'a Path,
+    work_dir: &'a Path,
+    id: &'a str,
+    started: i64,
+    limit: i64,
+}
+
+struct PhaseOutcome {
+    passed: bool,
+    reason: String,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn skipped_phase(phase: &WorkflowPhase) -> WorkflowPhaseRun {
+    WorkflowPhaseRun {
+        id: phase.id.clone(),
+        title: phase.title.clone(),
+        status: String::from("skipped"),
+        reason: String::from("previous_phase_failed"),
+        exit_code: None,
+        review: phase.review,
+        verify: phase.verify,
+        stdout: String::new(),
+        stderr: String::new(),
+        artifact: phase.artifact.clone(),
+    }
+}
+
+fn phase_run(phase: &WorkflowPhase, outcome: &PhaseOutcome) -> WorkflowPhaseRun {
+    WorkflowPhaseRun {
+        id: phase.id.clone(),
+        title: phase.title.clone(),
+        status: if outcome.passed {
+            String::from("passed")
+        } else {
+            String::from("failed")
+        },
+        reason: outcome.reason.clone(),
+        exit_code: outcome.exit_code,
+        review: phase.review,
+        verify: phase.verify,
+        stdout: outcome.stdout.clone(),
+        stderr: outcome.stderr.clone(),
+        artifact: phase.artifact.clone(),
+    }
+}
+
+fn wait_for_phase(
+    child: &mut std::process::Child,
+    limit: i64,
+    started: i64,
+) -> (Option<i32>, String) {
+    let mut code = None;
+    let mut reason = String::from("completed");
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                code = status.code();
+                if !status.success() {
+                    reason = format!(
+                        "exit_{}",
+                        code.map_or_else(|| String::from("signal"), |n| n.to_string())
+                    );
+                }
+                break;
+            }
+            Ok(None) => {
+                if now_ms().saturating_sub(started) > limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    reason = String::from("time_cap_exceeded");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => {
+                reason = format!("wait_failed:{error}");
+                break;
+            }
+        }
+    }
+    (code, reason)
 }
 
 fn read_tail(path: &str, max_chars: usize) -> String {

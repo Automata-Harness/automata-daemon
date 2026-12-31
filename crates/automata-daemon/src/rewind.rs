@@ -66,7 +66,7 @@ impl RewindStore {
 
     /// An in-memory marker for daemons without durable session storage.
     #[must_use]
-    pub fn in_memory() -> Self {
+    pub const fn in_memory() -> Self {
         Self {
             path: None,
             inner: Mutex::new(Inner { record: None }),
@@ -224,7 +224,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn temp(label: &str) -> PathBuf {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn temp(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let dir = PathBuf::from("/tmp/opencode").join(format!(
             "automata-rewind-{label}-{}-{}",
             std::process::id(),
@@ -232,20 +234,25 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |t| t.as_nanos())
         ));
-        fs::create_dir_all(&dir).expect("create temp");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[test]
-    fn rewind_marker_persists_and_clears() {
-        let dir = temp("persist");
+    fn rewind_marker_persists_and_clears() -> TestResult {
+        let dir = temp("persist")?;
         let path = rewind_path(&dir, "sess_1");
-        let store = RewindStore::open(path.clone()).expect("open");
-        assert_eq!(store.get().expect("get"), None);
-        let marked = store.mark(String::from("say-12"), 4, 99).expect("mark");
+        let store = RewindStore::open(path.clone()).map_err(|error| format!("open: {error}"))?;
+        assert_eq!(store.get().map_err(|error| format!("get: {error}"))?, None);
+        let marked = store
+            .mark(String::from("say-12"), 4, 99)
+            .map_err(|error| format!("mark: {error}"))?;
         assert_eq!(marked.kept_id, "say-12");
-        let reopened = RewindStore::open(path).expect("reopen");
-        let record = reopened.get().expect("get").expect("record");
+        let reopened = RewindStore::open(path).map_err(|error| format!("reopen: {error}"))?;
+        let record = reopened
+            .get()
+            .map_err(|error| format!("get: {error}"))?
+            .ok_or("record")?;
         assert_eq!(record.kept_id, "say-12");
         assert_eq!(record.hidden, 4);
         let marked = reopened
@@ -256,15 +263,26 @@ mod tests {
                 Some(String::from("[\"saved\"]")),
                 Some(String::from("rev-after")),
             )
-            .expect("mark with undo");
+            .map_err(|error| format!("mark with undo: {error}"))?;
         assert_eq!(marked.undo_messages.as_deref(), Some("[\"saved\"]"));
-        let reopened = RewindStore::open(rewind_path(&dir, "sess_1")).expect("reopen");
-        let record = reopened.get().expect("get").expect("record");
+        let reopened = RewindStore::open(rewind_path(&dir, "sess_1"))
+            .map_err(|error| format!("reopen: {error}"))?;
+        let record = reopened
+            .get()
+            .map_err(|error| format!("get: {error}"))?
+            .ok_or("record")?;
         assert_eq!(record.rewound_revision.as_deref(), Some("rev-after"));
         assert_eq!(record.undo_messages.as_deref(), Some("[\"saved\"]"));
-        reopened.clear().expect("clear");
-        let reopened = RewindStore::open(rewind_path(&dir, "sess_1")).expect("reopen");
-        assert_eq!(reopened.get().expect("get"), None);
-        fs::remove_dir_all(&dir).expect("cleanup");
+        reopened
+            .clear()
+            .map_err(|error| format!("clear: {error}"))?;
+        let reopened = RewindStore::open(rewind_path(&dir, "sess_1"))
+            .map_err(|error| format!("reopen: {error}"))?;
+        assert_eq!(
+            reopened.get().map_err(|error| format!("get: {error}"))?,
+            None
+        );
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 }

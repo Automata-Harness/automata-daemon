@@ -11,7 +11,7 @@ use automata_session::search::SearchFilter;
 use serde_json::json;
 
 use crate::output;
-use crate::session_memory::{MemoryService, SearchService};
+use crate::session_memory::{MemoryService, MemoryToggle, SearchService};
 
 pub const SEARCH_USAGE: &str = "\
 usage: automata search <query> [options]
@@ -55,10 +55,19 @@ verbs:
 common options: --root <dir> --json -h/--help
 exit codes: 0 success, 1 refusal, 2 usage";
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "CLI options mirror independent command-line switches"
-)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebuildIndex {
+    Skip,
+    Run,
+}
+
+#[derive(Default)]
+struct SearchIncludes {
+    archived: bool,
+    deleted: bool,
+    redacted: bool,
+}
+
 struct Options {
     root: PathBuf,
     positionals: Vec<String>,
@@ -76,10 +85,8 @@ struct Options {
     confidence: u8,
     tags: Vec<String>,
     now_ms: u64,
-    rebuild: bool,
-    include_archived: bool,
-    include_deleted: bool,
-    include_redacted: bool,
+    rebuild: RebuildIndex,
+    includes: SearchIncludes,
     json: bool,
     help: bool,
 }
@@ -106,10 +113,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             .map_or(0, |duration| {
                 u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
             }),
-        rebuild: false,
-        include_archived: false,
-        include_deleted: false,
-        include_redacted: false,
+        rebuild: RebuildIndex::Skip,
+        includes: SearchIncludes::default(),
         json: false,
         help: false,
     };
@@ -155,10 +160,10 @@ fn apply_flag(
 ) -> Result<bool, String> {
     match arg {
         "-h" | "--help" => options.help = true,
-        "--rebuild" => options.rebuild = true,
-        "--include-archived" => options.include_archived = true,
-        "--include-deleted" => options.include_deleted = true,
-        "--include-redacted" => options.include_redacted = true,
+        "--rebuild" => options.rebuild = RebuildIndex::Run,
+        "--include-archived" => options.includes.archived = true,
+        "--include-deleted" => options.includes.deleted = true,
+        "--include-redacted" => options.includes.redacted = true,
         "--json" => options.json = true,
         "--root" => options.root = PathBuf::from(flag_value(args, index, arg)?),
         "--session" => options.session = Some(flag_value(args, index, arg)?),
@@ -219,7 +224,7 @@ pub fn search(args: &[String]) -> ExitCode {
     }
     let query = options.positionals.join(" ");
     let service = SearchService::new(&options.root);
-    let mut index = if options.rebuild || !service.index_path().is_file() {
+    let mut index = if options.rebuild == RebuildIndex::Run || !service.index_path().is_file() {
         match service.backfill() {
             Ok(index) => index,
             Err(error) => return fail("automata search", &error),
@@ -249,9 +254,9 @@ pub fn search(args: &[String]) -> ExitCode {
     filter.date_from_ms = options.from_ms;
     filter.date_to_ms = options.to_ms;
     filter.limit = options.limit;
-    filter.include_archived = options.include_archived;
-    filter.include_deleted = options.include_deleted;
-    filter.include_redacted = options.include_redacted;
+    filter.include_archived = options.includes.archived;
+    filter.include_deleted = options.includes.deleted;
+    filter.include_redacted = options.includes.redacted;
     let hits = index.search(&query, &filter);
     if options.json {
         output::out(&serde_json::to_string_pretty(&hits).unwrap_or_default());
@@ -317,7 +322,7 @@ fn run_verb(
             .map_err(VerbError::Service),
         "enable" => enable(service, options),
         "disable" => service
-            .configure(false, None)
+            .configure(MemoryToggle::Disable, None)
             .map(|state| json!(state))
             .map_err(VerbError::Service),
         "remember" => remember(service, options),
@@ -346,7 +351,7 @@ fn enable(service: &MemoryService, options: &Options) -> Result<serde_json::Valu
         .transpose()
         .map_err(|error| VerbError::Usage(format!("automata memory enable: {error}")))?;
     service
-        .configure(true, scopes)
+        .configure(MemoryToggle::Enable, scopes)
         .map(|state| json!(state))
         .map_err(VerbError::Service)
 }

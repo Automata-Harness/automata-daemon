@@ -26,6 +26,206 @@ use web_sys::{
     HtmlSelectElement, HtmlTextAreaElement, KeyboardEvent, MessageEvent, Window,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellDefault {
+    Open,
+    Closed,
+}
+
+impl CellDefault {
+    const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
+impl From<bool> for CellDefault {
+    fn from(open: bool) -> Self {
+        if open { Self::Open } else { Self::Closed }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisclosureState {
+    Expanded,
+    Collapsed,
+}
+
+impl DisclosureState {
+    const fn is_expanded(self) -> bool {
+        matches!(self, Self::Expanded)
+    }
+}
+
+impl From<bool> for DisclosureState {
+    fn from(expanded: bool) -> Self {
+        if expanded {
+            Self::Expanded
+        } else {
+            Self::Collapsed
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    ReadOnly,
+    Writable,
+}
+
+impl AccessMode {
+    const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+impl From<bool> for AccessMode {
+    fn from(read_only: bool) -> Self {
+        if read_only {
+            Self::ReadOnly
+        } else {
+            Self::Writable
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerMode {
+    Observer,
+    Interactive,
+}
+
+impl ViewerMode {
+    const fn is_observer(self) -> bool {
+        matches!(self, Self::Observer)
+    }
+}
+
+impl From<bool> for ViewerMode {
+    fn from(observer: bool) -> Self {
+        if observer {
+            Self::Observer
+        } else {
+            Self::Interactive
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionState {
+    Connected,
+    Offline,
+}
+
+impl ConnectionState {
+    const fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+impl From<bool> for ConnectionState {
+    fn from(connected: bool) -> Self {
+        if connected {
+            Self::Connected
+        } else {
+            Self::Offline
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinState {
+    Pinned,
+    Unpinned,
+}
+
+impl PinState {
+    const fn is_pinned(self) -> bool {
+        matches!(self, Self::Pinned)
+    }
+}
+
+impl From<bool> for PinState {
+    fn from(is_pinned: bool) -> Self {
+        if is_pinned {
+            Self::Pinned
+        } else {
+            Self::Unpinned
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTerminalsView {
+    Terminals,
+    Other,
+}
+
+impl SidebarTerminalsView {
+    const fn is_terminals_view(self) -> bool {
+        matches!(self, Self::Terminals)
+    }
+}
+
+impl From<bool> for SidebarTerminalsView {
+    fn from(terminals_view: bool) -> Self {
+        if terminals_view {
+            Self::Terminals
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiItemLayout {
+    Tabs,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueMode {
+    NextRound,
+    NextTurn,
+}
+
+impl QueueMode {
+    const fn is_next_round(self) -> bool {
+        matches!(self, Self::NextRound)
+    }
+}
+
+impl From<bool> for QueueMode {
+    fn from(next_round: bool) -> Self {
+        if next_round {
+            Self::NextRound
+        } else {
+            Self::NextTurn
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyModifiers {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
+
+impl KeyModifiers {
+    fn from_event(event: &KeyboardEvent) -> Self {
+        Self {
+            ctrl: event.ctrl_key() || event.meta_key(),
+            alt: event.alt_key(),
+            shift: event.shift_key(),
+        }
+    }
+}
+
+struct ReplayGeneration {
+    label: String,
+    changed: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct Snapshot {
     #[serde(default)]
@@ -531,21 +731,21 @@ fn run_cell_key(terminal_id: &str, run_id: &str) -> String {
     format!("run:{terminal_id}:{run_id}")
 }
 
-fn cell_is_expanded_in_app(app: &AppState, key: &str, default_open: bool) -> bool {
+fn cell_is_expanded_in_app(app: &AppState, key: &str, default_open: CellDefault) -> bool {
     if app.expanded_cells.contains(key) {
         true
     } else if app.collapsed_cells.contains(key) {
         false
     } else {
-        default_open
+        default_open.is_open()
     }
 }
 
-fn cell_is_expanded(key: &str, default_open: bool) -> bool {
+fn cell_is_expanded(key: &str, default_open: CellDefault) -> bool {
     with_app(|app| cell_is_expanded_in_app(app, key, default_open))
 }
 
-fn toggle_cell_in_app(app: &mut AppState, key: &str, default_open: bool) {
+fn toggle_cell_in_app(app: &mut AppState, key: &str, default_open: CellDefault) {
     if cell_is_expanded_in_app(app, key, default_open) {
         app.expanded_cells.remove(key);
         app.collapsed_cells.insert(key.to_owned());
@@ -625,9 +825,9 @@ fn toggle_all_cells_in_app(app: &mut AppState, snapshot: &Snapshot) {
     if states.is_empty() {
         return;
     }
-    let all_open = states
-        .iter()
-        .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open));
+    let all_open = states.iter().all(|(key, default_open)| {
+        cell_is_expanded_in_app(app, key, CellDefault::from(*default_open))
+    });
     for (key, _) in states {
         if all_open {
             app.expanded_cells.remove(&key);
@@ -1193,7 +1393,7 @@ fn take_queued_prompt(window: Window) {
     });
 }
 
-fn load_attachments(window: Window, open_list: bool) {
+fn load_attachments(window: Window) {
     spawn_local(async move {
         match fetch_json(
             &window,
@@ -1210,9 +1410,7 @@ fn load_attachments(window: Window, open_list: bool) {
                     .unwrap_or_default();
                 with_app(|app| {
                     app.attachments = items;
-                    if open_list {
-                        app.overlays.attachments_open = true;
-                    }
+                    app.overlays.attachments_open = true;
                     app.error = None;
                 });
             }
@@ -1843,7 +2041,7 @@ fn handle_ui_cell_click(window: &Window, action: &str) -> bool {
                 .and_then(|snapshot| snapshot_cell_default(key, snapshot))
                 .unwrap_or(false)
         });
-        with_app(|app| toggle_cell_in_app(app, key, default_open));
+        with_app(|app| toggle_cell_in_app(app, key, CellDefault::from(default_open)));
         redraw(window);
         return true;
     }
@@ -2062,7 +2260,7 @@ fn handle_palette_click(window: &Window, action: &str) -> bool {
                 with_app(|app| app.overlays.search_open = true);
                 redraw(window);
             }
-            "attachments" => load_attachments(window.clone(), true),
+            "attachments" => load_attachments(window.clone()),
             "goal" => {
                 with_app(|app| {
                     app.inspector_tab = String::from("goal");
@@ -2236,7 +2434,7 @@ fn handle_goal_attachment_click(window: &Window, action: &str) -> bool {
         return true;
     }
     if action == "attachments-open" {
-        load_attachments(window.clone(), true);
+        load_attachments(window.clone());
         return true;
     }
     if action == "attachments-close" {
@@ -2670,14 +2868,14 @@ fn handle_palette_input_key(window: &Window, key: &str) {
     }
 }
 
-fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+fn key_spec_matches(spec: &str, key: &str, modifiers: KeyModifiers) -> bool {
     let lower = spec.to_lowercase();
     let parts: Vec<&str> = lower.split('+').collect();
-    let Some((last, modifiers)) = parts.split_last() else {
+    let Some((last, spec_modifiers)) = parts.split_last() else {
         return false;
     };
     let (mut spec_ctrl, mut spec_alt, mut spec_shift) = (false, false, false);
-    for modifier in modifiers {
+    for modifier in spec_modifiers {
         match *modifier {
             "ctrl" | "control" => spec_ctrl = true,
             "alt" | "meta" => spec_alt = true,
@@ -2685,10 +2883,10 @@ fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -
             _ => return false,
         }
     }
-    if spec_ctrl != ctrl || spec_alt != alt {
+    if spec_ctrl != modifiers.ctrl || spec_alt != modifiers.alt {
         return false;
     }
-    if last.len() > 1 && spec_shift != shift {
+    if last.len() > 1 && spec_shift != modifiers.shift {
         return false;
     }
     let key_lower = key.to_lowercase();
@@ -2703,9 +2901,7 @@ fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -
 }
 
 fn plugin_command_for_key(event: &KeyboardEvent, key: &str) -> Option<String> {
-    let ctrl = event.ctrl_key() || event.meta_key();
-    let alt = event.alt_key();
-    let shift = event.shift_key();
+    let modifiers = KeyModifiers::from_event(event);
     with_app(|app| {
         app.snapshot
             .as_ref()?
@@ -2722,7 +2918,7 @@ fn plugin_command_for_key(event: &KeyboardEvent, key: &str) -> Option<String> {
                 command
                     .keys
                     .iter()
-                    .any(|spec| key_spec_matches(spec, key, ctrl, alt, shift))
+                    .any(|spec| key_spec_matches(spec, key, modifiers))
                     .then(|| command.id.clone())
             })
     })
@@ -3043,9 +3239,9 @@ fn render_transcript_toolbar(snapshot: &Snapshot, cell_states: &[(String, bool)]
         return String::new();
     }
     let all_cells_open = with_app(|app| {
-        cell_states
-            .iter()
-            .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open))
+        cell_states.iter().all(|(key, default_open)| {
+            cell_is_expanded_in_app(app, key, CellDefault::from(*default_open))
+        })
     });
     let mut html = String::from("<div class=\"transcript-toolbar\">");
     if !snapshot.hidden_transcript.is_empty() {
@@ -3179,7 +3375,10 @@ fn render_main_view(state: &DrawState, snapshot: &Snapshot) -> String {
             || snapshot.status == "streaming"
             || snapshot.status == "permission")
     {
-        html.push_str(&render_queue(snapshot, state.flags.queue_next_round));
+        html.push_str(&render_queue(
+            snapshot,
+            QueueMode::from(state.flags.queue_next_round),
+        ));
     }
     html
 }
@@ -3239,7 +3438,10 @@ fn render_overlay_layer(state: &DrawState, snapshot: &Snapshot) -> String {
 fn render_app_body(state: &DrawState, snapshot: &Snapshot) -> String {
     let mut body_html = String::new();
     body_html.push_str("<div class=\"app-shell\">");
-    body_html.push_str(&render_topbar(snapshot, state.flags.connected));
+    body_html.push_str(&render_topbar(
+        snapshot,
+        ConnectionState::from(state.flags.connected),
+    ));
     if !state.flags.connected {
         let _ = write!(
             body_html,
@@ -3462,7 +3664,7 @@ fn theme_options(snapshot: &Snapshot) -> Vec<(String, String)> {
     themes
 }
 
-fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
+fn render_topbar(snapshot: &Snapshot, connected: ConnectionState) -> String {
     let style = if snapshot.style.is_empty() {
         "pulse"
     } else {
@@ -3520,8 +3722,16 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
         } else {
             &snapshot.session.branch
         }),
-        conn = if connected { "online" } else { "offline" },
-        conn_label = if connected { "Connected" } else { "Offline" },
+        conn = if connected.is_connected() {
+            "online"
+        } else {
+            "offline"
+        },
+        conn_label = if connected.is_connected() {
+            "Connected"
+        } else {
+            "Offline"
+        },
         inspector_pressed = with_app(|app| app.panels.inspector_open),
         paused = snapshot.paused,
         pause_label = escape_html(&tr(if snapshot.paused { "resume" } else { "pause" })),
@@ -3686,7 +3896,8 @@ fn render_terminal_summary(snapshot: &Snapshot) -> String {
     )
 }
 
-fn render_session_row(session: &SessionSummary, is_pinned: bool) -> String {
+fn render_session_row(session: &SessionSummary, pinned: PinState) -> String {
+    let is_pinned = pinned.is_pinned();
     let active = if session.active { " active" } else { "" };
     let pinned_class = if is_pinned { " pinned" } else { "" };
     let current = if session.active { "page" } else { "false" };
@@ -3731,7 +3942,7 @@ fn render_session_row(session: &SessionSummary, is_pinned: bool) -> String {
 
 fn render_sidebar_terminals(
     snapshot: &Snapshot,
-    terminals_view: bool,
+    terminals_view: SidebarTerminalsView,
     selected_terminal: Option<&str>,
 ) -> String {
     let mut html = String::new();
@@ -3752,7 +3963,7 @@ fn render_sidebar_terminals(
             .and_then(Value::as_str)
             .unwrap_or("python terminal");
         let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-        let active = terminals_view
+        let active = terminals_view.is_terminals_view()
             && (selected_terminal == Some(id) || (selected_terminal.is_none() && index == 0));
         let _ = write!(
             html,
@@ -3804,7 +4015,7 @@ fn render_sidebar_sessions(snapshot: &Snapshot, pinned: &HashSet<String>, needle
             pinned_items.len()
         );
         for session in &pinned_items {
-            html.push_str(&render_session_row(session, true));
+            html.push_str(&render_session_row(session, PinState::Pinned));
         }
     }
     if !other_items.is_empty() || pinned_items.is_empty() {
@@ -3820,7 +4031,7 @@ fn render_sidebar_sessions(snapshot: &Snapshot, pinned: &HashSet<String>, needle
             escape_html(&label)
         );
         for session in other_items {
-            html.push_str(&render_session_row(session, false));
+            html.push_str(&render_session_row(session, PinState::Unpinned));
         }
     }
     if visible.is_empty() {
@@ -3863,7 +4074,8 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
         escape_html(&session_filter)
     );
     let selected_terminal = with_app(|app| app.terminal_selected.clone());
-    let terminals_view = with_app(|app| app.workspace_view == "terminals");
+    let terminals_view =
+        SidebarTerminalsView::from(with_app(|app| app.workspace_view == "terminals"));
     html.push_str(&render_sidebar_terminals(
         snapshot,
         terminals_view,
@@ -3940,7 +4152,7 @@ fn prop_text(props: &std::collections::BTreeMap<String, Scalar>, key: &str) -> O
     props.get(key).map(Scalar::as_text)
 }
 
-fn default_role(kind: Intrinsic) -> Option<&'static str> {
+const fn default_role(kind: Intrinsic) -> Option<&'static str> {
     match kind {
         Intrinsic::Button => Some("button"),
         Intrinsic::TabStrip => Some("tablist"),
@@ -3957,8 +4169,8 @@ fn default_role(kind: Intrinsic) -> Option<&'static str> {
     }
 }
 
-fn render_ui_items(items: &[ResolvedItem], in_tabs: bool) -> String {
-    if in_tabs {
+fn render_ui_items(items: &[ResolvedItem], layout: UiItemLayout) -> String {
+    if matches!(layout, UiItemLayout::Tabs) {
         items
             .iter()
             .fold(String::new(), |mut html, item| {
@@ -4174,13 +4386,13 @@ fn render_intrinsic_node(
             )
         }
         Intrinsic::List => {
-            let items_html = render_ui_items(items, false);
+            let items_html = render_ui_items(items, UiItemLayout::List);
             format!(
                 r#"<div class="ui-node ui-list-wrap"{testid}{role_attr}{aria_attr}>{title_html}<ul class="ui-list">{items_html}</ul>{children_html}</div>"#
             )
         }
         Intrinsic::TabStrip => {
-            let tabs_html = render_ui_items(items, true);
+            let tabs_html = render_ui_items(items, UiItemLayout::Tabs);
             format!(
                 r#"<div class="ui-node ui-tab-strip"{testid}{role_attr}{aria_attr}>{title_html}<div class="ui-tabs">{tabs_html}{children_html}</div></div>"#
             )
@@ -4244,7 +4456,7 @@ fn render_control_intrinsic(
             r#"<div class="ui-node ui-table"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
         ),
         Intrinsic::Tree => {
-            let items_html = render_ui_items(items, false);
+            let items_html = render_ui_items(items, UiItemLayout::List);
             format!(
                 r#"<div class="ui-node ui-tree"{testid}{role_attr}{aria_attr}>{title_html}<ul class="ui-list">{items_html}</ul>{text_html}{children_html}</div>"#
             )
@@ -4331,7 +4543,8 @@ fn render_search_bar(snapshot: &Snapshot, query: &str, index: usize) -> String {
     )
 }
 
-fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
+fn render_queue(snapshot: &Snapshot, queue_mode: QueueMode) -> String {
+    let next_round = queue_mode.is_next_round();
     let mut html = String::from(
         r#"<section class="queue-strip" aria-label="Queued prompts and harness controls" data-testid="queue-strip">"#,
     );
@@ -6067,7 +6280,7 @@ fn terminal_tools_html(terminal: &Value, safe_id: &str) -> String {
 }
 
 #[cfg(test)]
-fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
+fn terminal_tab_html(terminal: &Value, observer: ViewerMode) -> String {
     let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
     let safe_id = escape_html(id);
     let purpose = escape_html(
@@ -6083,7 +6296,7 @@ fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
             .unwrap_or("idle"),
     );
     let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-    let read_only = observer
+    let read_only = observer.is_observer()
         || terminal
             .get("read_only")
             .and_then(Value::as_bool)
@@ -6157,18 +6370,15 @@ fn replay_run_generations(run_events: &[&Value]) -> Vec<String> {
 fn replay_run_detail_html(
     run_events: &[&Value],
     safe_run_id: &str,
-    safe_generation: &str,
-    changed: bool,
-    has_generation: bool,
+    generation: Option<&ReplayGeneration>,
 ) -> String {
     let mut detail = String::new();
     let omitted = run_events.len().saturating_sub(MAX_RENDERED_REPLAY_EVENTS);
     let visible = &run_events[omitted..];
-    let generation_meta = if has_generation {
-        format!("generation {safe_generation}; ")
-    } else {
-        String::new()
-    };
+    let generation_meta = generation.map_or_else(String::new, |generation| {
+        format!("generation {}; ", generation.label)
+    });
+    let changed = generation.is_some_and(|generation| generation.changed);
     let _ = write!(
         detail,
         r#"<div class="replay-detail" data-testid="replay-detail-{safe_run_id}"><div class="replay-detail-meta">{generation_meta}{} event(s){}{}</div><ol class="replay-events">"#,
@@ -6215,7 +6425,7 @@ fn render_replay_run(
     terminal_id: &str,
     run_id: &str,
     run_events: &[&Value],
-    observer: bool,
+    observer: ViewerMode,
 ) -> String {
     let safe_run_id = escape_html(run_id);
     let safe_terminal = escape_html(terminal_id);
@@ -6229,10 +6439,13 @@ fn render_replay_run(
             .and_then(|index| usize::try_from(index).ok())
     });
     let generations = replay_run_generations(run_events);
-    let generation_label = generations.join(", ");
-    let changed = generations.len() > 1;
-    let has_generation = !generations.is_empty();
-    let safe_generation = escape_html(&generation_label);
+    let generation = (!generations.is_empty()).then(|| ReplayGeneration {
+        label: escape_html(&generations.join(", ")),
+        changed: generations.len() > 1,
+    });
+    let safe_generation = generation
+        .as_ref()
+        .map_or_else(String::new, |generation| generation.label.clone());
     let selected = with_app(|app| {
         app.replay_review
             .as_ref()
@@ -6245,35 +6458,30 @@ fn render_replay_run(
         safe_run_id,
         if selected { "true" } else { "false" }
     );
-    if !observer && let Some(index) = cell_index {
+    if !observer.is_observer()
+        && let Some(index) = cell_index
+    {
         let _ = write!(
             buttons,
             r#"<button class="mini-button" data-act="replay-fork:{index}" data-testid="replay-fork-{safe_run_id}">Fork from here</button>"#
         );
     }
     let detail = if selected {
-        replay_run_detail_html(
-            run_events,
-            &safe_run_id,
-            &safe_generation,
-            changed,
-            has_generation,
-        )
+        replay_run_detail_html(run_events, &safe_run_id, generation.as_ref())
     } else {
         String::new()
     };
-    let generation_span = if has_generation {
+    let generation_span = generation.as_ref().map_or_else(String::new, |generation| {
         format!(
-            r#"<span class="replay-run-generation">generation {safe_generation}{}</span>"#,
-            if changed {
+            r#"<span class="replay-run-generation">generation {}{}</span>"#,
+            generation.label,
+            if generation.changed {
                 " (changed generation components)"
             } else {
                 ""
             }
         )
-    } else {
-        String::new()
-    };
+    });
     let mut article = String::new();
     let _ = write!(
         article,
@@ -6283,7 +6491,7 @@ fn render_replay_run(
     article
 }
 
-fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
+fn render_replay_journal(snapshot: &Snapshot, observer: ViewerMode) -> String {
     let mut entries = String::new();
     let mut total = 0usize;
     for terminal in &snapshot.terminals {
@@ -6333,12 +6541,12 @@ fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
 
 fn close_terminal_run(
     html: &mut String,
-    expanded: bool,
+    expanded: DisclosureState,
     state: &str,
     safe_run_id: &str,
     tail: &[String],
 ) {
-    if expanded {
+    if expanded.is_expanded() {
         html.push_str("</div>");
     } else if state == "running" && !tail.is_empty() {
         let _ = write!(
@@ -6359,7 +6567,7 @@ struct TerminalView {
     read_only: bool,
 }
 
-fn terminal_view(terminal: &Value, observer: bool) -> TerminalView {
+fn terminal_view(terminal: &Value, observer: ViewerMode) -> TerminalView {
     let id = terminal
         .get("id")
         .and_then(Value::as_str)
@@ -6379,7 +6587,7 @@ fn terminal_view(terminal: &Value, observer: bool) -> TerminalView {
             .unwrap_or("idle"),
     );
     let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-    let read_only = observer
+    let read_only = observer.is_observer()
         || terminal
             .get("read_only")
             .and_then(Value::as_bool)
@@ -6524,8 +6732,8 @@ fn begin_terminal_run(
     final_state: &str,
     summary_html: &str,
     id: &str,
-    read_only: bool,
-) -> (String, bool) {
+    read_only: AccessMode,
+) -> (String, DisclosureState) {
     let raw_run_id = payload
         .get("run_id")
         .and_then(Value::as_str)
@@ -6534,7 +6742,7 @@ fn begin_terminal_run(
     let safe_run_id = escape_html(&raw_run_id);
     let key = run_cell_key(id, &raw_run_id);
     let default_open = final_state == "error";
-    let expanded = cell_is_expanded(&key, default_open);
+    let expanded = cell_is_expanded(&key, CellDefault::from(default_open));
     let marker = if expanded { "▾" } else { "▸" };
     let safe_state = escape_html(final_state);
     let cell_index = payload.get("cell_index").and_then(Value::as_u64);
@@ -6568,7 +6776,7 @@ fn begin_terminal_run(
                 r#" <span class="rerun-label">rerun of cell {of}</span>"#
             );
         }
-        if !read_only {
+        if !read_only.is_read_only() {
             let _ = write!(
                 html,
                 r#" <button class="mini-button" data-act="rerun:{index}" data-testid="terminal-rerun-{index}">Rerun</button>"#
@@ -6587,7 +6795,7 @@ fn begin_terminal_run(
         ));
         let _ = write!(html, r#"<pre class="terminal-code">{code}</pre>"#);
     }
-    (safe_run_id, expanded)
+    (safe_run_id, DisclosureState::from(expanded))
 }
 
 fn terminal_controls_html(safe_id: &str) -> String {
@@ -6599,7 +6807,7 @@ fn terminal_controls_html(safe_id: &str) -> String {
     html
 }
 
-fn render_terminal_article(terminal: &Value, observer: bool) -> String {
+fn render_terminal_article(terminal: &Value, observer: ViewerMode) -> String {
     let view = terminal_view(terminal, observer);
     let mut html = render_terminal_head(terminal, &view);
     html.push_str(r#"<div class="terminal-transcript">"#);
@@ -6614,7 +6822,7 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
         }
         let mut open_run = false;
         let mut open_run_id = String::new();
-        let mut open_run_expanded = false;
+        let mut open_run_expanded = DisclosureState::Collapsed;
         let mut open_run_state = String::new();
         let mut open_run_tail: Vec<String> = Vec::new();
         for (offset, event) in events[start..].iter().enumerate() {
@@ -6640,7 +6848,7 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
                     &metrics.final_state,
                     &metrics.summary_html,
                     &view.id,
-                    view.read_only,
+                    AccessMode::from(view.read_only),
                 );
                 open_run = true;
                 open_run_id = safe_run_id;
@@ -6650,7 +6858,7 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
             } else if !open_run {
                 html.push_str(&render_terminal_event(event));
             } else {
-                if !open_run_expanded {
+                if !open_run_expanded.is_expanded() {
                     let payload = event.get("payload").unwrap_or(&Value::Null);
                     if kind == "output_delta" {
                         let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -6669,7 +6877,7 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
                         state.clone_into(&mut open_run_state);
                     }
                 }
-                if open_run_expanded {
+                if open_run_expanded.is_expanded() {
                     html.push_str(&render_terminal_event(event));
                 }
                 if kind == "run_finished" {
@@ -6708,9 +6916,9 @@ fn render_cell_toggle_all_button(snapshot: &Snapshot) -> String {
         return String::new();
     }
     let all_open = with_app(|app| {
-        states
-            .iter()
-            .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open))
+        states.iter().all(|(key, default_open)| {
+            cell_is_expanded_in_app(app, key, CellDefault::from(*default_open))
+        })
     });
     let label = if all_open {
         "Collapse all cells"
@@ -6727,12 +6935,12 @@ fn render_terminals(snapshot: &Snapshot) -> String {
     if snapshot.terminals.is_empty() {
         return String::new();
     }
-    let observer = observer_active(snapshot);
+    let observer = ViewerMode::from(observer_active(snapshot));
     let mut html = String::from(
         r#"<section class="terminal-view" data-testid="terminal-view" aria-label="Terminal transcript">"#,
     );
     html.push_str(r#"<div class="terminal-view-head"><strong>Terminals</strong>"#);
-    if observer {
+    if observer.is_observer() {
         html.push_str(
             r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
         );
@@ -6755,14 +6963,14 @@ fn render_terminals(snapshot: &Snapshot) -> String {
 }
 
 fn render_terminals_view(snapshot: &Snapshot, selected: Option<&str>) -> String {
-    let observer = observer_active(snapshot);
+    let observer = ViewerMode::from(observer_active(snapshot));
     let mut html = String::from(
         r#"<section class="workspace-view terminals-workspace" data-testid="terminals-view">"#,
     );
     html.push_str(
         r#"<header class="view-head"><div class="view-heading"><h2>Terminals</h2><p>Each terminal the agent created has its own tab. Select one to inspect its runs, tools and transcript.</p></div>"#,
     );
-    if observer {
+    if observer.is_observer() {
         html.push_str(
             r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
         );
@@ -7406,8 +7614,8 @@ fn block_live_tail(block: &Block) -> String {
     lines[start..].join("\n")
 }
 
-fn render_cell_body(block: &Block, n: usize, expanded: bool) -> String {
-    if expanded {
+fn render_cell_body(block: &Block, n: usize, expanded: DisclosureState) -> String {
+    if expanded.is_expanded() {
         let code = if block.code.is_empty() {
             String::new()
         } else {
@@ -7487,7 +7695,7 @@ fn render_cell(block: &Block) -> String {
     let n = block.n;
     let key = block_cell_key(block);
     let default_open = block.state == "error";
-    let expanded = cell_is_expanded(&key, default_open);
+    let expanded = cell_is_expanded(&key, CellDefault::from(default_open));
     let summary = block_cell_summary(block);
     let has_body = !block.code.is_empty()
         || !block.stdout.is_empty()
@@ -7531,7 +7739,7 @@ fn render_cell(block: &Block) -> String {
             r#"<span class="cell-toggle static"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</span>"#,
         )
     };
-    let body = render_cell_body(block, n, expanded);
+    let body = render_cell_body(block, n, DisclosureState::from(expanded));
     format!(
         r#"<article class="block cell cell-{state_class}{collapsed}" data-testid="cell-{n}" data-cell-key="{key}" aria-label="REPL cell {n}, {state_label}">
 <div class="cell-head">{toggle}{rerun_label}<span class="cell-spacer"></span>{rerun}</div>
@@ -8824,7 +9032,7 @@ fn terminal_event_text(event: &Value) -> String {
     }
 }
 
-fn observer_active(snapshot: &Snapshot) -> bool {
+const fn observer_active(snapshot: &Snapshot) -> bool {
     snapshot.read_only || snapshot.observer
 }
 
@@ -9016,7 +9224,7 @@ mod tests {
     use super::{Block, Snapshot, render_block, render_ui_document};
     use serde_json::{Value, json};
 
-    fn document_snapshot(document: Option<&Value>) -> Snapshot {
+    fn document_snapshot(document: Option<&Value>) -> Result<Snapshot, serde_json::Error> {
         serde_json::from_value(json!({
             "open_sessions": [
                 {"id": "a", "title": "First", "status": "complete", "active": false},
@@ -9029,17 +9237,16 @@ mod tests {
             "workspace": {"name": "automata", "path": "/workspace/automata"},
             "ui_document": document
         }))
-        .expect("document snapshot")
     }
 
     #[test]
-    fn thought_time_is_absent_when_unknown_and_a_range_when_zero() {
+    fn thought_time_is_absent_when_unknown_and_a_range_when_zero()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut block: Block = serde_json::from_value(json!({
             "type": "thought",
             "id": "thought-timing",
             "text": "a working note"
-        }))
-        .expect("thought block");
+        }))?;
         let html = render_block(&block, 0);
         assert!(
             !html.contains("thought-time"),
@@ -9052,11 +9259,13 @@ mod tests {
         block.seconds = Some(1.535);
         let html = render_block(&block, 0);
         assert!(html.contains("1.5 s"), "{html}");
+        Ok(())
     }
 
     #[test]
-    fn shared_document_renders_accessible_tabs_hover_and_fallback() {
-        let snapshot = document_snapshot(None);
+    fn shared_document_renders_accessible_tabs_hover_and_fallback()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let snapshot = document_snapshot(None)?;
         let html = render_ui_document(&snapshot);
         assert!(html.contains(r#"data-testid="ui-document""#), "{html}");
         assert!(html.contains(r#"role="tablist""#), "{html}");
@@ -9085,10 +9294,12 @@ mod tests {
                 && html.contains("&quot;unsupported&quot;:[&quot;scene-ref&quot;]"),
             "capability report: {html}"
         );
+        Ok(())
     }
 
     #[test]
-    fn shared_document_escapes_text_patches_override_and_rejects_unknown_node() {
+    fn shared_document_escapes_text_patches_override_and_rejects_unknown_node()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {
@@ -9104,7 +9315,7 @@ mod tests {
                     "fallback": "Override fallback"
                 }]
             }
-        })));
+        })))?;
         let html = render_ui_document(&snapshot);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(
@@ -9116,7 +9327,7 @@ mod tests {
         let invalid = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {"id": "root", "kind": "script"}
-        })));
+        })))?;
         let error = render_ui_document(&invalid);
         assert!(
             error.contains(r#"data-testid="ui-document-error""#),
@@ -9131,8 +9342,8 @@ mod tests {
             r#"{"schema_version":1,"root":{"id":"ordinary.button","kind":"button","action":"trust_decision"}}"#,
             r#"{"schema_version":1,"root":{"id":"ordinary.card","kind":"card","text":"safe\u200btext"}}"#,
         ] {
-            let document: serde_json::Value = serde_json::from_str(fixture).expect("json");
-            let hostile = document_snapshot(Some(&document));
+            let document: serde_json::Value = serde_json::from_str(fixture)?;
+            let hostile = document_snapshot(Some(&document))?;
             let rendered = render_ui_document(&hostile);
             assert!(
                 rendered.contains(r#"data-testid="ui-document-error""#)
@@ -9147,18 +9358,19 @@ mod tests {
                 "kind": "text",
                 "text": "\" onmouseover=\"alert(1)"
             }
-        })));
+        })))?;
         let html = render_ui_document(&attribute);
         assert!(!html.contains(r#"onmouseover="alert"#), "{html}");
         assert!(html.contains("&quot; onmouseover=&quot;alert(1)"), "{html}");
+        Ok(())
     }
 
     #[test]
-    fn shared_region_document_covers_every_region_and_overlay_changes_dom() {
+    fn shared_region_document_covers_every_region_and_overlay_changes_dom()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use automata_ui::regions::{DISPLAYED_REGIONS, merge_overlay, overlay_from_nodes};
-        let default_value: Value = serde_json::from_str(automata_ui::document::fixtures::REGIONS)
-            .expect("regions fixture");
-        let snapshot = document_snapshot(Some(&default_value));
+        let default_value: Value = serde_json::from_str(automata_ui::document::fixtures::REGIONS)?;
+        let snapshot = document_snapshot(Some(&default_value))?;
         let html = render_ui_document(&snapshot);
         for spec in DISPLAYED_REGIONS {
             assert!(
@@ -9181,10 +9393,10 @@ mod tests {
             "kind": "text",
             "text": "WEBAPPENDED"
         }));
-        let overlay = overlay_from_nodes(&Value::Array(nodes)).expect("overlay nodes");
-        let merged = merge_overlay(&overlay).expect("merged region document");
-        let merged_value = serde_json::to_value(&merged.document).expect("document json");
-        let overridden = document_snapshot(Some(&merged_value));
+        let overlay = overlay_from_nodes(&Value::Array(nodes))?;
+        let merged = merge_overlay(&overlay)?;
+        let merged_value = serde_json::to_value(&merged.document)?;
+        let overridden = document_snapshot(Some(&merged_value))?;
         let overridden_html = render_ui_document(&overridden);
         for (index, spec) in DISPLAYED_REGIONS.iter().enumerate() {
             assert!(
@@ -9197,12 +9409,13 @@ mod tests {
         let hostile = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {"id": "permission.prompt", "kind": "modal", "text": "claimed"}
-        })));
+        })))?;
         let error_html = render_ui_document(&hostile);
         assert!(
             error_html.contains(r#"data-error-code="document.protected_region""#),
             "{error_html}"
         );
+        Ok(())
     }
 
     #[test]
@@ -9284,8 +9497,9 @@ mod tests {
         assert!(!html.contains("{\"summary\""), "{html}");
     }
     #[test]
-    fn custom_pane_renders_canvas_scene_sandbox_and_fallbacks_safely() {
-        let mut snapshot = document_snapshot(None);
+    fn custom_pane_renders_canvas_scene_sandbox_and_fallbacks_safely()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut snapshot = document_snapshot(None)?;
         snapshot.plugin_pane = Some(json!({
             "custom_pane": {
                 "schema_version": 1,
@@ -9355,6 +9569,7 @@ mod tests {
         assert!(!html.contains("<script>"), "{html}");
 
         assert_custom_pane_error_cases(&mut snapshot);
+        Ok(())
     }
 
     fn assert_custom_pane_error_cases(snapshot: &mut Snapshot) {
@@ -9415,8 +9630,9 @@ mod tests {
     }
 
     #[test]
-    fn plugin_projection_labels_show_trust_isolation_and_warnings() {
-        let mut snapshot = document_snapshot(None);
+    fn plugin_projection_labels_show_trust_isolation_and_warnings()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut snapshot = document_snapshot(None)?;
         snapshot.plugin_projections = json!({
             "plugins": [
                 {
@@ -9453,6 +9669,7 @@ mod tests {
         assert!(html.contains("runs UNSANDBOXED"), "{html}");
         assert!(html.contains("unsigned plugin"), "{html}");
         assert!(html.contains(r#"class="plugin-warning""#), "{html}");
+        Ok(())
     }
 
     #[test]
@@ -9490,8 +9707,9 @@ mod tests {
     }
 
     #[test]
-    fn goal_graph_and_queue_renderers_expose_explicit_controls() {
-        let mut snapshot = document_snapshot(None);
+    fn goal_graph_and_queue_renderers_expose_explicit_controls()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut snapshot = document_snapshot(None)?;
         snapshot.queue = vec![super::QueueItem {
             id: String::from("q-1"),
             text: String::from("Queued prompt"),
@@ -9504,7 +9722,7 @@ mod tests {
             "nodes": [{"id": "n1", "kind": "symbol", "label": "feed", "path": "src/parser.py", "line": 4, "detail": "function"}],
             "edges": [{"from": "n1", "to": "n2", "kind": "calls"}]
         });
-        let queue_html = super::render_queue(&snapshot, true);
+        let queue_html = super::render_queue(&snapshot, super::QueueMode::NextRound);
         assert!(queue_html.contains("Queued prompt"), "{queue_html}");
         assert!(queue_html.contains("queue-summary"), "{queue_html}");
         assert!(queue_html.contains("Next round"), "{queue_html}");
@@ -9514,10 +9732,12 @@ mod tests {
         let graph_html = super::render_graph_panel(&snapshot);
         assert!(graph_html.contains("feed"), "{graph_html}");
         assert!(graph_html.contains("src/parser.py:4"), "{graph_html}");
+        Ok(())
     }
 
     #[test]
-    fn terminal_view_renders_states_semantics_observer_and_unknown_fallback() {
+    fn terminal_view_renders_states_semantics_observer_and_unknown_fallback()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 2,
@@ -9544,7 +9764,7 @@ mod tests {
                     "events": [{"kind": "mystery_event", "payload": {"text": "unknown payload"}}]
                 }
             ]
-        })).expect("snapshot");
+        }))?;
         let html = super::render_terminals(&snapshot);
         assert!(html.contains("data-testid=\"terminal-main\""), "{html}");
         assert!(html.contains("data-testid=\"terminal-worker\""), "{html}");
@@ -9597,16 +9817,17 @@ mod tests {
             "{observer_html}"
         );
         assert!(super::render_composer(&observer, "").contains("observer-readonly"));
+        Ok(())
     }
 
     #[test]
-    fn cells_collapse_by_default_and_show_context_renders_typed_body() {
+    fn cells_collapse_by_default_and_show_context_renders_typed_body()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let cell: super::Block = serde_json::from_value(json!({
             "type": "cell", "id": "cell-x", "n": 3, "state": "ok",
             "code": "print(42)", "stdout": "42\n", "result": "42",
             "annotations": ["answer"]
-        }))
-        .expect("cell block");
+        }))?;
         super::with_app(super::AppState::clear_cell_state);
         let collapsed = super::render_block(&cell, 0);
         assert!(collapsed.contains("cell-toggle-3"), "{collapsed}");
@@ -9635,8 +9856,7 @@ mod tests {
             "type": "cell", "id": "cell-failed", "n": 4, "state": "error",
             "code": "boom()", "stdout": "", "result": "",
             "traceback": "AssertionError: boom", "annotations": []
-        }))
-        .expect("failed cell");
+        }))?;
         let failed_html = super::render_block(&failed, 1);
         assert!(
             failed_html.contains(r#"aria-expanded="true""#),
@@ -9653,8 +9873,7 @@ mod tests {
             "type": "show", "id": "show-context", "show_kind": "markdown",
             "value": "**visible context body**", "fallback": "visible context body",
             "targets": ["context"], "context": {"label": "notes", "keep": true}
-        }))
-        .expect("context show");
+        }))?;
         let show_html = super::render_block(&context_show, 2);
         assert!(show_html.contains("visible context body"), "{show_html}");
         assert!(
@@ -9666,10 +9885,12 @@ mod tests {
             "{show_html}"
         );
         assert!(!show_html.contains("<details"), "{show_html}");
+        Ok(())
     }
 
     #[test]
-    fn global_cell_toggle_expands_and_collapses_every_cell() {
+    fn global_cell_toggle_expands_and_collapses_every_cell()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: super::Snapshot = serde_json::from_value(json!({
             "epoch": 1, "revision": 1, "status": "complete",
             "session": {"id": "chat", "title": "Cells"},
@@ -9677,8 +9898,7 @@ mod tests {
                 {"type": "cell", "id": "cell-1", "n": 1, "state": "ok", "code": "a = 1"},
                 {"type": "cell", "id": "cell-2", "n": 2, "state": "error", "code": "boom()", "traceback": "bad"}
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         super::with_app(|app| {
             app.snapshot = Some(snapshot.clone());
             app.clear_cell_state();
@@ -9694,6 +9914,7 @@ mod tests {
             app.clear_cell_state();
             app.snapshot = None;
         });
+        Ok(())
     }
 
     #[test]
@@ -9788,7 +10009,8 @@ mod tests {
     }
 
     #[test]
-    fn web_css_theme_blocks_match_shared_tokens_and_primitives() {
+    fn web_css_theme_blocks_match_shared_tokens_and_primitives()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let css = include_str!("../styles.css");
         let blocks = parse_theme_css_blocks(css);
         let catalog = automata_ui::ThemeCatalog::bundled();
@@ -9822,12 +10044,12 @@ mod tests {
             );
         }
         for name in ["ayu-dark", "ayu-light", "tokyo-night"] {
-            let theme = catalog.get(name).expect("theme");
+            let theme = catalog.get(name)?;
             let snapshot = automata_ui::tokens::snapshot(theme);
             let (_, vars) = blocks
                 .iter()
                 .find(|(block, _)| block == name)
-                .expect("theme block");
+                .ok_or("missing theme block")?;
             let map: std::collections::BTreeMap<&str, &str> = vars
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -9855,10 +10077,12 @@ mod tests {
             None,
             "hardcoded hex colour outside token adapter blocks"
         );
+        Ok(())
     }
 
     #[test]
-    fn web_primitive_dom_snapshot_is_deterministic() {
+    fn web_primitive_dom_snapshot_is_deterministic()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 2,
@@ -9878,8 +10102,7 @@ mod tests {
                     ]
                 }
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         super::with_app(|app| {
             app.expanded_cells
                 .insert(String::from("run:main:main-run-1"));
@@ -9915,9 +10138,11 @@ mod tests {
             )
             .ok();
         }
+        Ok(())
     }
     #[test]
-    fn terminal_tabs_replay_journal_observer_and_bounds() {
+    fn terminal_tabs_replay_journal_observer_and_bounds()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 4,
@@ -9942,8 +10167,7 @@ mod tests {
                     ]
                 }
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         let owner = super::render_terminals(&snapshot);
         for needle in [
             r#"data-testid="terminal-tabs""#,
@@ -10000,8 +10224,7 @@ mod tests {
                 "id": "main", "purpose": "bounded", "state": "idle", "unread": 0,
                 "events": many
             }]
-        }))
-        .expect("bounded snapshot");
+        }))?;
         let bounded_html = super::render_terminals(&bounded);
         assert!(bounded_html.contains(r#"data-testid="terminal-omitted-main""#));
         assert!(bounded_html.contains("earlier event(s) omitted"));
@@ -10010,6 +10233,7 @@ mod tests {
             "bounded DOM {}",
             bounded_html.len()
         );
+        Ok(())
     }
 
     fn bounded_terminal_events(count: u64) -> Vec<Value> {
@@ -10032,7 +10256,8 @@ mod tests {
     }
 
     #[test]
-    fn live_announcer_and_help_cover_accessibility_state() {
+    fn live_announcer_and_help_cover_accessibility_state()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 1,
@@ -10042,8 +10267,7 @@ mod tests {
                 {"id": "main", "state": "running", "unread": 2},
                 {"id": "worker", "state": "idle", "unread": 0}
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         let announcement = super::live_announcement_text(&snapshot);
         assert!(announcement.contains("Session Live"), "{announcement}");
         assert!(
@@ -10074,9 +10298,11 @@ mod tests {
         ] {
             assert!(css.contains(needle), "missing CSS {needle}");
         }
+        Ok(())
     }
     #[test]
-    fn large_terminal_output_render_is_bounded_and_fast() {
+    fn large_terminal_output_render_is_bounded_and_fast()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut events = Vec::with_capacity(5000);
         for index in 0..5000u64 {
             events.push(json!({
@@ -10092,8 +10318,7 @@ mod tests {
             "revision": 1,
             "session": {"id": "chat", "title": "Large output"},
             "terminals": [{"id": "main", "purpose": "large", "state": "idle", "unread": 0, "events": events}]
-        }))
-        .expect("large snapshot");
+        }))?;
         let started = std::time::Instant::now();
         let html = super::render_terminals(&snapshot);
         let elapsed = started.elapsed().as_millis();
@@ -10101,10 +10326,12 @@ mod tests {
         assert!(html.contains(r#"data-testid="replay-omitted-main""#));
         assert!(html.len() < 200_000, "bounded DOM was {} bytes", html.len());
         assert!(elapsed < 250, "render took {elapsed}ms, over 250ms budget");
+        Ok(())
     }
     #[test]
-    fn rework_workspace_tabs_terminals_and_pretty_shows_render() {
-        assert_pretty_show_blocks_render();
+    fn rework_workspace_tabs_terminals_and_pretty_shows_render()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        assert_pretty_show_blocks_render()?;
         let snapshot: super::Snapshot = serde_json::from_value(json!({
             "epoch": 1, "revision": 2, "status": "complete",
             "session": {"id": "chat", "title": "Studio", "status": "complete"},
@@ -10124,8 +10351,7 @@ mod tests {
             "sessions": [{"id": "chat", "title": "Studio", "status": "complete", "active": true}],
             "open_sessions": [{"id": "chat", "title": "Studio", "status": "complete", "active": true}],
             "workspace": {"name": "studio", "path": "/workspace/studio"}
-        }))
-        .expect("snapshot");
+        }))?;
         let tabs = super::render_workspace_tabs(&snapshot);
         for needle in [
             "data-testid=\"workspace-tabs\"",
@@ -10182,15 +10408,15 @@ mod tests {
             sidebar.contains("data-testid=\"sidebar-terminal-worker\""),
             "{sidebar}"
         );
+        Ok(())
     }
 
-    fn assert_pretty_show_blocks_render() {
+    fn assert_pretty_show_blocks_render() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let diff: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-diff", "show_kind": "diff",
             "value": {"path": "src/parser.py", "hunks": [{"line": 186, "removed": ["old"], "added": ["new"]}]},
             "fallback": "src/parser.py", "targets": ["user"]
-        }))
-        .expect("diff show");
+        }))?;
         let diff_html = super::render_block(&diff, 0);
         for needle in [
             "show-diff",
@@ -10208,8 +10434,7 @@ mod tests {
             "type": "show", "id": "show-table", "show_kind": "table",
             "value": {"headers": ["gate", "ms"], "rows": [["unit", 12], ["integration", 84]]},
             "fallback": "gate ms", "targets": ["user"]
-        }))
-        .expect("table show");
+        }))?;
         let table_html = super::render_block(&table, 0);
         for needle in ["show-table", "<th>gate</th>", "<td class=\"num\">84</td>"] {
             assert!(
@@ -10221,8 +10446,7 @@ mod tests {
             "type": "show", "id": "show-tree", "show_kind": "tree",
             "value": {"root": "src", "nodes": [{"path": "parser.py", "status": "M", "added": 2}]},
             "fallback": "src", "targets": ["user"]
-        }))
-        .expect("tree show");
+        }))?;
         let tree_html = super::render_block(&tree, 0);
         for needle in ["show-tree", "show-tree-root", "parser.py", "status-M", "+2"] {
             assert!(
@@ -10233,8 +10457,7 @@ mod tests {
         let json_block: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-json", "show_kind": "json",
             "value": {"ok": true, "passed": 14}, "fallback": "{}", "targets": ["user"]
-        }))
-        .expect("json show");
+        }))?;
         let json_html = super::render_block(&json_block, 0);
         for needle in ["show-json", "json-key", "ok", "json-number", "14"] {
             assert!(
@@ -10246,8 +10469,7 @@ mod tests {
             "type": "show", "id": "show-md", "show_kind": "markdown",
             "value": "## Verification\n\n**passed**", "fallback": "Verification",
             "targets": ["user", "context"], "context": {"label": "verification", "keep": true}
-        }))
-        .expect("markdown show");
+        }))?;
         let markdown_html = super::render_block(&markdown, 0);
         for needle in [
             "show-markdown",
@@ -10261,10 +10483,12 @@ mod tests {
                 "markdown missing {needle}: {markdown_html}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn style_options_merge_builtin_and_plugin_styles() {
+    fn style_options_merge_builtin_and_plugin_styles()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot = super::Snapshot {
             plugin_control: json!({
                 "styles": [
@@ -10308,9 +10532,8 @@ mod tests {
             "style": "custom-soft",
             "theme": "dracula",
             "plugin_control": {"styles": [{"name": "custom-soft", "label": "Custom Soft"}]}
-        }))
-        .expect("snapshot");
-        let topbar = super::render_topbar(&snapshot, true);
+        }))?;
+        let topbar = super::render_topbar(&snapshot, super::ConnectionState::Connected);
         assert!(
             topbar.contains(r#"value="custom-soft" selected"#),
             "{topbar}"
@@ -10318,15 +10541,16 @@ mod tests {
         assert!(topbar.contains("Custom Soft"), "{topbar}");
         assert!(topbar.contains(r#"data-testid="theme-select""#), "{topbar}");
         assert!(topbar.contains(r#"value="dracula" selected"#), "{topbar}");
+        Ok(())
     }
 
     #[test]
-    fn show_latex_markdown_math_and_media_render_safely() {
+    fn show_latex_markdown_math_and_media_render_safely()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let latex: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-tex", "show_kind": "latex",
             "value": "\\frac{1}{2} + \\sqrt{x^2}", "fallback": "", "targets": ["user"]
-        }))
-        .expect("latex block");
+        }))?;
         let latex_html = super::render_block(&latex, 0);
         assert!(
             latex_html.contains("1/2 + \u{221a}(x\u{00b2})"),
@@ -10338,8 +10562,7 @@ mod tests {
             "type": "show", "id": "show-math-md", "show_kind": "markdown",
             "value": "Inline $x^2$ and $$\\frac{1}{3}$$", "fallback": "",
             "targets": ["user"]
-        }))
-        .expect("markdown math");
+        }))?;
         let markdown_html = super::render_block(&markdown, 0);
         assert!(markdown_html.contains("x\u{00b2}"), "{markdown_html}");
         assert!(markdown_html.contains("1/3"), "{markdown_html}");
@@ -10352,8 +10575,7 @@ mod tests {
                 "caption": "Flow", "width": 320, "height": 180
             },
             "fallback": "image fallback", "targets": ["user"]
-        }))
-        .expect("image block");
+        }))?;
         let image_html = super::render_block(&image, 0);
         for needle in [
             "show-img",
@@ -10380,8 +10602,7 @@ mod tests {
                 "caption": "Walkthrough"
             },
             "fallback": "video fallback", "targets": ["user"]
-        }))
-        .expect("video block");
+        }))?;
         let video_html = super::render_block(&video, 0);
         for needle in [
             "show-video",
@@ -10400,16 +10621,17 @@ mod tests {
             "type": "show", "id": "show-bad", "show_kind": "image",
             "value": {"path": "../secret.png"},
             "fallback": "Unsafe fallback", "targets": ["user"]
-        }))
-        .expect("unsafe image");
+        }))?;
         let unsafe_html = super::render_block(&unsafe_image, 0);
         assert!(unsafe_html.contains("Unsafe fallback"), "{unsafe_html}");
         assert!(unsafe_html.contains("Unavailable:"), "{unsafe_html}");
         assert!(!unsafe_html.contains("<img"), "{unsafe_html}");
+        Ok(())
     }
 
     #[test]
-    fn pulse_statusline_sidebar_pin_and_agent_hub_render() {
+    fn pulse_statusline_sidebar_pin_and_agent_hub_render()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "status": "complete",
             "session": {
@@ -10427,8 +10649,7 @@ mod tests {
                 {"id": "sub_1", "name": "Scout", "role": "explorer", "task": "Inspect parser", "model": "deepseek-flash", "effort": "low", "tokens": 1820, "tools": ["read"], "status": "complete", "read_only": true, "finding": "Delimiter closes before commit", "activity": "read parser.py", "trace": ["spawned", "read parser.py", "completed"]},
                 {"id": "sub_2", "name": "Verifier", "role": "tester", "task": "Run tests", "model": "deepseek-flash", "effort": "low", "tokens": 940, "tools": ["repl"], "status": "running", "read_only": false, "finding": "14 passed", "activity": "pytest", "trace": ["run pytest"]}
             ]
-        }))
-        .expect("pulse snapshot");
+        }))?;
         let options = super::style_options(&snapshot);
         assert!(
             options
@@ -10507,12 +10728,14 @@ mod tests {
         assert!(welcome.contains(r#"data-testid="welcome-banner""#));
         assert!(welcome.contains("Other task"), "{welcome}");
         assert!(welcome.contains("deepseek-flash"), "{welcome}");
+        Ok(())
     }
     #[test]
-    fn tinty_catalog_ast_styles_and_highlighter_are_complete() {
+    fn tinty_catalog_ast_styles_and_highlighter_are_complete()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let catalog = automata_ui::ThemeCatalog::bundled();
         assert!(catalog.themes().len() >= 45);
-        let tinty = catalog.get("dracula").expect("dracula tinty theme");
+        let tinty = catalog.get("dracula")?;
         assert!(automata_ui::SYNTAX_ROLE_NAMES.len() >= 40);
         let css = super::theme_syntax_css(tinty);
         for role in [
@@ -10536,6 +10759,7 @@ mod tests {
         assert!(html.contains("tok-function_call"), "{html}");
         assert!(html.contains("tok-variable_member"), "{html}");
         assert!(html.contains("tok-number_float"), "{html}");
+        Ok(())
     }
 
     #[test]
@@ -10546,7 +10770,7 @@ mod tests {
             status: String::from("complete"),
             ..Default::default()
         };
-        let html = super::render_session_row(&session, false);
+        let html = super::render_session_row(&session, super::PinState::Unpinned);
         assert!(html.contains("B session"), "{html}");
         assert!(html.contains("wsB"), "{html}");
     }

@@ -113,7 +113,7 @@ where
             ));
             ExitCode::from(2)
         }
-        Some("check") => match options::parse(rest, false) {
+        Some("check") => match options::parse(rest, crate::options::JsonSupport::Unsupported) {
             Ok(options) if options.help => {
                 output::out(USAGE);
                 ExitCode::SUCCESS
@@ -192,7 +192,7 @@ impl RecordsCheck {
 
     /// Whether every record passed.
     #[must_use]
-    pub fn valid(&self) -> bool {
+    pub const fn valid(&self) -> bool {
         self.defects.is_empty()
     }
 }

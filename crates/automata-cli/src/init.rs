@@ -68,7 +68,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let options = match options::parse(args, false) {
+    let options = match options::parse(args, crate::options::JsonSupport::Unsupported) {
         Ok(options) => options,
         Err(error) => {
             output::err(&format!("automata init: {error}\n\n{USAGE}"));

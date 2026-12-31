@@ -77,7 +77,7 @@ pub struct Events {
 impl Events {
     /// A writer for `mode`.
     #[must_use]
-    pub fn new(mode: OutputMode) -> Self {
+    pub const fn new(mode: OutputMode) -> Self {
         Self {
             mode,
             seq: AtomicU64::new(0),
@@ -412,15 +412,18 @@ mod tests {
     }
 
     #[test]
-    fn output_modes_parse_and_refuse_unknown_values() {
+    fn output_modes_parse_and_refuse_unknown_values() -> Result<(), String> {
         assert_eq!(OutputMode::parse("text"), Ok(OutputMode::Text));
         assert_eq!(OutputMode::parse("json"), Ok(OutputMode::Json));
         assert_eq!(OutputMode::parse("stream-json"), Ok(OutputMode::StreamJson));
-        let error = OutputMode::parse("yaml").expect_err("yaml is not a mode");
+        let error = OutputMode::parse("yaml")
+            .err()
+            .ok_or("yaml is not a mode")?;
         assert!(error.contains("--output yaml"), "{error}");
         assert_eq!(OutputMode::Text.label(), "text");
         assert_eq!(OutputMode::Json.label(), "json");
         assert_eq!(OutputMode::StreamJson.label(), "stream-json");
+        Ok(())
     }
 
     #[test]
@@ -498,27 +501,29 @@ mod tests {
 
         let mut unknown_kind = events[0].clone();
         unknown_kind["type"] = json!("custom.event");
-        let error = validate_event(&unknown_kind).expect_err("unknown kind");
+        let error = validate_event(&unknown_kind).err().ok_or("unknown kind")?;
         assert!(error.contains("closed set"), "{error}");
 
         let mut missing_field = events[1].clone();
         missing_field
             .as_object_mut()
-            .expect("object")
+            .ok_or("object")?
             .remove("call");
         assert!(validate_event(&missing_field).is_err());
 
         let mut bad_usage = events
             .iter()
             .find(|event| event["type"] == "usage")
-            .expect("a usage event")
+            .ok_or("a usage event")?
             .clone();
         bad_usage["usage"]["input"] = json!("not a number");
         assert!(validate_event(&bad_usage).is_err());
 
         let mut bad_result = result();
         bad_result["artifacts"]["event_log"] = json!(null);
-        let error = validate_result(&bad_result).expect_err("missing artifact path");
+        let error = validate_result(&bad_result)
+            .err()
+            .ok_or("missing artifact path")?;
         assert!(error.contains("event_log"), "{error}");
 
         let mut bad_exit = result();

@@ -226,19 +226,19 @@ pub enum ExplainError {
 impl std::fmt::Display for ExplainError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExplainError::Config(error) => write!(f, "{error}"),
-            ExplainError::Refused(refusal) => write!(f, "{refusal}"),
-            ExplainError::Trust(error) => write!(f, "{error}"),
-            ExplainError::Workflow(error) => write!(f, "{error}"),
-            ExplainError::Unknown { name, known } => write!(
+            Self::Config(error) => write!(f, "{error}"),
+            Self::Refused(refusal) => write!(f, "{refusal}"),
+            Self::Trust(error) => write!(f, "{error}"),
+            Self::Workflow(error) => write!(f, "{error}"),
+            Self::Unknown { name, known } => write!(
                 f,
                 "no layer declares workflow `{name}`; it declares [{}]",
                 known.join(", ")
             ),
-            ExplainError::UnknownNode { node, known } => {
+            Self::UnknownNode { node, known } => {
                 write!(f, "no node `{node}`; the graph has [{}]", known.join(", "))
             }
-            ExplainError::PatchBase { patch, include } => write!(
+            Self::PatchBase { patch, include } => write!(
                 f,
                 "the patch `{patch}` includes `{include}`, and no lower layer declares that base \
                  as a whole document"
@@ -251,27 +251,27 @@ impl std::error::Error for ExplainError {}
 
 impl From<automata_config::ConfigError> for ExplainError {
     fn from(error: automata_config::ConfigError) -> Self {
-        ExplainError::Config(error)
+        Self::Config(error)
     }
 }
 
 impl From<TrustError> for ExplainError {
     fn from(error: TrustError) -> Self {
-        ExplainError::Trust(error)
+        Self::Trust(error)
     }
 }
 
 impl From<WorkflowError> for ExplainError {
     fn from(error: WorkflowError) -> Self {
-        ExplainError::Workflow(error)
+        Self::Workflow(error)
     }
 }
 
 impl From<WorkflowGateError> for ExplainError {
     fn from(error: WorkflowGateError) -> Self {
         match error {
-            WorkflowGateError::Config(error) => ExplainError::Config(error),
-            WorkflowGateError::Trust(error) => ExplainError::Trust(error),
+            WorkflowGateError::Config(error) => Self::Config(error),
+            WorkflowGateError::Trust(error) => Self::Trust(error),
         }
     }
 }
@@ -417,18 +417,28 @@ pub fn load(
         refuse_if_checkout(&base, gate)?;
         let base_graph = Workflow::from_toml_str(&base.text)?;
         let patch_nodes = patch.nodes.keys().cloned().collect::<Vec<_>>();
-        let patch_edges = patch.edges.is_some();
+        let edge_layer = if patch.edges.is_some() {
+            EdgeLayer::Effective
+        } else {
+            EdgeLayer::Base
+        };
         let graph = patch.apply(&base_graph)?;
         Ok(with_layers(
             graph,
             &base,
             &effective,
             &patch_nodes,
-            patch_edges,
+            edge_layer,
         ))
     } else {
         let graph = Workflow::from_toml_str(&effective.text)?;
-        Ok(with_layers(graph, &effective, &effective, &[], false))
+        Ok(with_layers(
+            graph,
+            &effective,
+            &effective,
+            &[],
+            EdgeLayer::Base,
+        ))
     }
 }
 
@@ -441,12 +451,18 @@ fn refuse_if_checkout(source: &WorkflowSource, gate: &TrustGate) -> Result<(), E
 }
 
 /// Build the loaded value from the effective graph and the two documents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeLayer {
+    Base,
+    Effective,
+}
+
 fn with_layers(
     workflow: Workflow,
     base: &WorkflowSource,
     effective: &WorkflowSource,
     patch_nodes: &[NodeId],
-    patch_edges: bool,
+    edge_layer: EdgeLayer,
 ) -> LoadedWorkflow {
     let mut node_layers = BTreeMap::new();
     let mut edge_layers = BTreeMap::new();
@@ -464,7 +480,7 @@ fn with_layers(
         }
     }
     for edge in &workflow.edges {
-        let layer = if patch_edges {
+        let layer = if edge_layer == EdgeLayer::Effective {
             effective.layer
         } else {
             base.layer
@@ -532,7 +548,7 @@ fn render(
 }
 
 /// The one-word shape of an action.
-fn action_word(action: &Action) -> &'static str {
+const fn action_word(action: &Action) -> &'static str {
     match &action.kind {
         automata_plan::workflow::ActionKind::Command { .. } => "command",
         automata_plan::workflow::ActionKind::Agent { .. } => "agent",
@@ -542,7 +558,7 @@ fn action_word(action: &Action) -> &'static str {
 }
 
 /// The action's own text, on the same line as its layer.
-fn action_field(action: &Action) -> &str {
+const fn action_field(action: &Action) -> &str {
     match &action.kind {
         automata_plan::workflow::ActionKind::Command { command } => command.as_str(),
         automata_plan::workflow::ActionKind::Agent { role, .. } => role.as_str(),

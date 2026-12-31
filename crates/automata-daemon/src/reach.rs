@@ -26,9 +26,9 @@
 
 use std::path::Path;
 
+use automata_graph::SymbolRef;
 use automata_graph::queries::Reader;
 use automata_graph::tests::{BlindSpot, Cut, SymbolRow, TestRef, TestRow, WholeSuite};
-use automata_graph::{GraphError, SymbolRef};
 use automata_proto::error::{Code, Refusal};
 use automata_proto::method::{
     BlindSpotView, CutView, SymbolRowView, Symbols, SymbolsResult, TestRefView, TestRowView, Tests,
@@ -202,12 +202,6 @@ fn bounded(message: &str) -> String {
         end -= 1;
     }
     format!("{}...", &message[..end])
-}
-
-/// The graph refusal's display, kept for a caller that matches the variant.
-#[allow(dead_code)]
-fn graph_text(error: &GraphError) -> String {
-    error.to_string()
 }
 
 #[cfg(test)]

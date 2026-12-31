@@ -397,14 +397,15 @@ pub fn bridge_with_skills(workspace: &Workspace, host: SkillHost) -> Result<Brid
     bridge
         .declare(schema, handler)
         .map_err(|error| RunError::Capability(format!("`skill.call`: {error}")))?;
-    for (verb, activate) in [("skills.activate", true), ("skills.deactivate", false)] {
-        let schema = activation_schema(verb, activate)
+    for activation in [SkillActivation::Activate, SkillActivation::Deactivate] {
+        let verb = activation.verb();
+        let schema = activation_schema(verb, activation)
             .map_err(|error| RunError::Capability(format!("`{verb}`: {error}")))?;
         let handler = activation_handler(
             workspace.clone(),
             Arc::clone(&skills),
             Arc::clone(&active),
-            activate,
+            activation,
         );
         bridge
             .declare(schema, handler)
@@ -903,7 +904,7 @@ impl SkillRefusal {
     }
 
     /// The stable code for the refusal.
-    fn code(&self) -> ErrorCode {
+    const fn code(&self) -> ErrorCode {
         match self {
             Self::Untrusted { .. } | Self::Mcp(_) => ErrorCode::PermissionDenied,
             Self::Pure => ErrorCode::ToolInvalidArgument,
@@ -1387,7 +1388,7 @@ fn skill_test_answer(
 /// The two vocabularies are the same four words; the mapping is written out
 /// rather than derived so a change to either enum is a compile error here
 /// instead of a silent wire change.
-fn skill_test_status(status: TestStatus) -> SkillTestStatus {
+const fn skill_test_status(status: TestStatus) -> SkillTestStatus {
     match status {
         TestStatus::Pass => SkillTestStatus::Pass,
         TestStatus::Fail => SkillTestStatus::Fail,
@@ -1470,13 +1471,10 @@ fn activation_handler(
     workspace: Workspace,
     skills: Arc<SkillSet>,
     active: Arc<Mutex<BTreeSet<String>>>,
-    activate: bool,
+    activation: SkillActivation,
 ) -> NativeHandler {
-    let verb = if activate {
-        "skills.activate"
-    } else {
-        "skills.deactivate"
-    };
+    let verb = activation.verb();
+    let activate = activation.is_activate();
     Box::new(move |arguments: &Value, context: &CallContext| {
         if context.expired() {
             return Err(expired(verb));
@@ -1624,7 +1622,7 @@ impl AuthorVerb {
     const ALL: [Self; 4] = [Self::Scaffold, Self::Validate, Self::Promote, Self::Reject];
 
     /// The capability name the bridge declares and a cell calls.
-    fn capability(self) -> &'static str {
+    const fn capability(self) -> &'static str {
         match self {
             Self::Scaffold => "skills.scaffold",
             Self::Validate => "skills.validate",
@@ -1639,12 +1637,12 @@ impl AuthorVerb {
     /// up. The other three answer a typo with the declared list, exactly as
     /// `skill.call` does, rather than turning it into a question for a person
     /// who is not there.
-    fn needs_draft(self) -> bool {
+    const fn needs_draft(self) -> bool {
         !matches!(self, Self::Scaffold)
     }
 
     /// The one-sentence summary `capability.list` publishes.
-    fn summary(self) -> &'static str {
+    const fn summary(self) -> &'static str {
         match self {
             Self::Scaffold => {
                 "Create a draft skill outside the catalog, with a manifest, a module and a test."
@@ -1662,7 +1660,7 @@ impl AuthorVerb {
     }
 
     /// The long description `help()` shows.
-    fn description(self) -> &'static str {
+    const fn description(self) -> &'static str {
         match self {
             Self::Scaffold => {
                 "The draft lives in the workspace's `skill-drafts/<name>/` directory, \
@@ -1961,14 +1959,10 @@ fn caller_permissions(
 /// class.
 fn session_capabilities(workspace: &Workspace) -> PermissionSet {
     PermissionSet::empty()
-        .with_network(caller_allows_every(
-            workspace,
-            &[Action::NetHttp, Action::NetRaw],
-        ))
-        .with_subprocess(caller_allows_every(
-            workspace,
-            &[Action::ProcExec, Action::ProcSpawn],
-        ))
+        .with_network(caller_allows_every(workspace, &[Action::NetHttp, Action::NetRaw]).into())
+        .with_subprocess(
+            caller_allows_every(workspace, &[Action::ProcExec, Action::ProcSpawn]).into(),
+        )
 }
 
 /// Whether the caller's rules allow every action in a class and deny none.
@@ -3328,7 +3322,7 @@ pub fn worker_tool_schema() -> Result<CapabilitySchema, SchemaError> {
         "Call one tool in a skill worker process, or join the job that does.",
     )?
     .deferring(Deferral::Always)
-    .cancellable(true)
+    .cancellable()
     .described(
         "A skill worker runs outside the cell with the skill's declared permissions. \
          `skill` names the installed skill, `tool` names one identifier in its manifest, \
@@ -3355,6 +3349,28 @@ pub fn worker_tool_schema() -> Result<CapabilitySchema, SchemaError> {
     ))
 }
 
+/// Which direction one skill activation verb moves the active set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillActivation {
+    /// Add a skill to the active set.
+    Activate,
+    /// Remove a skill from the active set.
+    Deactivate,
+}
+
+impl SkillActivation {
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Activate => "skills.activate",
+            Self::Deactivate => "skills.deactivate",
+        }
+    }
+
+    const fn is_activate(self) -> bool {
+        matches!(self, Self::Activate)
+    }
+}
+
 /// The declaration of one skill activation verb.
 ///
 /// `skills.activate` and `skills.deactivate` are the two verbs the dynamic
@@ -3369,8 +3385,11 @@ pub fn worker_tool_schema() -> Result<CapabilitySchema, SchemaError> {
 /// name that is not `namespace.member`, or a parameter that is not a Python
 /// identifier or is declared twice. The declaration is a constant, so a
 /// failure is a bug in it.
-pub fn activation_schema(verb: &str, activate: bool) -> Result<CapabilitySchema, SchemaError> {
-    let (summary, described) = if activate {
+pub fn activation_schema(
+    verb: &str,
+    activation: SkillActivation,
+) -> Result<CapabilitySchema, SchemaError> {
+    let (summary, described) = if activation.is_activate() {
         (
             "Activate one installed skill for the next turn.",
             "`skills.activate` adds an installed skill to the active set. The next request \
@@ -3863,17 +3882,27 @@ mod tests {
     }
 
     /// Write one global skill fixture and answer its directory.
+    #[derive(Clone, Copy)]
+    enum WorkerPurity {
+        Impure,
+        Pure,
+    }
+
     fn worker_skill(
         root: &Path,
         name: &str,
         tool: &str,
-        pure: bool,
+        pure: WorkerPurity,
         permissions: &str,
         source: &str,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let directory = root.join(name);
         fs::create_dir_all(&directory)?;
         let module = name.replace('-', "_");
+        let pure = match pure {
+            WorkerPurity::Pure => "true",
+            WorkerPurity::Impure => "false",
+        };
         let mut manifest = format!(
             "[skill]\n\
              name = \"{name}\"\n\
@@ -3995,8 +4024,8 @@ mod tests {
         )?;
         let workspace = Workspace::open(root.path())?.with_policy(policy);
         let declared = PermissionSet::empty()
-            .with_network(true)
-            .with_subprocess(true);
+            .with_network(true.into())
+            .with_subprocess(true.into());
         let caller = caller_permissions(&workspace, &declared)?;
         assert!(
             !caller.network(),
@@ -4023,7 +4052,7 @@ mod tests {
             &root.path().join("skills"),
             "class-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "network = true\nsubprocess = true",
             "def run(args):\n    return {\"ok\": True}\n",
         )?;
@@ -4066,7 +4095,7 @@ mod tests {
             &root.path().join("skills"),
             "plain-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4135,7 +4164,7 @@ mod tests {
             &root.join("skills"),
             "scale-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "filesystem = [\"read:.\"]",
             "def run(args):\n    return {\"ok\": True}\n",
         )?;
@@ -4297,7 +4326,7 @@ mod tests {
             &root.join("skills"),
             "activate-probe",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4342,7 +4371,7 @@ mod tests {
             &root.join("skills"),
             "deny-activate",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4380,7 +4409,7 @@ mod tests {
             &root.join("skills"),
             "known-activate",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4451,7 +4480,7 @@ mod tests {
             &root.join("skills"),
             "echo-worker",
             "read_file",
-            false,
+            WorkerPurity::Impure,
             "filesystem = [\"read:.\"]\nnetwork = false\nsubprocess = false",
             source,
         )?;
@@ -4486,7 +4515,7 @@ mod tests {
             &root.join("skills"),
             "print-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             source,
         )?;
@@ -4511,7 +4540,7 @@ mod tests {
             &root.join("skills"),
             "overlay-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             source,
         )?;
@@ -4542,7 +4571,7 @@ mod tests {
             &root.join("skills"),
             "inside-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4573,7 +4602,7 @@ mod tests {
             &root.join("skills"),
             "pin-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "import os\n\n\ndef run(args):\n    return {\"root\": os.environ[\"AUTOMATA_SKILL_ROOT\"]}\n",
         )?;
@@ -4602,7 +4631,7 @@ mod tests {
             &root.join("skills"),
             "no-scratch-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4648,7 +4677,7 @@ mod tests {
             &root.join("skills"),
             "read-worker",
             "read_file",
-            false,
+            WorkerPurity::Impure,
             "filesystem = [\"read:.\"]\nnetwork = false\nsubprocess = false",
             source,
         )?;
@@ -4710,7 +4739,7 @@ mod tests {
             &root.join("skills"),
             "known-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4741,7 +4770,7 @@ mod tests {
             &root.join("skills"),
             "denied-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4781,7 +4810,7 @@ mod tests {
             &root.join("skills"),
             "lying-pure",
             "run",
-            true,
+            WorkerPurity::Pure,
             "",
             "import os\n\n\ndef run(args):\n    return {\"cwd\": os.getcwd()}\n",
         )?;
@@ -4839,7 +4868,7 @@ mod tests {
             &root.join("skills"),
             "headless-pure",
             "run",
-            true,
+            WorkerPurity::Pure,
             "",
             "import json\n\n\ndef run(args):\n    return json.loads(json.dumps(args))\n",
         )?;
@@ -4869,7 +4898,7 @@ mod tests {
             &root.join("skills"),
             "plain-pure",
             "run",
-            true,
+            WorkerPurity::Pure,
             "",
             "import json\n\n\ndef run(args):\n    return json.loads(json.dumps(args))\n",
         )?;
@@ -5304,7 +5333,7 @@ mod tests {
             &root.join("skills"),
             name,
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;

@@ -154,7 +154,11 @@ fn skills_command(args: &[String]) -> ExitCode {
             }
             let text = render_skills_list(&catalog);
             output::out(&text);
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
@@ -177,7 +181,11 @@ fn skills_command(args: &[String]) -> ExitCode {
             }
             let text = render_skills_validate(&catalog);
             output::out(&text);
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         other => usage_error(&format!("unknown skills verb `{other}`")),
     }
@@ -202,7 +210,11 @@ fn tools_command(args: &[String]) -> ExitCode {
                 return usage_error("tools list takes no positional arguments");
             }
             output::out(&render_tools_list(&catalog));
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
@@ -224,7 +236,11 @@ fn tools_command(args: &[String]) -> ExitCode {
                 return usage_error("tools validate takes no positional arguments");
             }
             output::out(&render_tools_validate(&catalog));
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         other => usage_error(&format!("unknown tools verb `{other}`")),
     }
@@ -263,7 +279,11 @@ fn plugins_command(args: &[String]) -> ExitCode {
                 return usage_error("plugins list takes no positional arguments");
             }
             output::out(&render_plugins_list(&catalog, &overrides, surface));
-            exit_for(!catalog.refused().is_empty())
+            exit_for(if catalog.refused().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
@@ -296,7 +316,11 @@ fn plugins_command(args: &[String]) -> ExitCode {
             }
             let (text, invalid) = render_plugins_validate(&catalog, &overrides, surface);
             output::out(&text);
-            exit_for(!catalog.refused().is_empty() || invalid)
+            exit_for(if catalog.refused().is_empty() || invalid {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "build" => plugins_build(&parsed.root, &parsed.positional),
         "schema" => {
@@ -442,7 +466,11 @@ fn plugins_build(root: &Path, requested: &[String]) -> ExitCode {
             }
         }
     }
-    exit_for(failed)
+    exit_for(if failed {
+        ExitOutcome::Refused
+    } else {
+        ExitOutcome::Ok
+    })
 }
 
 fn render_build_outcome(name: &str, outcome: &BuildOutcome) -> String {
@@ -756,7 +784,11 @@ fn mcp_command(args: &[String]) -> ExitCode {
                 return usage_error("mcp list takes no positional arguments");
             }
             output::out(&render_mcp_list(&config));
-            exit_for(!config.rejected().is_empty())
+            exit_for(if config.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
@@ -778,7 +810,11 @@ fn mcp_command(args: &[String]) -> ExitCode {
                 return usage_error("mcp validate takes no positional arguments");
             }
             output::out(&render_mcp_validate(&config));
-            exit_for(!config.rejected().is_empty())
+            exit_for(if config.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         other => usage_error(&format!("unknown mcp verb `{other}`")),
     }
@@ -808,8 +844,17 @@ fn migrate_command(args: &[String]) -> ExitCode {
     }
 }
 
-fn exit_for(refused: bool) -> ExitCode {
-    ExitCode::from(if refused { REFUSED } else { OK })
+#[derive(Clone, Copy)]
+enum ExitOutcome {
+    Ok,
+    Refused,
+}
+
+fn exit_for(outcome: ExitOutcome) -> ExitCode {
+    match outcome {
+        ExitOutcome::Ok => ExitCode::from(OK),
+        ExitOutcome::Refused => ExitCode::from(REFUSED),
+    }
 }
 
 fn render_skills_list(catalog: &SkillCatalog) -> String {

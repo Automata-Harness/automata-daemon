@@ -110,13 +110,13 @@ where
 ///
 /// `Ok(None)` means the operator asked for help, which is not an error: a
 /// refusal is `Err`, and it becomes exit 2.
-fn parse<I, S>(args: I) -> Result<Option<(Invocation, PathBuf, bool)>, String>
+fn parse<I, S>(args: I) -> Result<Option<(Invocation, PathBuf, output::OutputFormat)>, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut root: Option<PathBuf> = None;
-    let mut json = false;
+    let mut json = output::OutputFormat::Text;
     let mut positional: Vec<String> = Vec::new();
     let mut args = args.into_iter();
 
@@ -124,7 +124,7 @@ where
         let arg = arg.as_ref();
         match arg {
             "-h" | "--help" => return Ok(None),
-            "--json" => json = true,
+            "--json" => json = output::OutputFormat::Json,
             "--root" => {
                 let value = args
                     .next()
@@ -185,7 +185,7 @@ fn refuse_extra(rest: &[String], verb: &str) -> Result<(), String> {
 }
 
 /// Print every installed addon.
-fn list(root: &Path, json: bool) -> ExitCode {
+fn list(root: &Path, json: output::OutputFormat) -> ExitCode {
     let rows = match list_workspace(root) {
         Ok(rows) => rows,
         Err(failure) => {
@@ -195,7 +195,7 @@ fn list(root: &Path, json: bool) -> ExitCode {
     };
 
     if rows.is_empty() {
-        if json {
+        if json == output::OutputFormat::Json {
             return ExitCode::SUCCESS;
         }
         output::out(&format!(
@@ -206,7 +206,7 @@ fn list(root: &Path, json: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if json {
+    if json == output::OutputFormat::Json {
         let mut text = String::new();
         for row in &rows {
             let object = serde_json::json!({
@@ -247,11 +247,11 @@ fn list(root: &Path, json: bool) -> ExitCode {
 /// missing directory, an unknown capability and a requirement cycle are all
 /// refused. What `doctor` adds is the per-addon line and the exit code that
 /// separates "the registry is fine" from "an addon is in `failed`".
-fn doctor(root: &Path, json: bool) -> ExitCode {
+fn doctor(root: &Path, json: output::OutputFormat) -> ExitCode {
     let report = match doctor_workspace(root) {
         Ok(report) => report,
         Err(failure) => {
-            if json {
+            if json == output::OutputFormat::Json {
                 let object = serde_json::json!({
                     "check": "addons",
                     "status": "fail",
@@ -266,7 +266,7 @@ fn doctor(root: &Path, json: bool) -> ExitCode {
     };
 
     if report.findings.is_empty() {
-        if !json {
+        if json == output::OutputFormat::Text {
             output::out("ok  no addons installed\n");
         }
         return ExitCode::SUCCESS;
@@ -274,7 +274,7 @@ fn doctor(root: &Path, json: bool) -> ExitCode {
 
     let mut text = String::new();
     for finding in &report.findings {
-        if json {
+        if json == output::OutputFormat::Json {
             let object = serde_json::json!({
                 "check": format!("addon {}", finding.id),
                 "status": finding.status,
@@ -568,7 +568,9 @@ mod tests {
     use super::{Invocation, parse};
     use std::path::PathBuf;
 
-    fn parsed(args: &[&str]) -> Result<Option<(Invocation, PathBuf, bool)>, String> {
+    fn parsed(
+        args: &[&str],
+    ) -> Result<Option<(Invocation, PathBuf, crate::output::OutputFormat)>, String> {
         parse(args.iter().copied())
     }
 
@@ -621,13 +623,13 @@ mod tests {
         };
         assert_eq!(invocation, Invocation::List);
         assert_eq!(root, PathBuf::from("/tmp/opencode"));
-        assert!(json);
+        assert_eq!(json, crate::output::OutputFormat::Json);
 
         let Some((_, root, json)) = parsed(&["list", "--root", "/tmp/opencode"])? else {
             return Err(String::from("help was printed instead"));
         };
         assert_eq!(root, PathBuf::from("/tmp/opencode"));
-        assert!(!json);
+        assert_eq!(json, crate::output::OutputFormat::Text);
         Ok(())
     }
 }

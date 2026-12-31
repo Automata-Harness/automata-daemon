@@ -194,8 +194,18 @@ struct StoredOAuth {
     expires_at: Option<u64>,
 }
 
-fn store_access_token(keyring: bool, provider: &str, access_token: &str) -> Result<(), String> {
-    if keyring {
+#[derive(Clone, Copy)]
+enum TokenStorage {
+    Keyring,
+    File,
+}
+
+fn store_access_token(
+    storage: TokenStorage,
+    provider: &str,
+    access_token: &str,
+) -> Result<(), String> {
+    if matches!(storage, TokenStorage::Keyring) {
         auth::set_keyring(
             &SystemKeyring,
             "automata",
@@ -442,9 +452,15 @@ fn login(args: &[String]) -> ExitCode {
             .map(|token| Secret::new(token.expose())),
         expires_at: tokens.expires_at(),
     };
-    if let Err(message) =
-        store_access_token(options.keyring, &options.provider, tokens.access_token())
-    {
+    if let Err(message) = store_access_token(
+        if options.keyring {
+            TokenStorage::Keyring
+        } else {
+            TokenStorage::File
+        },
+        &options.provider,
+        tokens.access_token(),
+    ) {
         output::err(&format!("automata auth login: {message}\n"));
         return ExitCode::from(2);
     }
@@ -528,8 +544,12 @@ fn refresh(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let keyring = stored.storage == "keyring";
-    if let Err(message) = store_access_token(keyring, &provider, refreshed.access_token()) {
+    let storage = if stored.storage == "keyring" {
+        TokenStorage::Keyring
+    } else {
+        TokenStorage::File
+    };
+    if let Err(message) = store_access_token(storage, &provider, refreshed.access_token()) {
         output::err(&format!("automata auth refresh: {message}\n"));
         return ExitCode::from(2);
     }
@@ -609,7 +629,8 @@ mod tests {
     }
 
     #[test]
-    fn login_parser_requires_endpoints_and_accepts_scopes() {
+    fn login_parser_requires_endpoints_and_accepts_scopes() -> Result<(), Box<dyn std::error::Error>>
+    {
         let parsed = parse_login(&args(&[
             "demo",
             "--client-id",
@@ -624,18 +645,19 @@ mod tests {
             "offline_access",
             "--redirect-uri",
             "http://127.0.0.1:0/callback",
-        ]))
-        .expect("parse")
-        .expect("options");
+        ]))?
+        .ok_or("parse login options")?;
         assert_eq!(parsed.provider, "demo");
         assert_eq!(parsed.scopes, vec!["openid", "offline_access"]);
         assert!(!parsed.device && !parsed.keyring);
         assert!(
             parse_login(&args(&["demo", "--client-id", "c"]))
-                .expect_err("missing endpoints")
+                .err()
+                .ok_or("missing endpoints")?
                 .contains("--authorize-url")
         );
-        assert!(parse_login(&args(&["--help"])).expect("help").is_none());
+        assert!(parse_login(&args(&["--help"]))?.is_none());
+        Ok(())
     }
 
     #[test]

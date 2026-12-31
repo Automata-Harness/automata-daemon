@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use automata_cli::remote::{AUDIT_FILE, RemoteAuthenticator, RemoteConfig};
+#[cfg(test)]
+use automata_cli::remote::AUDIT_FILE;
+use automata_cli::remote::{RemoteAuthenticator, RemoteConfig};
 use automata_proto::auth::{AuthAudit, Authenticator as _};
 use automata_proto::server::Hub;
 use base64::Engine as _;
@@ -376,13 +378,6 @@ impl automata_proto::server::Disconnect for PipeDisconnect {
     }
 }
 
-// Silence the audit-path helper warning without changing the explicit callback
-// design: audit records go through RemoteAuthenticator::audit.
-#[allow(dead_code)]
-fn audit_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(AUDIT_FILE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,11 +406,14 @@ mod tests {
             params: SessionCreate,
         ) -> Result<SessionCreated, Refusal> {
             let session = automata_core::SessionId::generate();
-            self.sessions.lock().unwrap().push(SessionSummary {
-                session,
-                title: params.title,
-                last_seq: 0,
-            });
+            self.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(SessionSummary {
+                    session,
+                    title: params.title,
+                    last_seq: 0,
+                });
             Ok(SessionCreated { session })
         }
 
@@ -425,7 +423,11 @@ mod tests {
             _params: SessionList,
         ) -> Result<SessionListResult, Refusal> {
             Ok(SessionListResult {
-                sessions: self.sessions.lock().unwrap().clone(),
+                sessions: self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
             })
         }
     }
@@ -512,33 +514,46 @@ mod tests {
 
     impl Read for SharedTls {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().read(out)
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .read(out)
         }
     }
 
     impl Write for SharedTls {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(data)
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write(data)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.0.lock().unwrap().flush()
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush()
         }
     }
 
-    fn client_config(cert: &Path) -> Arc<rustls::ClientConfig> {
+    fn client_config(cert: &Path) -> Result<Arc<rustls::ClientConfig>, String> {
         tls_provider();
-        let text = std::fs::read_to_string(cert).unwrap();
-        let der = pem_blocks(&text).into_iter().next().unwrap().1;
+        let text = std::fs::read_to_string(cert).map_err(|error| error.to_string())?;
+        let der = pem_blocks(&text)
+            .into_iter()
+            .next()
+            .ok_or("the test certificate has no PEM block")?
+            .1;
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls::pki_types::CertificateDer::from(der))
-            .unwrap();
-        Arc::new(
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(
             rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
-        )
+        ))
     }
 
     fn connect_tls(
@@ -555,7 +570,7 @@ mod tests {
         let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1")
             .map_err(|e| e.to_string())?
             .to_owned();
-        let conn = rustls::ClientConnection::new(client_config(cert), server_name)
+        let conn = rustls::ClientConnection::new(client_config(cert)?, server_name)
             .map_err(|e| e.to_string())?;
         let shared = SharedTls(Arc::new(Mutex::new(rustls::StreamOwned::new(conn, tcp))));
         let mut client = Client::new(
@@ -575,14 +590,15 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_bounds_connections_per_window() {
+    fn rate_limiter_bounds_connections_per_window() -> Result<(), Box<dyn std::error::Error>> {
         let limiter = RateLimiter::new(2, Duration::from_secs(60));
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let ip: IpAddr = "127.0.0.1".parse()?;
         let start = Instant::now();
         assert!(limiter.allow(ip, start));
         assert!(limiter.allow(ip, start));
         assert!(!limiter.allow(ip, start));
         assert!(limiter.allow(ip, start + Duration::from_secs(60)));
+        Ok(())
     }
 
     #[test]

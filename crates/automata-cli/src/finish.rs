@@ -51,6 +51,7 @@ use crate::output;
 use crate::session::session_component;
 
 /// The usage text.
+#[must_use]
 pub fn usage() -> String {
     format!(
         "\
@@ -554,7 +555,13 @@ mod tests {
         )
     }
 
-    fn verdict_draft(seq: u64, label: &str, claim: bool, check: bool) -> EventDraft {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Truth {
+        False,
+        True,
+    }
+
+    fn verdict_draft(seq: u64, label: &str, claim: Truth, check: Truth) -> EventDraft {
         EventDraft::new(
             stamp(seq),
             Actor::System,
@@ -563,8 +570,8 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{SESSION} should parse: {error}")),
                 run: run_id(),
                 label: label.to_owned(),
-                claim,
-                check,
+                claim: claim == Truth::True,
+                check: check == Truth::True,
                 evidence: String::from("exit:1"),
             },
         )
@@ -612,7 +619,7 @@ mod tests {
         .at(position(seq))
     }
 
-    fn verdict(seq: u64, label: &str, claim: bool, check: bool) -> automata_events::Event {
+    fn verdict(seq: u64, label: &str, claim: Truth, check: Truth) -> automata_events::Event {
         EventDraft::new(
             stamp(seq),
             Actor::System,
@@ -621,8 +628,8 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{SESSION} should parse: {error}")),
                 run: run_id(),
                 label: label.to_owned(),
-                claim,
-                check,
+                claim: claim == Truth::True,
+                check: check == Truth::True,
                 evidence: String::from("exit:1"),
             },
         )
@@ -634,7 +641,7 @@ mod tests {
         let events = [
             repl(1),
             repl(2),
-            verdict(3, "the gate is green", true, false),
+            verdict(3, "the gate is green", Truth::True, Truth::False),
         ];
         let report = report_of(SESSION, &events);
         assert_eq!(
@@ -699,7 +706,10 @@ mod tests {
         store.append(&model_call_draft(2).caused_by(position(1)))?;
         store.append(&model_call_draft(3).caused_by(position(2)))?;
         store.append(&repl_draft(4).caused_by(position(3)))?;
-        store.append(&verdict_draft(5, "the gate is green", true, false).caused_by(position(4)))?;
+        store.append(
+            &verdict_draft(5, "the gate is green", Truth::True, Truth::False)
+                .caused_by(position(4)),
+        )?;
         store.append(&preference_draft(6).caused_by(position(5)))?;
         store.close()?;
         Ok(sessions)
@@ -850,7 +860,7 @@ mod tests {
         );
         Ok(())
     }
-    fn repl_finished(seq: u64, ok: bool) -> automata_events::Event {
+    fn repl_finished(seq: u64, ok: Truth) -> automata_events::Event {
         EventDraft::new(
             stamp(seq),
             Actor::Tool {
@@ -859,7 +869,7 @@ mod tests {
             Payload::ToolCallFinished {
                 run: run_id(),
                 tool: String::from("repl"),
-                ok,
+                ok: ok == Truth::True,
                 summary: String::from("the cell ran"),
             },
         )
@@ -887,7 +897,7 @@ mod tests {
     fn finish_attributes_a_failure_to_the_capability_that_failed() -> TestResult {
         let events = [
             repl(1),
-            repl_finished(2, false),
+            repl_finished(2, Truth::False),
             error(3, "sandbox.denied", position(2)),
         ];
         let report = report_of(SESSION, &events);

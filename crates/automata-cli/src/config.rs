@@ -215,11 +215,17 @@ where
         }
     }
 
+    let schema = match (json_out, permissions_schema) {
+        (true, true) => SchemaOutput::JsonPermissions,
+        (true, false) => SchemaOutput::Json,
+        (false, true) => SchemaOutput::Permissions,
+        (false, false) => SchemaOutput::None,
+    };
     let modes = Modes {
         unknown_key_fails,
         global,
         legacy_global,
-        schema: SchemaOutput::new(json_out, permissions_schema),
+        schema,
     };
     let command = resolve_verb(
         verb.as_deref(),
@@ -260,20 +266,11 @@ enum SchemaOutput {
 }
 
 impl SchemaOutput {
-    fn new(json: bool, permissions: bool) -> Self {
-        match (json, permissions) {
-            (true, true) => Self::JsonPermissions,
-            (true, false) => Self::Json,
-            (false, true) => Self::Permissions,
-            (false, false) => Self::None,
-        }
-    }
-
-    fn json(self) -> bool {
+    const fn json(self) -> bool {
         matches!(self, Self::Json | Self::JsonPermissions)
     }
 
-    fn permissions(self) -> bool {
+    const fn permissions(self) -> bool {
         matches!(self, Self::Permissions | Self::JsonPermissions)
     }
 }
@@ -296,7 +293,16 @@ fn resolve_verb(
         Some("check" | "validate" | "doctor") => Ok(Command::Check {
             unknown_key_fails: modes.unknown_key_fails,
         }),
-        Some("set") => set_command(positional, project, flags, modes.global),
+        Some("set") => set_command(
+            positional,
+            project,
+            flags,
+            if modes.global {
+                Layer::Global
+            } else {
+                Layer::Workspace
+            },
+        ),
         Some("generate") => {
             if !positional.is_empty() {
                 return Err(UsageError(
@@ -355,7 +361,7 @@ fn set_command(
     positional: Vec<String>,
     project: Option<&String>,
     flags: &[(String, String)],
-    global: bool,
+    layer: Layer,
 ) -> Result<Command, UsageError> {
     let mut positional = positional.into_iter();
     let key = positional
@@ -385,15 +391,7 @@ fn set_command(
                 .to_owned(),
         ));
     }
-    Ok(Command::Set {
-        key,
-        value,
-        layer: if global {
-            Layer::Global
-        } else {
-            Layer::Workspace
-        },
-    })
+    Ok(Command::Set { key, value, layer })
 }
 
 /// Split `key=value` into its two halves.
@@ -412,6 +410,7 @@ fn current_dir() -> PathBuf {
 }
 
 /// Build the layer set an invocation describes.
+#[must_use]
 pub fn layers(invocation: &Invocation) -> Layers {
     let mut layers = Layers::discover(&invocation.root, invocation.project.as_deref());
     for (key, value) in &invocation.flags {
@@ -440,59 +439,51 @@ pub fn run(invocation: &Invocation) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Check { unknown_key_fails } => match check(invocation, *unknown_key_fails) {
-            Ok(report) => {
-                output::out(&report);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                output::err(&format!("automata config check: {error}\n"));
-                ExitCode::FAILURE
-            }
-        },
-        Command::Set { key, value, layer } => match set(invocation, key, value, *layer) {
-            Ok(report) => {
-                output::out(&report);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                output::err(&format!("automata config set: {error}\n"));
-                ExitCode::FAILURE
-            }
-        },
-        Command::Generate { global } => match generate(invocation, *global) {
-            Ok(report) => {
-                output::out(&report);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                output::err(&format!("automata config generate: {error}\n"));
-                exit_for_bootstrap(&error)
-            }
-        },
+        Command::Check { unknown_key_fails } => finish_report(
+            "check",
+            check(
+                invocation,
+                if *unknown_key_fails {
+                    UnknownKeyCheck::Fail
+                } else {
+                    UnknownKeyCheck::Allow
+                },
+            ),
+            ExitCode::FAILURE,
+        ),
+        Command::Set { key, value, layer } => finish_report(
+            "set",
+            set(invocation, key, value, *layer),
+            ExitCode::FAILURE,
+        ),
+        Command::Generate { global } => finish_bootstrap(
+            "generate",
+            generate(
+                invocation,
+                if *global {
+                    Layer::Global
+                } else {
+                    Layer::Workspace
+                },
+            ),
+        ),
         Command::Migrate {
             global,
             legacy_global,
-        } => match migrate(invocation, *global, *legacy_global) {
-            Ok(report) => {
-                output::out(&report);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                output::err(&format!("automata config migrate: {error}\n"));
-                exit_for_bootstrap(&error)
-            }
-        },
-        Command::Diff => match diff(invocation) {
-            Ok(report) => {
-                output::out(&report);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                output::err(&format!("automata config diff: {error}\n"));
-                ExitCode::FAILURE
-            }
-        },
+        } => finish_bootstrap(
+            "migrate",
+            migrate(
+                invocation,
+                if *legacy_global {
+                    MigrationTarget::LegacyGlobal
+                } else if *global {
+                    MigrationTarget::Global
+                } else {
+                    MigrationTarget::Workspace
+                },
+            ),
+        ),
+        Command::Diff => finish_report("diff", diff(invocation), ExitCode::FAILURE),
         Command::Schema { permissions } => {
             let schema = if *permissions {
                 schema_export::permissions_schema_json()
@@ -509,6 +500,36 @@ pub fn run(invocation: &Invocation) -> ExitCode {
                     ExitCode::from(2)
                 }
             }
+        }
+    }
+}
+
+fn finish_report<E: std::fmt::Display>(
+    label: &str,
+    result: Result<String, E>,
+    failure: ExitCode,
+) -> ExitCode {
+    match result {
+        Ok(report) => {
+            output::out(&report);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            output::err(&format!("automata config {label}: {error}\n"));
+            failure
+        }
+    }
+}
+
+fn finish_bootstrap(label: &str, result: Result<String, BootstrapError>) -> ExitCode {
+    match result {
+        Ok(report) => {
+            output::out(&report);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            output::err(&format!("automata config {label}: {error}\n"));
+            exit_for_bootstrap(&error)
         }
     }
 }
@@ -543,8 +564,8 @@ fn render_bootstrap_report(report: &automata_config::Report) -> String {
     out
 }
 
-fn generate(invocation: &Invocation, global: bool) -> Result<String, BootstrapError> {
-    let report = if global {
+fn generate(invocation: &Invocation, layer: Layer) -> Result<String, BootstrapError> {
+    let report = if layer == Layer::Global {
         ensure_global()?
     } else {
         ensure_workspace(&invocation.root)?
@@ -552,17 +573,18 @@ fn generate(invocation: &Invocation, global: bool) -> Result<String, BootstrapEr
     Ok(render_bootstrap_report(&report))
 }
 
-fn migrate(
-    invocation: &Invocation,
-    global: bool,
-    legacy_global: bool,
-) -> Result<String, BootstrapError> {
-    let report = if legacy_global {
-        automata_config::migrate_legacy_global()?
-    } else if global {
-        ensure_global()?
-    } else {
-        ensure_startup_for(&invocation.root)?
+#[derive(Clone, Copy)]
+enum MigrationTarget {
+    LegacyGlobal,
+    Global,
+    Workspace,
+}
+
+fn migrate(invocation: &Invocation, target: MigrationTarget) -> Result<String, BootstrapError> {
+    let report = match target {
+        MigrationTarget::LegacyGlobal => automata_config::migrate_legacy_global()?,
+        MigrationTarget::Global => ensure_global()?,
+        MigrationTarget::Workspace => ensure_startup_for(&invocation.root)?,
     };
     Ok(render_bootstrap_report(&report))
 }
@@ -625,11 +647,11 @@ pub enum SetError {
 impl std::fmt::Display for SetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SetError::NoGlobal => formatter.write_str(
+            Self::NoGlobal => formatter.write_str(
                 "no global configuration directory: set HOME or AUTOMATA_HOME, or write the \
                  workspace layer without --global",
             ),
-            SetError::Write(error) => write!(formatter, "{error}"),
+            Self::Write(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -637,15 +659,15 @@ impl std::fmt::Display for SetError {
 impl std::error::Error for SetError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            SetError::Write(error) => Some(error),
-            SetError::NoGlobal => None,
+            Self::Write(error) => Some(error),
+            Self::NoGlobal => None,
         }
     }
 }
 
 impl From<WriteError> for SetError {
     fn from(error: WriteError) -> Self {
-        SetError::Write(error)
+        Self::Write(error)
     }
 }
 
@@ -697,8 +719,8 @@ pub enum ExplainError {
 impl std::fmt::Display for ExplainError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExplainError::Config(error) => write!(formatter, "{error}"),
-            ExplainError::Write(error) => write!(formatter, "{error}"),
+            Self::Config(error) => write!(formatter, "{error}"),
+            Self::Write(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -706,15 +728,15 @@ impl std::fmt::Display for ExplainError {
 impl std::error::Error for ExplainError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ExplainError::Config(error) => Some(error),
-            ExplainError::Write(error) => Some(error),
+            Self::Config(error) => Some(error),
+            Self::Write(error) => Some(error),
         }
     }
 }
 
 impl From<ConfigError> for ExplainError {
     fn from(error: ConfigError) -> Self {
-        ExplainError::Config(error)
+        Self::Config(error)
     }
 }
 
@@ -781,7 +803,16 @@ pub fn check_resolved(layers: &Layers) -> Result<Check, ConfigError> {
 
 /// Resolve every layer, report what was read, and optionally prove that an
 /// unknown key is refused.
-fn check(invocation: &Invocation, unknown_key_fails: bool) -> Result<String, CheckError> {
+#[derive(Clone, Copy)]
+enum UnknownKeyCheck {
+    Allow,
+    Fail,
+}
+
+fn check(
+    invocation: &Invocation,
+    unknown_key_fails: UnknownKeyCheck,
+) -> Result<String, CheckError> {
     let check = check_resolved(&layers(invocation))?;
 
     let mut out = String::new();
@@ -794,7 +825,7 @@ fn check(invocation: &Invocation, unknown_key_fails: bool) -> Result<String, Che
     }
     let _ = writeln!(out, "keys in force: {}", check.keys);
 
-    if unknown_key_fails {
+    if matches!(unknown_key_fails, UnknownKeyCheck::Fail) {
         prove_unknown_key_fails()?;
         out.push_str("unknown key refused: yes\n");
     }
@@ -815,8 +846,8 @@ pub enum CheckError {
 impl std::fmt::Display for CheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CheckError::Config(error) => write!(f, "{error}"),
-            CheckError::Proof(message) => f.write_str(message),
+            Self::Config(error) => write!(f, "{error}"),
+            Self::Proof(message) => f.write_str(message),
         }
     }
 }
@@ -824,15 +855,15 @@ impl std::fmt::Display for CheckError {
 impl std::error::Error for CheckError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            CheckError::Config(error) => Some(error),
-            CheckError::Proof(_) => None,
+            Self::Config(error) => Some(error),
+            Self::Proof(_) => None,
         }
     }
 }
 
 impl From<ConfigError> for CheckError {
     fn from(error: ConfigError) -> Self {
-        CheckError::Config(error)
+        Self::Config(error)
     }
 }
 
@@ -1009,10 +1040,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_verbs_parse() {
-        let generate = parse(["generate", "--global"]).unwrap();
+    fn canonical_verbs_parse() -> Result<(), UsageError> {
+        let generate = parse(["generate", "--global"])?;
         assert_eq!(generate.command, Command::Generate { global: true });
-        let migrate = parse(["migrate"]).unwrap();
+        let migrate = parse(["migrate"])?;
         assert_eq!(
             migrate.command,
             Command::Migrate {
@@ -1020,25 +1051,26 @@ mod tests {
                 legacy_global: false
             }
         );
-        let diff = parse(["diff"]).unwrap();
+        let diff = parse(["diff"])?;
         assert_eq!(diff.command, Command::Diff);
-        let schema = parse(["schema", "--json"]).unwrap();
+        let schema = parse(["schema", "--json"])?;
         assert_eq!(schema.command, Command::Schema { permissions: false });
-        let policy = parse(["schema", "--json", "--permissions"]).unwrap();
+        let policy = parse(["schema", "--json", "--permissions"])?;
         assert_eq!(policy.command, Command::Schema { permissions: true });
         assert!(parse(["schema"]).is_err());
         assert_eq!(
-            parse(["validate"]).unwrap().command,
+            parse(["validate"])?.command,
             Command::Check {
                 unknown_key_fails: false
             }
         );
         assert_eq!(
-            parse(["doctor"]).unwrap().command,
+            parse(["doctor"])?.command,
             Command::Check {
                 unknown_key_fails: false
             }
         );
+        Ok(())
     }
 
     #[test]
@@ -1051,7 +1083,7 @@ mod tests {
             project: None,
             flags: Vec::new(),
         };
-        let report = generate(&invocation, false)?;
+        let report = generate(&invocation, Layer::Workspace)?;
         assert!(report.contains("created"), "{report}");
         assert!(
             root.path()
@@ -1065,7 +1097,7 @@ mod tests {
                 .join("permissions.toml")
                 .is_file()
         );
-        let second = generate(&invocation, false)?;
+        let second = generate(&invocation, Layer::Workspace)?;
         assert!(second.contains("no changes"), "{second}");
         let schema = serde_json::to_string(&automata_config::schema_export::config_schema_json())?;
         assert!(schema.contains("x-automata-schema-version"));

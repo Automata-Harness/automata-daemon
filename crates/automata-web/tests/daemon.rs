@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use automata_web::WebState;
 use serde_json::{Value, json};
 
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
 fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("AUTOMATA_DAEMON") {
         return PathBuf::from(path);
@@ -27,7 +29,7 @@ fn daemon_binary() -> PathBuf {
     path
 }
 
-fn workspace(name: &str) -> PathBuf {
+fn workspace(name: &str) -> std::io::Result<PathBuf> {
     let dir = std::path::PathBuf::from("/tmp/opencode").join(format!(
         "automata-web-{name}-{}-{}",
         std::process::id(),
@@ -36,9 +38,8 @@ fn workspace(name: &str) -> PathBuf {
             .unwrap_or_default()
             .as_nanos()
     ));
-    fs::create_dir_all(dir.join(".automata"))
-        .unwrap_or_else(|error| panic!("workspace dir: {error}"));
-    dir
+    fs::create_dir_all(dir.join(".automata"))?;
+    Ok(dir)
 }
 
 /// A state directory beside the workspace, never inside it: the kernel refuses
@@ -85,11 +86,10 @@ fn wait_state(state: &WebState, predicate: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap_or_else(|error| panic!("runtime: {error}"))
 }
 
 fn read_request(stream: &mut TcpStream) -> Vec<u8> {
@@ -160,16 +160,12 @@ fn title_sse(topic: &str) -> String {
     )
 }
 
-fn serve_fixture(responses: usize) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
-    let listener =
-        TcpListener::bind(("127.0.0.1", 0)).unwrap_or_else(|error| panic!("bind fixture: {error}"));
-    let port = listener
-        .local_addr()
-        .unwrap_or_else(|error| panic!("addr: {error}"))
-        .port();
-    listener
-        .set_nonblocking(true)
-        .unwrap_or_else(|error| panic!("nonblocking: {error}"));
+fn serve_fixture(
+    responses: usize,
+) -> std::io::Result<(u16, Arc<AtomicBool>, thread::JoinHandle<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let handle = thread::spawn(move || {
@@ -189,7 +185,7 @@ fn serve_fixture(responses: usize) -> (u16, Arc<AtomicBool>, thread::JoinHandle<
             }
         }
     });
-    (port, stop, handle)
+    Ok((port, stop, handle))
 }
 
 fn handle_fixture_request(mut stream: TcpStream, index: usize) {
@@ -251,7 +247,7 @@ fn handle_fixture_request(mut stream: TcpStream, index: usize) {
     let _ = stream.flush();
 }
 
-fn provider_config(port: u16, ask_permissions: bool, state_dir: &std::path::Path) -> String {
+fn provider_config(port: u16, state_dir: &std::path::Path) -> String {
     format!(
         "version = \"1.0\"\n\
          [workspace]\n\
@@ -273,15 +269,9 @@ fn provider_config(port: u16, ask_permissions: bool, state_dir: &std::path::Path
          languages = [\"python\"]\n\
          vision = false\n\
          max_size = 4\n\
-         {permissions}",
+         [permissions]\n\
+         mode = \"allow\"\n",
         state = state_dir.display(),
-        permissions = if ask_permissions {
-            format!(
-                "[permissions]\nmode = \"ask\"\nallow = [\"net.http:http://127.0.0.1:{port}/**\", \"model.call:*\"]\n"
-            )
-        } else {
-            String::from("[permissions]\nmode = \"allow\"\n")
-        }
     )
 }
 
@@ -313,26 +303,23 @@ fn serve_direct_once(answer: &'static str) -> std::io::Result<(u16, thread::Join
 }
 
 #[test]
-fn daemon_mode_streams_a_direct_answer_as_a_markdown_say_block() {
-    let (port, handle) =
-        serve_direct_once("first line\nsecond line\n\nSTOP").expect("direct listener");
-    let ws = workspace("direct");
+fn daemon_mode_streams_a_direct_answer_as_a_markdown_say_block() -> TestResult {
+    let (port, handle) = serve_direct_once("first line\nsecond line\n\nSTOP")?;
+    let ws = workspace("direct")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
-        provider_config(port, false, &state_dir),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
-    let rt = runtime();
-    rt.block_on(state.apply(&json!({"type": "submit", "text": "Answer directly"})))
-        .expect("prompt accepted");
+        provider_config(port, &state_dir),
+    )?;
+    let state = start_daemon(&ws)?;
+    let rt = runtime()?;
+    rt.block_on(state.apply(&json!({"type": "submit", "text": "Answer directly"})))?;
     let done = wait_state(&state, |snapshot| snapshot["status"] == "complete");
-    let blocks = done["transcript"].as_array().expect("transcript");
+    let blocks = done["transcript"].as_array().ok_or("transcript missing")?;
     let say = blocks
         .iter()
         .find(|block| block["type"] == "say")
-        .expect("the direct answer is a say block");
+        .ok_or("direct answer say block missing")?;
     assert_eq!(say["say_kind"], "markdown");
     assert_eq!(say["text"], "first line\nsecond line\n\nSTOP");
     assert!(
@@ -342,11 +329,12 @@ fn daemon_mode_streams_a_direct_answer_as_a_markdown_say_block() {
     let _ = handle.join();
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }
 
 #[test]
-fn daemon_mode_projects_role_instructions() {
-    let ws = workspace("instructions");
+fn daemon_mode_projects_role_instructions() -> TestResult {
+    let ws = workspace("instructions")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
@@ -354,13 +342,12 @@ fn daemon_mode_projects_role_instructions() {
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
             state_dir.display()
         ),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
+    )?;
+    let state = start_daemon(&ws)?;
     let snapshot = state.snapshot();
     let instructions = snapshot["instructions"]
         .as_array()
-        .expect("instructions array");
+        .ok_or("instructions array missing")?;
     assert!(
         !instructions.is_empty(),
         "the role prompt must be projected: {snapshot}"
@@ -388,38 +375,39 @@ fn daemon_mode_projects_role_instructions() {
     );
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }
 
 #[test]
-fn daemon_mode_captures_context_rounds_with_provider_usage() {
-    let (port, handle) = serve_direct_once("captured answer\n\nSTOP").expect("direct listener");
-    let ws = workspace("context-rounds");
+fn daemon_mode_captures_context_rounds_with_provider_usage() -> TestResult {
+    let (port, handle) = serve_direct_once("captured answer\n\nSTOP")?;
+    let ws = workspace("context-rounds")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
-        provider_config(port, false, &state_dir),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
-    let rt = runtime();
-    rt.block_on(state.apply(&json!({"type": "submit", "text": "Capture this context"})))
-        .expect("prompt accepted");
+        provider_config(port, &state_dir),
+    )?;
+    let state = start_daemon(&ws)?;
+    let rt = runtime()?;
+    rt.block_on(state.apply(&json!({"type": "submit", "text": "Capture this context"})))?;
     let done = wait_state(&state, |snapshot| snapshot["status"] == "complete");
     let rounds = done["context"]["rounds"]
         .as_array()
-        .expect("captured rounds");
+        .ok_or("captured rounds missing")?;
     assert!(
         !rounds.is_empty(),
         "the context round must be projected: {done}"
     );
-    let round = rounds.last().expect("a captured round");
+    let round = rounds.last().ok_or("a captured round missing")?;
     assert!(
         round.get("messages").is_none() && round.get("outline").is_none(),
         "snapshots must omit context message bodies and outlines: {round}"
     );
     let full_rounds = state.context_rounds();
-    let full_round = full_rounds.last().expect("full captured round");
-    let messages = full_round["messages"].as_array().expect("messages");
+    let full_round = full_rounds.last().ok_or("full captured round missing")?;
+    let messages = full_round["messages"]
+        .as_array()
+        .ok_or("messages missing")?;
     assert!(
         messages.iter().any(|message| {
             message["role"] == "user"
@@ -446,19 +434,24 @@ fn daemon_mode_captures_context_rounds_with_provider_usage() {
         round["completion_tokens"].as_u64().unwrap_or(0) > 0,
         "provider completion usage must reach the round: {round}"
     );
-    assert_lean_context_and_single_round(&state, &full_rounds, round);
+    assert_lean_context_and_single_round(&state, &full_rounds, round)?;
     let _ = handle.join();
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }
 
-fn assert_lean_context_and_single_round(state: &WebState, full_rounds: &[Value], round: &Value) {
+fn assert_lean_context_and_single_round(
+    state: &WebState,
+    full_rounds: &[Value],
+    round: &Value,
+) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = state.snapshot();
         let revision = snapshot["revision"]
             .as_u64()
-            .unwrap_or_else(|| panic!("snapshot revision"));
+            .ok_or("snapshot revision missing")?;
         let (_, cheap_revision) = state.epoch_revision();
         if revision == cheap_revision {
             break;
@@ -472,7 +465,7 @@ fn assert_lean_context_and_single_round(state: &WebState, full_rounds: &[Value],
     let lean = state.snapshot_tui();
     let lean_rounds = lean["context"]["rounds"]
         .as_array()
-        .unwrap_or_else(|| panic!("lean rounds"));
+        .ok_or("lean rounds missing")?;
     assert!(
         !lean_rounds.is_empty(),
         "lean snapshot keeps round metadata"
@@ -499,19 +492,18 @@ fn assert_lean_context_and_single_round(state: &WebState, full_rounds: &[Value],
             .any(|item| item.get("messages").is_some()),
         "the context endpoint still returns the full rounds"
     );
-    let turn = round["turn"].as_u64().unwrap_or_else(|| panic!("turn"));
-    let number = round["round"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("round number"));
+    let turn = round["turn"].as_u64().ok_or("turn missing")?;
+    let number = round["round"].as_u64().ok_or("round number missing")?;
     let one = state
         .context_round(turn, number)
-        .unwrap_or_else(|| panic!("one context round"));
+        .ok_or("one context round missing")?;
     assert!(one["messages"].is_array(), "single round keeps messages");
+    Ok(())
 }
 
 #[test]
-fn daemon_mode_runs_real_repl_kernel_and_replay() {
-    let ws = workspace("repl");
+fn daemon_mode_runs_real_repl_kernel_and_replay() -> TestResult {
+    let ws = workspace("repl")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
@@ -519,66 +511,60 @@ fn daemon_mode_runs_real_repl_kernel_and_replay() {
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
             state_dir.display()
         ),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
+    )?;
+    let state = start_daemon(&ws)?;
     assert!(state.is_daemon());
     let initial = state.snapshot();
     assert_eq!(initial["status"], "idle");
     assert_eq!(initial["sessions"].as_array().map(Vec::len), Some(1));
     assert!(state.daemon_info().is_some());
-    let rt = runtime();
-    let accepted = rt
-        .block_on(state.apply(&json!({"type": "repl", "code": "40 + 2"})))
-        .expect("repl accepted");
+    let rt = runtime()?;
+    let accepted = rt.block_on(state.apply(&json!({"type": "repl", "code": "40 + 2"})))?;
     assert_eq!(accepted["status"], "streaming");
     let done = wait_state(&state, |snapshot| snapshot["status"] == "complete");
     let cell = done["transcript"]
         .as_array()
         .and_then(|blocks| blocks.iter().find(|block| block["type"] == "cell"))
-        .expect("cell block projected from daemon");
+        .ok_or("cell block projected from daemon missing")?;
     assert_eq!(cell["state"], "ok");
     assert_eq!(cell["result"], "42");
-    let replay = rt
-        .block_on(state.apply(&json!({"type": "replay"})))
-        .expect("replay action");
+    let replay = rt.block_on(state.apply(&json!({"type": "replay"})))?;
     assert_eq!(replay["replay"]["identical"], true, "{replay}");
     assert!(replay["replay"]["events"].as_u64().unwrap_or(0) >= 3);
 
-    let created = rt
-        .block_on(state.apply(&json!({"type": "new_session"})))
-        .expect("new session");
+    let created = rt.block_on(state.apply(&json!({"type": "new_session"})))?;
     assert_eq!(created["sessions"].as_array().map(Vec::len), Some(2));
     let first = created["session"]["id"]
         .as_str()
-        .expect("active id")
+        .ok_or("active id missing")?
         .to_owned();
-    let other = done["session"]["id"].as_str().expect("first id").to_owned();
+    let other = done["session"]["id"]
+        .as_str()
+        .ok_or("first id missing")?
+        .to_owned();
     assert_ne!(first, other);
-    let selected = rt
-        .block_on(state.apply(&json!({"type": "select_session", "session": other})))
-        .expect("select session");
+    let selected =
+        rt.block_on(state.apply(&json!({"type": "select_session", "session": other})))?;
     assert_eq!(selected["session"]["id"], other);
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }
 
 #[test]
-fn daemon_mode_prompt_runs_provider_fixture_cell_and_final_answer() {
-    let (port, stop, handle) = serve_fixture(4);
-    let ws = workspace("prompt");
+fn daemon_mode_prompt_runs_provider_fixture_cell_and_final_answer() -> TestResult {
+    let (port, stop, handle) = serve_fixture(4)?;
+    let ws = workspace("prompt")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
-        provider_config(port, false, &state_dir),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
-    let rt = runtime();
-    rt.block_on(state.apply(&json!({"type": "submit", "text": "Compute with the fixture"})))
-        .expect("prompt accepted");
+        provider_config(port, &state_dir),
+    )?;
+    let state = start_daemon(&ws)?;
+    let rt = runtime()?;
+    rt.block_on(state.apply(&json!({"type": "submit", "text": "Compute with the fixture"})))?;
     let done = wait_state(&state, |snapshot| snapshot["status"] == "complete");
-    let blocks = done["transcript"].as_array().expect("transcript");
+    let blocks = done["transcript"].as_array().ok_or("transcript missing")?;
     assert!(
         blocks
             .iter()
@@ -588,13 +574,13 @@ fn daemon_mode_prompt_runs_provider_fixture_cell_and_final_answer() {
     let cell = blocks
         .iter()
         .find(|block| block["type"] == "cell")
-        .expect("cell block");
+        .ok_or("cell block missing")?;
     assert_eq!(cell["state"], "ok");
     assert_eq!(cell["result"], "42");
     let shown = blocks
         .iter()
         .find(|block| block["type"] == "show")
-        .expect("show block projected from display event");
+        .ok_or("show block missing")?;
     assert_eq!(shown["show_kind"], "code");
     assert_eq!(shown["value"], "21 * 2 =");
     assert_eq!(shown["targets"], json!(["user"]));
@@ -610,18 +596,19 @@ fn daemon_mode_prompt_runs_provider_fixture_cell_and_final_answer() {
     let _ = handle.join();
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }
 
-fn open_tab_ids(snapshot: &Value) -> Vec<String> {
+fn open_tab_ids(snapshot: &Value) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
     snapshot["open_sessions"]
         .as_array()
-        .unwrap_or_else(|| panic!("open_sessions"))
+        .ok_or("open_sessions missing")?
         .iter()
         .map(|item| {
             item["id"]
                 .as_str()
-                .unwrap_or_else(|| panic!("open session id"))
-                .to_owned()
+                .map(str::to_owned)
+                .ok_or_else(|| "open session id missing".into())
         })
         .collect()
 }
@@ -649,8 +636,8 @@ fn assert_tab_fields(tab: &Value) {
 }
 
 #[test]
-fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
-    let ws = workspace("tab-order");
+fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() -> TestResult {
+    let ws = workspace("tab-order")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
@@ -658,61 +645,59 @@ fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-test\"\nstate_dir = \"{}\"\n",
             state_dir.display()
         ),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
+    )?;
+    let state = start_daemon(&ws)?;
     let initial = wait_state(&state, |snapshot| {
         snapshot["open_sessions"]
             .as_array()
             .is_some_and(|items| items.len() == 1)
     });
-    let initial_ids = open_tab_ids(&initial);
-    let rt = runtime();
-    rt.block_on(state.apply(&json!({"type": "new_session", "title": "First appended"})))
-        .expect("first new session");
+    let initial_ids = open_tab_ids(&initial)?;
+    let rt = runtime()?;
+    rt.block_on(state.apply(&json!({"type": "new_session", "title": "First appended"})))?;
     let after_first = state.snapshot();
-    let first_ids = open_tab_ids(&after_first);
+    let first_ids = open_tab_ids(&after_first)?;
     assert_eq!(&first_ids[..initial_ids.len()], initial_ids.as_slice());
     assert_eq!(first_ids.len(), initial_ids.len() + 1);
     assert_eq!(
         after_first["open_sessions"]
             .as_array()
-            .unwrap()
+            .ok_or("open_sessions missing")?
             .last()
-            .unwrap()["title"],
+            .ok_or("last open session missing")?["title"],
         "First appended"
     );
-    let first_id = first_ids.last().unwrap().clone();
+    let first_id = first_ids.last().ok_or("first id missing")?.clone();
     assert_eq!(after_first["session"]["id"], first_id);
     let last_tab = after_first["open_sessions"]
         .as_array()
-        .unwrap()
+        .ok_or("open_sessions missing")?
         .last()
-        .unwrap();
+        .ok_or("last open session missing")?;
     assert_tab_fields(last_tab);
 
-    rt.block_on(state.apply(&json!({"type": "new_session", "title": "Second appended"})))
-        .expect("second new session");
+    rt.block_on(state.apply(&json!({"type": "new_session", "title": "Second appended"})))?;
     let after_second = state.snapshot();
-    let second_ids = open_tab_ids(&after_second);
+    let second_ids = open_tab_ids(&after_second)?;
     assert_eq!(&second_ids[..first_ids.len()], first_ids.as_slice());
-    let second_id = second_ids.last().unwrap().clone();
+    let second_id = second_ids.last().ok_or("second id missing")?.clone();
 
-    rt.block_on(state.apply(&json!({"type": "select_session", "session": first_id})))
-        .expect("select existing tab");
+    rt.block_on(state.apply(&json!({"type": "select_session", "session": first_id})))?;
     let selected = state.snapshot();
-    let selected_ids = open_tab_ids(&selected);
+    let selected_ids = open_tab_ids(&selected)?;
     assert_eq!(
         selected_ids, second_ids,
         "selecting an open tab must not reorder"
     );
     assert_eq!(selected["session"]["id"], first_id);
 
-    let removed_position = second_ids.iter().position(|id| id == &first_id).unwrap();
-    rt.block_on(state.apply(&json!({"type": "close_session_tab", "session": first_id})))
-        .expect("close active tab");
+    let removed_position = second_ids
+        .iter()
+        .position(|id| id == &first_id)
+        .ok_or("first tab missing")?;
+    rt.block_on(state.apply(&json!({"type": "close_session_tab", "session": first_id})))?;
     let closed = state.snapshot();
-    let closed_ids = open_tab_ids(&closed);
+    let closed_ids = open_tab_ids(&closed)?;
     assert!(!closed_ids.contains(&first_id));
     assert!(
         closed_ids.contains(&second_id),
@@ -732,10 +717,9 @@ fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
         "type": "select_session",
         "session": first_id,
         "position": removed_position
-    })))
-    .expect("reopen at stored position");
+    })))?;
     let restored = state.snapshot();
-    let restored_ids = open_tab_ids(&restored);
+    let restored_ids = open_tab_ids(&restored)?;
     assert_eq!(
         restored_ids, second_ids,
         "reopen restores the previous index"
@@ -753,10 +737,11 @@ fn daemon_session_tabs_append_preserve_order_and_restore_reopen_position() {
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }
 
 #[test]
-fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
+fn daemon_mode_tui_stress_repl_burst_stays_responsive() -> TestResult {
     let cells: usize = std::env::var("AUTOMATA_STRESS_CELLS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -765,7 +750,7 @@ fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(4096);
-    let ws = workspace("tui-stress");
+    let ws = workspace("tui-stress")?;
     let state_dir = state_dir_for(&ws);
     fs::write(
         ws.join(".automata/config.toml"),
@@ -773,10 +758,9 @@ fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
             "version = \"1.0\"\n[workspace]\nname = \"automata-web-stress\"\nstate_dir = \"{}\"\n",
             state_dir.display()
         ),
-    )
-    .expect("config");
-    let state = start_daemon(&ws).expect("daemon starts");
-    let rt = runtime();
+    )?;
+    let state = start_daemon(&ws)?;
+    let rt = runtime()?;
     for index in 0..cells {
         let code = format!("buf = 'x' * {output}\nprint({index}, len(buf))\nbuf");
         loop {
@@ -813,8 +797,8 @@ fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
         full_samples.push(started.elapsed().as_secs_f64() * 1000.0);
         full_bytes = serde_json::to_string(&full).map_or(0, |text| text.len());
     }
-    lean_samples.sort_by(|left, right| left.partial_cmp(right).expect("finite"));
-    full_samples.sort_by(|left, right| left.partial_cmp(right).expect("finite"));
+    lean_samples.sort_by(f64::total_cmp);
+    full_samples.sort_by(f64::total_cmp);
     let lean_p95 = lean_samples[lean_samples.len() - 1];
     let full_p95 = full_samples[full_samples.len() - 1];
     println!(
@@ -827,4 +811,5 @@ fn daemon_mode_tui_stress_repl_burst_stays_responsive() {
     );
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_dir);
+    Ok(())
 }

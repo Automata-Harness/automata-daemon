@@ -893,7 +893,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_memory::MemoryService;
+    use crate::session_memory::{MemoryService, MemoryToggle};
     use automata_events::{EventDraft, Payload};
     use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
     use std::fmt::Write as _;
@@ -1112,7 +1112,7 @@ mod tests {
         let (source, archive) = scoped_memory_archive()?;
         let target = scratch("memory-target")?;
         MemoryService::new(&target)
-            .configure(true, None)
+            .configure(MemoryToggle::Enable, None)
             .map_err(std::io::Error::other)?;
         let summary = import_archive(&target, &archive)?;
         assert_eq!(summary.memory_imported, 2);
@@ -1171,7 +1171,7 @@ mod tests {
         let workspace = source.display().to_string();
         let memory = MemoryService::new(source);
         memory
-            .configure(true, None)
+            .configure(MemoryToggle::Enable, None)
             .map_err(std::io::Error::other)?;
         for (id, scope, entry_workspace, entry_session, text) in [
             (
@@ -1248,7 +1248,7 @@ mod tests {
         let workspace = source.display().to_string();
         let memory = MemoryService::new(&source);
         memory
-            .configure(true, None)
+            .configure(MemoryToggle::Enable, None)
             .map_err(std::io::Error::other)?;
         memory
             .remember(

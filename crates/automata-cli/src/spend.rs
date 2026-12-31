@@ -375,7 +375,7 @@ mod tests {
         assert!(matches!(error, Error::Server { .. }), "{error:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(gate.audit().len(), 2);
-        assert_eq!(seen.lock().expect("sink").len(), 2);
+        assert_eq!(seen.lock().map_err(|error| error.to_string())?.len(), 2);
         assert!(gate.audit().iter().all(|audit| audit.decision == "allow"));
         Ok(())
     }

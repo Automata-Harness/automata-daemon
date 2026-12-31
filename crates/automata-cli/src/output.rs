@@ -13,18 +13,33 @@
 
 use std::io::{ErrorKind, Write as _};
 
+/// Whether a command prints human text or JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Human-readable text.
+    Text,
+    /// JSON output.
+    Json,
+}
+
 /// Write text to stdout, tolerating a reader that has gone away.
 pub fn out(text: &str) {
-    write(&mut std::io::stdout().lock(), text, false);
+    write(&mut std::io::stdout().lock(), text, SinkKind::Stdout);
 }
 
 /// Write text to stderr, tolerating a reader that has gone away.
 pub fn err(text: &str) {
-    write(&mut std::io::stderr().lock(), text, true);
+    write(&mut std::io::stderr().lock(), text, SinkKind::Stderr);
 }
 
 /// Write and flush, treating a closed pipe as the end of the output.
-fn write<W: std::io::Write>(sink: &mut W, text: &str, is_stderr: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SinkKind {
+    Stdout,
+    Stderr,
+}
+
+fn write<W: std::io::Write>(sink: &mut W, text: &str, kind: SinkKind) {
     let mut buffered = std::io::BufWriter::new(sink);
     match buffered
         .write_all(text.as_bytes())
@@ -36,7 +51,7 @@ fn write<W: std::io::Write>(sink: &mut W, text: &str, is_stderr: bool) {
             // Reporting a failure to report, without a panic: a write error
             // here must not become the exit code of a check that already
             // reached its verdict.
-            if !is_stderr {
+            if kind == SinkKind::Stdout {
                 let _ = writeln!(
                     std::io::stderr().lock(),
                     "automata: cannot write to stdout: {error}"
@@ -82,13 +97,13 @@ mod tests {
     fn a_closed_pipe_is_not_a_panic() {
         // The assertion is that this returns at all; a panic would fail the
         // test by unwinding out of it.
-        write(&mut Closed, "one line\n", false);
+        write(&mut Closed, "one line\n", SinkKind::Stdout);
     }
 
     #[test]
     fn the_text_reaches_the_sink() {
         let mut sink = Sink::default();
-        write(&mut sink, "two\nlines\n", false);
+        write(&mut sink, "two\nlines\n", SinkKind::Stdout);
         assert_eq!(sink.0, b"two\nlines\n");
     }
 }

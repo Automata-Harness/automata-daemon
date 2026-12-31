@@ -798,7 +798,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
-    fn temp(label: &str) -> PathBuf {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn temp(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let dir = PathBuf::from("/tmp/opencode").join(format!(
             "automata-attachments-{label}-{}-{}",
             std::process::id(),
@@ -806,17 +808,22 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |t| t.as_nanos())
         ));
-        fs::create_dir_all(&dir).expect("temp");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[test]
-    fn put_get_deduplicates_and_sniffs_png() {
-        let dir = temp("png");
-        let store = AttachmentStore::open(attachments_dir(&dir, "sess")).expect("open");
+    fn put_get_deduplicates_and_sniffs_png() -> TestResult {
+        let dir = temp("png")?;
+        let store = AttachmentStore::open(attachments_dir(&dir, "sess"))
+            .map_err(|error| format!("open: {error}"))?;
         let png = b"\x89PNG\r\n\x1a\nsample";
-        let first = store.put(png, "../secret/shot.png", 10).expect("put");
-        let second = store.put(png, "another.png", 20).expect("put duplicate");
+        let first = store
+            .put(png, "../secret/shot.png", 10)
+            .map_err(|error| format!("put: {error}"))?;
+        let second = store
+            .put(png, "another.png", 20)
+            .map_err(|error| format!("put duplicate: {error}"))?;
         assert_eq!(first.id, second.id);
         assert_eq!(first.name, "shot.png");
         assert_eq!(first.kind, AttachmentKind::Image);
@@ -824,50 +831,72 @@ mod tests {
         let blob = store.root().join(format!("{}.blob", first.id));
         assert_eq!(
             fs::metadata(&blob)
-                .expect("blob metadata")
+                .map_err(|error| format!("blob metadata: {error}"))?
                 .permissions()
                 .mode()
                 & 0o777,
             0o444
         );
-        assert_eq!(store.get(&first.id).expect("get"), png);
-        assert_eq!(store.metadata(&first.id).expect("meta").name, "shot.png");
-        fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(
+            store
+                .get(&first.id)
+                .map_err(|error| format!("get: {error}"))?,
+            png
+        );
+        assert_eq!(
+            store
+                .metadata(&first.id)
+                .map_err(|error| format!("meta: {error}"))?
+                .name,
+            "shot.png"
+        );
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn base64_round_trips_and_rejects_bad_input() {
+    fn base64_round_trips_and_rejects_bad_input() -> TestResult {
         let data = b"\x00\x01attachment bytes\xff";
         let encoded = super::base64_encode(data);
-        assert_eq!(super::base64_decode(&encoded).expect("decode"), data);
+        assert_eq!(
+            super::base64_decode(&encoded).map_err(|error| format!("decode: {error}"))?,
+            data
+        );
         assert!(super::base64_decode("not-base64").is_err());
+        Ok(())
     }
 
     #[test]
-    fn rejects_oversize_and_detects_tampered_bytes() {
-        let dir = temp("limits");
-        let store = AttachmentStore::open(dir.clone()).expect("open");
+    fn rejects_oversize_and_detects_tampered_bytes() -> TestResult {
+        let dir = temp("limits")?;
+        let store = AttachmentStore::open(dir.clone()).map_err(|error| format!("open: {error}"))?;
         let too_big = vec![b'a'; MAX_ATTACHMENT_BYTES + 1];
         assert!(store.put(&too_big, "big.txt", 1).is_err());
-        let record = store.put(b"hello text", "note.txt", 1).expect("put");
+        let record = store
+            .put(b"hello text", "note.txt", 1)
+            .map_err(|error| format!("put: {error}"))?;
         assert_eq!(record.kind, AttachmentKind::Text);
         let blob = dir.join(format!("{}.blob", record.id));
-        let mut permissions = fs::metadata(&blob).expect("blob metadata").permissions();
+        let mut permissions = fs::metadata(&blob)
+            .map_err(|error| format!("blob metadata: {error}"))?
+            .permissions();
         permissions.set_mode(0o644);
-        fs::set_permissions(&blob, permissions).expect("make writable for tamper test");
-        fs::write(&blob, b"tampered").expect("tamper");
+        fs::set_permissions(&blob, permissions)
+            .map_err(|error| format!("make writable for tamper test: {error}"))?;
+        fs::write(&blob, b"tampered").map_err(|error| format!("tamper: {error}"))?;
         assert!(store.get(&record.id).is_err());
         assert!(store.get("../../etc/passwd").is_err());
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn content_sniffing_ignores_forged_names_and_never_rasterises_svg() {
-        let dir = temp("sniff");
-        let store = AttachmentStore::open(dir.clone()).expect("open");
+    fn content_sniffing_ignores_forged_names_and_never_rasterises_svg() -> TestResult {
+        let dir = temp("sniff")?;
+        let store = AttachmentStore::open(dir.clone()).map_err(|error| format!("open: {error}"))?;
         let pdf = store
             .put(b"%PDF-1.7 fake png", "forged.png", 1)
-            .expect("pdf");
+            .map_err(|error| format!("pdf: {error}"))?;
         assert_eq!(pdf.mime, "application/pdf");
         assert_eq!(pdf.kind, AttachmentKind::File);
         let svg = store
@@ -876,22 +905,24 @@ mod tests {
                 "../../x.svg",
                 2,
             )
-            .expect("svg");
+            .map_err(|error| format!("svg: {error}"))?;
         assert_eq!(svg.mime, "text/plain; charset=utf-8");
         assert_eq!(svg.kind, AttachmentKind::Text);
         assert_eq!(svg.name, "x.svg");
         let traversal = store
             .put(b"plain text", "../../../etc/passwd", 3)
-            .expect("traversal");
+            .map_err(|error| format!("traversal: {error}"))?;
         assert_eq!(traversal.name, "passwd");
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn open_cleans_temporary_files_and_put_enforces_session_quotas() {
-        let dir = temp("quotas");
-        fs::write(dir.join("orphan.blob.tmp"), b"partial").expect("temp");
-        let store = AttachmentStore::open(dir.clone()).expect("open");
+    fn open_cleans_temporary_files_and_put_enforces_session_quotas() -> TestResult {
+        let dir = temp("quotas")?;
+        fs::write(dir.join("orphan.blob.tmp"), b"partial")
+            .map_err(|error| format!("temp: {error}"))?;
+        let store = AttachmentStore::open(dir.clone()).map_err(|error| format!("open: {error}"))?;
         assert!(!dir.join("orphan.blob.tmp").exists());
         let huge_id = blake3::hash(b"huge").to_hex().to_string();
         let huge_meta = automata_proto::serde_json::json!({
@@ -903,7 +934,8 @@ mod tests {
             "bytes": MAX_ATTACHMENT_TOTAL_BYTES - 5,
             "created_at_ms": 0,
         });
-        fs::write(dir.join(format!("{huge_id}.json")), huge_meta.to_string()).expect("meta");
+        fs::write(dir.join(format!("{huge_id}.json")), huge_meta.to_string())
+            .map_err(|error| format!("meta: {error}"))?;
         let refused = store.put(b"1234567890", "over.txt", 1);
         assert!(
             refused
@@ -911,18 +943,21 @@ mod tests {
                 .unwrap_or_default()
                 .contains("attachment quota exceeded")
         );
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn sniffs_image_dimensions_and_mp4_duration() {
-        let dir = temp("dimensions");
-        let store = AttachmentStore::open(dir.clone()).expect("open");
+    fn sniffs_image_dimensions_and_mp4_duration() -> TestResult {
+        let dir = temp("dimensions")?;
+        let store = AttachmentStore::open(dir.clone()).map_err(|error| format!("open: {error}"))?;
         let mut png = vec![0u8; 24];
         png[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         png[16..20].copy_from_slice(&800u32.to_be_bytes());
         png[20..24].copy_from_slice(&600u32.to_be_bytes());
-        let png_record = store.put(&png, "image.png", 1).expect("png");
+        let png_record = store
+            .put(&png, "image.png", 1)
+            .map_err(|error| format!("png: {error}"))?;
         assert_eq!(
             (png_record.width, png_record.height),
             (Some(800), Some(600))
@@ -930,7 +965,9 @@ mod tests {
         let mut gif = b"GIF89a".to_vec();
         gif.extend_from_slice(&320u16.to_le_bytes());
         gif.extend_from_slice(&240u16.to_le_bytes());
-        let gif_record = store.put(&gif, "image.gif", 2).expect("gif");
+        let gif_record = store
+            .put(&gif, "image.gif", 2)
+            .map_err(|error| format!("gif: {error}"))?;
         assert_eq!(
             (gif_record.width, gif_record.height),
             (Some(320), Some(240))
@@ -960,31 +997,43 @@ mod tests {
         mp4.extend_from_slice(b"ftyp");
         mp4.extend_from_slice(b"isom");
         mp4.extend_from_slice(&moov);
-        let video = store.put(&mp4, "clip.mp4", 3).expect("mp4");
+        let video = store
+            .put(&mp4, "clip.mp4", 3)
+            .map_err(|error| format!("mp4: {error}"))?;
         assert_eq!(video.kind, AttachmentKind::Video);
         assert_eq!(video.duration_ms, Some(2500));
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn chunked_upload_resumes_and_verifies_digest() {
-        let dir = temp("chunks");
-        let store = AttachmentStore::open(dir.clone()).expect("open");
+    fn chunked_upload_resumes_and_verifies_digest() -> TestResult {
+        let dir = temp("chunks")?;
+        let store = AttachmentStore::open(dir.clone()).map_err(|error| format!("open: {error}"))?;
         assert_eq!(
-            store.upload_begin("upload-1", "photo.png").expect("begin"),
+            store
+                .upload_begin("upload-1", "photo.png")
+                .map_err(|error| format!("begin: {error}"))?,
             0
         );
-        assert_eq!(store.upload_chunk("upload-1", 0, b"abc").expect("chunk"), 3);
+        assert_eq!(
+            store
+                .upload_chunk("upload-1", 0, b"abc")
+                .map_err(|error| format!("chunk: {error}"))?,
+            3
+        );
         assert_eq!(
             store
                 .upload_begin("upload-1", "ignored.png")
-                .expect("resume"),
+                .map_err(|error| format!("resume: {error}"))?,
             3,
             "reopening reports the staged offset"
         );
         assert!(store.upload_chunk("upload-1", 0, b"x").is_err());
         assert_eq!(
-            store.upload_chunk("upload-1", 3, b"def").expect("chunk2"),
+            store
+                .upload_chunk("upload-1", 3, b"def")
+                .map_err(|error| format!("chunk2: {error}"))?,
             6
         );
         let expected = blake3::hash(b"abcdef").to_hex().to_string();
@@ -995,32 +1044,53 @@ mod tests {
         );
         let record = store
             .upload_commit("upload-1", Some(&expected), 2)
-            .expect("commit");
+            .map_err(|error| format!("commit: {error}"))?;
         assert_eq!(record.id, expected);
-        assert_eq!(store.get(&record.id).expect("get"), b"abcdef");
+        assert_eq!(
+            store
+                .get(&record.id)
+                .map_err(|error| format!("get: {error}"))?,
+            b"abcdef"
+        );
         assert!(store.upload_chunk("upload-1", 6, b"g").is_err());
         assert!(store.upload_begin("../escape", "x").is_err());
-        store.upload_begin("upload-2", "a.txt").expect("begin2");
-        store.upload_chunk("upload-2", 0, b"drop").expect("chunk");
-        store.upload_abort("upload-2").expect("abort");
+        store
+            .upload_begin("upload-2", "a.txt")
+            .map_err(|error| format!("begin2: {error}"))?;
+        store
+            .upload_chunk("upload-2", 0, b"drop")
+            .map_err(|error| format!("chunk: {error}"))?;
+        store
+            .upload_abort("upload-2")
+            .map_err(|error| format!("abort: {error}"))?;
         assert!(store.upload_chunk("upload-2", 4, b"x").is_err());
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 
     #[test]
-    fn garbage_collect_removes_unreferenced_blobs_and_upload_staging() {
-        let dir = temp("gc");
-        let store = AttachmentStore::open(dir.clone()).expect("open");
-        let keep = store.put(b"keep me", "keep.txt", 1).expect("keep");
-        let drop = store.put(b"drop me", "drop.txt", 2).expect("drop");
-        store.upload_begin("old-upload", "x.bin").expect("begin");
+    fn garbage_collect_removes_unreferenced_blobs_and_upload_staging() -> TestResult {
+        let dir = temp("gc")?;
+        let store = AttachmentStore::open(dir.clone()).map_err(|error| format!("open: {error}"))?;
+        let keep = store
+            .put(b"keep me", "keep.txt", 1)
+            .map_err(|error| format!("keep: {error}"))?;
+        let drop = store
+            .put(b"drop me", "drop.txt", 2)
+            .map_err(|error| format!("drop: {error}"))?;
+        store
+            .upload_begin("old-upload", "x.bin")
+            .map_err(|error| format!("begin: {error}"))?;
         let mut referenced = std::collections::BTreeSet::new();
         referenced.insert(keep.id.clone());
-        let removed = store.garbage_collect(&referenced).expect("gc");
+        let removed = store
+            .garbage_collect(&referenced)
+            .map_err(|error| format!("gc: {error}"))?;
         assert_eq!(removed, vec![drop.id.clone()]);
         assert!(store.get(&keep.id).is_ok());
         assert!(store.get(&drop.id).is_err());
         assert!(!dir.join(".upload-old-upload.part").exists());
-        fs::remove_dir_all(&dir).expect("cleanup");
+        fs::remove_dir_all(&dir).map_err(|error| format!("cleanup: {error}"))?;
+        Ok(())
     }
 }
