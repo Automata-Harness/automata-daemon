@@ -38,12 +38,12 @@ files are ignored and never committed.
 
 ## What is inside
 
-| Crate | Binary or target | Purpose | Distribution |
-| --- | --- | --- | --- |
-| `automata-cli` | `automata` | Command-line client over the daemon protocol | crates.io release set |
-| `automata-daemon` | `automatad` | Workspace daemon: one writer, one event log | Experimental, not published |
-| `automata-web` | `automata-web` | Loopback Rust web backend | Experimental, not published |
-| `automata-ui-web` | WASM module | Rust/WASM web frontend | Experimental, not published |
+| Crate             | Binary or target | Purpose                                      | Distribution                |
+| ----------------- | ---------------- | -------------------------------------------- | --------------------------- |
+| `automata-cli`    | `automata`       | Command-line client over the daemon protocol | crates.io release set       |
+| `automata-daemon` | `automatad`      | Workspace daemon: one writer, one event log  | Experimental, not published |
+| `automata-web`    | `automata-web`   | Loopback Rust web backend                    | Experimental, not published |
+| `automata-ui-web` | WASM module      | Rust/WASM web frontend                       | Experimental, not published |
 
 ## Usage
 
