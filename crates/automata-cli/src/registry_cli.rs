@@ -125,8 +125,8 @@ fn change_json(change: &RegistryChange) -> serde_json::Value {
     })
 }
 
-fn render_change(change: &RegistryChange, as_json: bool) -> String {
-    if as_json {
+fn render_change(change: &RegistryChange, format: output::OutputFormat) -> String {
+    if format == output::OutputFormat::Json {
         serde_json::to_string_pretty(&change_json(change)).unwrap_or_default()
     } else if change.preview {
         format!(
@@ -230,7 +230,14 @@ pub fn main(args: &[String]) -> ExitCode {
         };
     match result {
         Ok(change) => {
-            output::out(&render_change(&change, parsed.json));
+            output::out(&render_change(
+                &change,
+                if parsed.json {
+                    output::OutputFormat::Json
+                } else {
+                    output::OutputFormat::Text
+                },
+            ));
             ExitCode::SUCCESS
         }
         Err(error) => refusal(&error),

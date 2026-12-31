@@ -9,36 +9,75 @@ pub const TERMINAL_SNAPSHOT_SCHEMA: &str = "automata.terminal-snapshot.v1";
 pub const TERMINAL_DELTA_SCHEMA: &str = "automata.terminal-delta.v1";
 pub const MAX_TERMINAL_TEXT: usize = 16_384;
 
+/// Whether a terminal projection is a read-only observer view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalAccess {
+    ReadOnly,
+    Writable,
+}
+
+impl TerminalAccess {
+    /// Whether the projection marks terminals and events read-only.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+impl From<bool> for TerminalAccess {
+    fn from(read_only: bool) -> Self {
+        if read_only {
+            Self::ReadOnly
+        } else {
+            Self::Writable
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeltasMode {
+    Include,
+    Omit,
+}
+
+impl DeltasMode {
+    const fn includes(self) -> bool {
+        matches!(self, Self::Include)
+    }
+}
+
 /// Remove ANSI escape sequences and control characters from display text.
 #[must_use]
-#[allow(clippy::while_let_on_iterator)]
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
         if ch == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
+            if i < chars.len() && chars[i] == '[' {
+                i += 1;
+                while i < chars.len() {
+                    let next = chars[i];
+                    i += 1;
+                    if ('@'..='~').contains(&next) {
+                        break;
                     }
                 }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
+            } else if i < chars.len() && chars[i] == ']' {
+                i += 1;
+                while i < chars.len() {
+                    let next = chars[i];
+                    i += 1;
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' && i < chars.len() && chars[i] == '\\' {
+                        i += 1;
+                        break;
                     }
                 }
-                _ => {}
             }
             continue;
         }
@@ -73,24 +112,30 @@ pub fn sanitize_text(input: &str, max_chars: usize) -> String {
 
 /// Reduce markdown links/images to their visible label and cap the result.
 #[must_use]
-#[allow(clippy::while_let_on_iterator)]
 pub fn sanitize_markdown(input: &str, max_chars: usize) -> String {
     let stripped = strip_ansi(input);
     let mut out = String::with_capacity(stripped.len());
-    let mut chars = stripped.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '!' && chars.peek() == Some(&'[') {
-            chars.next();
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
+        if ch == '!' && chars.get(i) == Some(&'[') {
+            i += 1;
             let mut label = String::new();
-            while let Some(next) = chars.next() {
+            while i < chars.len() {
+                let next = chars[i];
+                i += 1;
                 if next == ']' {
                     break;
                 }
                 label.push(next);
             }
-            if chars.peek() == Some(&'(') {
-                chars.next();
-                for next in chars.by_ref() {
+            if chars.get(i) == Some(&'(') {
+                i += 1;
+                while i < chars.len() {
+                    let next = chars[i];
+                    i += 1;
                     if next == ')' {
                         break;
                     }
@@ -99,19 +144,22 @@ pub fn sanitize_markdown(input: &str, max_chars: usize) -> String {
             out.push_str(&label);
         } else if ch == '[' {
             let mut label = String::new();
-            let mut lookahead = chars.clone();
+            let mut j = i;
             let mut closed = false;
-            while let Some(next) = lookahead.next() {
+            while j < chars.len() {
+                let next = chars[j];
+                j += 1;
                 if next == ']' {
                     closed = true;
                     break;
                 }
                 label.push(next);
             }
-            if closed && lookahead.peek() == Some(&'(') {
-                chars = lookahead;
-                chars.next();
-                for next in chars.by_ref() {
+            if closed && chars.get(j) == Some(&'(') {
+                i = j + 1;
+                while i < chars.len() {
+                    let next = chars[i];
+                    i += 1;
                     if next == ')' {
                         break;
                     }
@@ -223,14 +271,104 @@ fn semantic_cells(cell: &Value) -> Vec<Value> {
     out
 }
 
+fn cell_output(block: &Value) -> String {
+    let mut output = String::new();
+    if let Some(stdout) = block.get("stdout").and_then(Value::as_str) {
+        output.push_str(stdout);
+    }
+    for field in ["result", "traceback"] {
+        if let Some(text) = block.get(field).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(text);
+        }
+    }
+    output
+}
+
+fn cell_semantics(block: &Value) -> (Vec<String>, Vec<Value>) {
+    let semantics = semantic_cells(block);
+    let names = semantics
+        .iter()
+        .map(|semantic| {
+            semantic
+                .get("cell")
+                .and_then(Value::as_str)
+                .unwrap_or("semantic")
+                .to_owned()
+        })
+        .collect();
+    (names, semantics)
+}
+
+fn cell_unknown_events(block: &Value) -> Vec<(String, Value)> {
+    block
+        .get("unknown_events")
+        .and_then(Value::as_array)
+        .map_or_default(|extras| {
+            extras
+                .iter()
+                .map(|extra| {
+                    (
+                        extra
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown_event")
+                            .to_owned(),
+                        extra.get("payload").cloned().unwrap_or(Value::Null),
+                    )
+                })
+                .collect()
+        })
+}
+
+fn cell_run_started_event(
+    block: &Value,
+    run_id: &str,
+    terminal_id: &str,
+    number: u64,
+    state: &str,
+) -> Value {
+    json!({
+        "run_id": run_id,
+        "kind": "run_boundary",
+        "text": block.get("code").and_then(Value::as_str).unwrap_or(""),
+        "state": state,
+        "terminal_id": terminal_id,
+        "cell_index": number,
+        "rerun_of": block.get("rerun_of").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn cell_run_finished_event(
+    block: &Value,
+    run_id: &str,
+    terminal_id: &str,
+    number: u64,
+    state: &str,
+    semantic_names: &[String],
+) -> Value {
+    json!({
+        "run_id": run_id,
+        "run_state": state,
+        "exception": block.get("traceback").cloned().unwrap_or(Value::Null),
+        "semantic_events": semantic_names,
+        "terminal_id": terminal_id,
+        "cell_index": number,
+    })
+}
+
 fn terminal_event(
     seq: u64,
     chat_session_id: &str,
     terminal_id: &str,
     run_id: Option<&str>,
     kind: &str,
-    payload: Value,
-    read_only: bool,
+    payload: &Value,
+    access: TerminalAccess,
 ) -> Value {
     let cursor = format!("c0:{seq}");
     json!({
@@ -242,7 +380,7 @@ fn terminal_event(
         "run_id": run_id,
         "kind": kind,
         "cursor": cursor,
-        "read_only": read_only,
+        "read_only": access.is_read_only(),
         "payload": payload,
     })
 }
@@ -253,7 +391,7 @@ struct TerminalBuilder {
     kind: String,
     purpose: String,
     state: String,
-    read_only: bool,
+    access: TerminalAccess,
     seq: u64,
     runs: Vec<Value>,
     events: Vec<Value>,
@@ -261,14 +399,14 @@ struct TerminalBuilder {
 }
 
 impl TerminalBuilder {
-    fn new(chat_session_id: &str, id: &str, read_only: bool) -> Self {
+    fn new(chat_session_id: &str, id: &str, access: TerminalAccess) -> Self {
         Self {
             id: id.to_owned(),
             chat_session_id: chat_session_id.to_owned(),
             kind: String::from("python"),
             purpose: format!("python terminal {id}"),
             state: String::from("idle"),
-            read_only,
+            access,
             seq: 0,
             runs: Vec::new(),
             events: Vec::new(),
@@ -293,7 +431,7 @@ impl TerminalBuilder {
         }
     }
 
-    fn push_event(&mut self, run_id: Option<&str>, kind: &str, payload: Value) -> String {
+    fn push_event(&mut self, run_id: Option<&str>, kind: &str, payload: &Value) -> String {
         self.seq += 1;
         let event = terminal_event(
             self.seq,
@@ -302,7 +440,7 @@ impl TerminalBuilder {
             run_id,
             kind,
             payload,
-            self.read_only,
+            self.access,
         );
         let cursor = event
             .get("cursor")
@@ -326,7 +464,7 @@ impl TerminalBuilder {
             "kind": self.kind,
             "state": self.state,
             "owner_chat_session_id": self.chat_session_id,
-            "read_only": self.read_only,
+            "read_only": self.access.is_read_only(),
             "purpose": self.purpose,
             "created_at_ms": 0,
             "cursor": cursor,
@@ -345,10 +483,16 @@ impl TerminalBuilder {
 pub fn project_terminals(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) -> (Vec<Value>, Vec<Value>) {
-    project_terminals_inner(transcript, chat_session_id, read_only, revision, true)
+    project_terminals_inner(
+        transcript,
+        chat_session_id,
+        access,
+        revision,
+        DeltasMode::Include,
+    )
 }
 
 /// Project only the terminal view rows, skipping the legacy delta envelope.
@@ -359,10 +503,17 @@ pub fn project_terminals(
 pub fn project_terminals_light(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) -> Vec<Value> {
-    project_terminals_inner(transcript, chat_session_id, read_only, revision, false).0
+    project_terminals_inner(
+        transcript,
+        chat_session_id,
+        access,
+        revision,
+        DeltasMode::Omit,
+    )
+    .0
 }
 
 /// Maximum events kept per terminal in the lean TUI snapshot.
@@ -455,6 +606,159 @@ pub fn trim_terminals_for_lean(terminals: Vec<Value>) -> Vec<Value> {
 /// for the sequence numbers and builds JSON events for the retained tail.
 pub const LEAN_TERMINAL_TAIL_CELLS: usize = 72;
 
+struct LeanTerminal {
+    chat_session_id: String,
+    id: String,
+    kind: String,
+    purpose: String,
+    state: String,
+    access: TerminalAccess,
+    seq: u64,
+    events: Vec<Value>,
+    tools_executed: Vec<String>,
+}
+impl LeanTerminal {
+    fn new(chat_session_id: &str, id: &str, access: TerminalAccess) -> Self {
+        Self {
+            chat_session_id: chat_session_id.to_owned(),
+            id: id.to_owned(),
+            kind: String::from("python"),
+            purpose: format!("python terminal {id}"),
+            state: String::from("idle"),
+            access,
+            seq: 0,
+            events: Vec::new(),
+            tools_executed: Vec::new(),
+        }
+    }
+
+    fn record_tools(&mut self, block: &Value) {
+        let Some(items) = block.get("tools_executed").and_then(Value::as_array) else {
+            return;
+        };
+        for item in items {
+            let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if self.tools_executed.len() >= 64 {
+                break;
+            }
+            if !self.tools_executed.iter().any(|existing| existing == name) {
+                self.tools_executed.push(name.to_owned());
+            }
+        }
+    }
+
+    fn push_event(&mut self, run_id: &str, kind: &str, payload: &Value) {
+        self.seq += 1;
+        self.events.push(terminal_event(
+            self.seq,
+            &self.chat_session_id,
+            &self.id,
+            Some(run_id),
+            kind,
+            payload,
+            self.access,
+        ));
+    }
+
+    /// Whether one cell would contribute more than one event. Skipped
+    /// leading cells still count their events toward `seq`.
+    fn event_count(block: &Value) -> u64 {
+        let mut count = 2u64;
+        let output_nonempty = block
+            .get("stdout")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+            || block
+                .get("result")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+            || block
+                .get("traceback")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty());
+        if output_nonempty {
+            count += 1;
+        }
+        count += semantic_cells(block).len() as u64;
+        count += block
+            .get("unknown_events")
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len() as u64);
+        count
+    }
+
+    fn apply_cell_events(&mut self, block: &Value, index: usize) {
+        let terminal_id = block
+            .get("terminal_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("main")
+            .to_owned();
+        let number = block
+            .get("n")
+            .and_then(Value::as_u64)
+            .unwrap_or(index as u64);
+        let run_id = block.get("run_id").and_then(Value::as_str).map_or_else(
+            || format!("{terminal_id}-run-{}", number + 1),
+            str::to_owned,
+        );
+        let state = run_state(block);
+        self.push_event(
+            &run_id,
+            "run_started",
+            &cell_run_started_event(block, &run_id, &terminal_id, number, state),
+        );
+        let output = cell_output(block);
+        if !output.is_empty() {
+            self.push_event(
+                &run_id,
+                "output_delta",
+                &json!({"text": output, "stream": "stdout"}),
+            );
+        }
+        let (semantic_names, semantics) = cell_semantics(block);
+        for semantic in &semantics {
+            self.push_event(&run_id, "semantic_cell", semantic);
+        }
+        for (extra_kind, extra_payload) in cell_unknown_events(block) {
+            self.push_event(&run_id, &extra_kind, &extra_payload);
+        }
+        self.push_event(
+            &run_id,
+            "run_finished",
+            &cell_run_finished_event(block, &run_id, &terminal_id, number, state, &semantic_names),
+        );
+    }
+
+    fn finish(self) -> Value {
+        let cursor = if self.seq == 0 {
+            String::from("c0")
+        } else {
+            format!("c0:{}", self.seq)
+        };
+        json!({
+            "schema": "automata.terminal.v1",
+            "id": self.id,
+            "chat_session_id": self.chat_session_id,
+            "kind": self.kind,
+            "state": self.state,
+            "owner_chat_session_id": self.chat_session_id,
+            "read_only": self.access.is_read_only(),
+            "purpose": self.purpose,
+            "created_at_ms": 0,
+            "cursor": cursor,
+            "unread": 0,
+            "active_run_id": Value::Null,
+            "program": Value::Null,
+            "events": self.events,
+            "runs": [],
+            "tools_executed": self.tools_executed,
+        })
+    }
+}
+
 /// Project bounded terminal rows for the lean TUI snapshot.
 ///
 /// Walks the transcript once: leading cells (beyond the retained tail) only
@@ -467,217 +771,14 @@ pub const LEAN_TERMINAL_TAIL_CELLS: usize = 72;
 pub fn project_terminals_lean(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) -> Vec<Value> {
-    struct LeanTerminal {
-        chat_session_id: String,
-        id: String,
-        kind: String,
-        purpose: String,
-        state: String,
-        read_only: bool,
-        seq: u64,
-        events: Vec<Value>,
-        tools_executed: Vec<String>,
-    }
-    impl LeanTerminal {
-        fn new(chat_session_id: &str, id: &str, read_only: bool) -> Self {
-            Self {
-                chat_session_id: chat_session_id.to_owned(),
-                id: id.to_owned(),
-                kind: String::from("python"),
-                purpose: format!("python terminal {id}"),
-                state: String::from("idle"),
-                read_only,
-                seq: 0,
-                events: Vec::new(),
-                tools_executed: Vec::new(),
-            }
-        }
-
-        fn record_tools(&mut self, block: &Value) {
-            let Some(items) = block.get("tools_executed").and_then(Value::as_array) else {
-                return;
-            };
-            for item in items {
-                let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty())
-                else {
-                    continue;
-                };
-                if self.tools_executed.len() >= 64 {
-                    break;
-                }
-                if !self.tools_executed.iter().any(|existing| existing == name) {
-                    self.tools_executed.push(name.to_owned());
-                }
-            }
-        }
-
-        fn push_event(&mut self, run_id: &str, kind: &str, payload: Value) {
-            self.seq += 1;
-            self.events.push(terminal_event(
-                self.seq,
-                &self.chat_session_id,
-                &self.id,
-                Some(run_id),
-                kind,
-                payload,
-                self.read_only,
-            ));
-        }
-
-        /// Whether one cell would contribute more than one event. Skipped
-        /// leading cells still count their events toward `seq`.
-        fn event_count(block: &Value) -> u64 {
-            let mut count = 2u64;
-            let output_nonempty = block
-                .get("stdout")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty())
-                || block
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.is_empty())
-                || block
-                    .get("traceback")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.is_empty());
-            if output_nonempty {
-                count += 1;
-            }
-            count += semantic_cells(block).len() as u64;
-            count += block
-                .get("unknown_events")
-                .and_then(Value::as_array)
-                .map_or(0, |items| items.len() as u64);
-            count
-        }
-
-        fn apply_cell_events(&mut self, block: &Value, index: usize) {
-            let terminal_id = block
-                .get("terminal_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .unwrap_or("main")
-                .to_owned();
-            let number = block
-                .get("n")
-                .and_then(Value::as_u64)
-                .unwrap_or(index as u64);
-            let run_id = block
-                .get("run_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{terminal_id}-run-{}", number + 1));
-            let state = run_state(block);
-            let code = block.get("code").and_then(Value::as_str).unwrap_or("");
-            self.push_event(
-                &run_id,
-                "run_started",
-                json!({
-                    "run_id": run_id,
-                    "kind": "run_boundary",
-                    "text": code,
-                    "state": state,
-                    "terminal_id": terminal_id,
-                    "cell_index": number,
-                    "rerun_of": block.get("rerun_of").cloned().unwrap_or(Value::Null),
-                }),
-            );
-            let mut output = String::new();
-            if let Some(stdout) = block.get("stdout").and_then(Value::as_str) {
-                output.push_str(stdout);
-            }
-            if let Some(result) = block.get("result").and_then(Value::as_str)
-                && !result.is_empty()
-            {
-                if !output.is_empty() && !output.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push_str(result);
-            }
-            if let Some(traceback) = block.get("traceback").and_then(Value::as_str)
-                && !traceback.is_empty()
-            {
-                if !output.is_empty() && !output.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push_str(traceback);
-            }
-            if !output.is_empty() {
-                self.push_event(
-                    &run_id,
-                    "output_delta",
-                    json!({"text": output, "stream": "stdout"}),
-                );
-            }
-            let semantics = semantic_cells(block);
-            let mut semantic_names = Vec::new();
-            for semantic in &semantics {
-                let cell = semantic
-                    .get("cell")
-                    .and_then(Value::as_str)
-                    .unwrap_or("semantic");
-                semantic_names.push(cell.to_owned());
-                self.push_event(&run_id, "semantic_cell", semantic.clone());
-            }
-            if let Some(extras) = block.get("unknown_events").and_then(Value::as_array) {
-                for extra in extras {
-                    let extra_kind = extra
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown_event");
-                    let extra_payload = extra.get("payload").cloned().unwrap_or(Value::Null);
-                    self.push_event(&run_id, extra_kind, extra_payload);
-                }
-            }
-            self.push_event(
-                &run_id,
-                "run_finished",
-                json!({
-                    "run_id": run_id,
-                    "run_state": state,
-                    "exception": block.get("traceback").cloned().unwrap_or(Value::Null),
-                    "semantic_events": semantic_names,
-                    "terminal_id": terminal_id,
-                    "cell_index": number,
-                }),
-            );
-        }
-
-        fn finish(self) -> Value {
-            let cursor = if self.seq == 0 {
-                String::from("c0")
-            } else {
-                format!("c0:{}", self.seq)
-            };
-            json!({
-                "schema": "automata.terminal.v1",
-                "id": self.id,
-                "chat_session_id": self.chat_session_id,
-                "kind": self.kind,
-                "state": self.state,
-                "owner_chat_session_id": self.chat_session_id,
-                "read_only": self.read_only,
-                "purpose": self.purpose,
-                "created_at_ms": 0,
-                "cursor": cursor,
-                "unread": 0,
-                "active_run_id": Value::Null,
-                "program": Value::Null,
-                "events": self.events,
-                "runs": [],
-                "tools_executed": self.tools_executed,
-            })
-        }
-    }
-
     let _ = revision;
     let mut builders: BTreeMap<String, LeanTerminal> = BTreeMap::new();
     builders.insert(
         String::from("main"),
-        LeanTerminal::new(chat_session_id, "main", read_only),
+        LeanTerminal::new(chat_session_id, "main", access),
     );
     // The tail bound is per terminal: a terminal used only early in the
     // session still keeps its own bounded event history, matching what the
@@ -719,12 +820,12 @@ pub fn project_terminals_lean(
         };
         let builder = builders
             .entry(terminal_id.clone())
-            .or_insert_with(|| LeanTerminal::new(chat_session_id, &terminal_id, read_only));
+            .or_insert_with(|| LeanTerminal::new(chat_session_id, &terminal_id, access));
         if let Some(purpose) = block.get("purpose").and_then(Value::as_str) {
-            builder.purpose = purpose.to_owned();
+            purpose.clone_into(&mut builder.purpose);
         }
         if let Some(kind) = block.get("terminal_kind").and_then(Value::as_str) {
-            builder.kind = kind.to_owned();
+            kind.clone_into(&mut builder.kind);
         }
         builder.record_tools(block);
         let state = run_state(block);
@@ -744,18 +845,50 @@ pub fn project_terminals_lean(
         .collect()
 }
 
+fn finish_terminal_projection(
+    builders: BTreeMap<String, TerminalBuilder>,
+    deltas_mode: DeltasMode,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut terminals = Vec::new();
+    let mut deltas = Vec::new();
+    let mut sequence = 0u64;
+    for builder in builders.into_values() {
+        let terminal = builder.finish();
+        if deltas_mode.includes()
+            && let Some(events) = terminal.get("events").and_then(Value::as_array)
+        {
+            for event in events {
+                sequence += 1;
+                let terminal_id = event
+                    .get("terminal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main");
+                deltas.push(json!({
+                    "schema": TERMINAL_DELTA_SCHEMA,
+                    "seq": sequence,
+                    "terminal_id": terminal_id,
+                    "cursor": event.get("cursor").cloned().unwrap_or(Value::Null),
+                    "event": event,
+                }));
+            }
+        }
+        terminals.push(terminal);
+    }
+    (terminals, deltas)
+}
+
 fn project_terminals_inner(
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
-    include_deltas: bool,
+    deltas_mode: DeltasMode,
 ) -> (Vec<Value>, Vec<Value>) {
     let _ = revision;
     let mut builders: BTreeMap<String, TerminalBuilder> = BTreeMap::new();
     builders.insert(
         String::from("main"),
-        TerminalBuilder::new(chat_session_id, "main", read_only),
+        TerminalBuilder::new(chat_session_id, "main", access),
     );
     for (index, block) in transcript.iter().enumerate() {
         if block.get("type").and_then(Value::as_str) != Some("cell") {
@@ -769,99 +902,49 @@ fn project_terminals_inner(
             .to_owned();
         let builder = builders
             .entry(terminal_id.clone())
-            .or_insert_with(|| TerminalBuilder::new(chat_session_id, &terminal_id, read_only));
+            .or_insert_with(|| TerminalBuilder::new(chat_session_id, &terminal_id, access));
         if let Some(purpose) = block.get("purpose").and_then(Value::as_str) {
-            builder.purpose = purpose.to_owned();
+            purpose.clone_into(&mut builder.purpose);
         }
         if let Some(kind) = block.get("terminal_kind").and_then(Value::as_str) {
-            builder.kind = kind.to_owned();
+            kind.clone_into(&mut builder.kind);
         }
         builder.record_tools(block);
         let number = block
             .get("n")
             .and_then(Value::as_u64)
             .unwrap_or(index as u64);
-        let run_id = block
-            .get("run_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{terminal_id}-run-{}", number + 1));
+        let run_id = block.get("run_id").and_then(Value::as_str).map_or_else(
+            || format!("{terminal_id}-run-{}", number + 1),
+            str::to_owned,
+        );
         let state = run_state(block);
         builder.state = terminal_state(block, state);
-        let code = block.get("code").and_then(Value::as_str).unwrap_or("");
-        let start_cursor = builder.push_event(
+        let _ = builder.push_event(
             Some(&run_id),
             "run_started",
-            json!({
-                "run_id": run_id,
-                "kind": "run_boundary",
-                "text": code,
-                "state": state,
-                "terminal_id": terminal_id,
-                "cell_index": number,
-                "rerun_of": block.get("rerun_of").cloned().unwrap_or(Value::Null),
-            }),
+            &cell_run_started_event(block, &run_id, &terminal_id, number, state),
         );
-        let mut output = String::new();
-        if let Some(stdout) = block.get("stdout").and_then(Value::as_str) {
-            output.push_str(stdout);
-        }
-        if let Some(result) = block.get("result").and_then(Value::as_str)
-            && !result.is_empty()
-        {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(result);
-        }
-        if let Some(traceback) = block.get("traceback").and_then(Value::as_str)
-            && !traceback.is_empty()
-        {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(traceback);
-        }
+        let output = cell_output(block);
         if !output.is_empty() {
             builder.push_event(
                 Some(&run_id),
                 "output_delta",
-                json!({"text": output, "stream": "stdout"}),
+                &json!({"text": &output, "stream": "stdout"}),
             );
         }
-        let semantics = semantic_cells(block);
-        let mut semantic_names = Vec::new();
+        let (semantic_names, semantics) = cell_semantics(block);
         for semantic in &semantics {
-            let cell = semantic
-                .get("cell")
-                .and_then(Value::as_str)
-                .unwrap_or("semantic");
-            semantic_names.push(cell.to_owned());
-            builder.push_event(Some(&run_id), "semantic_cell", semantic.clone());
+            builder.push_event(Some(&run_id), "semantic_cell", semantic);
         }
-        if let Some(extras) = block.get("unknown_events").and_then(Value::as_array) {
-            for extra in extras {
-                let extra_kind = extra
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown_event");
-                let extra_payload = extra.get("payload").cloned().unwrap_or(Value::Null);
-                builder.push_event(Some(&run_id), extra_kind, extra_payload);
-            }
+        for (extra_kind, extra_payload) in cell_unknown_events(block) {
+            builder.push_event(Some(&run_id), &extra_kind, &extra_payload);
         }
         let finish_cursor = builder.push_event(
             Some(&run_id),
             "run_finished",
-            json!({
-                "run_id": run_id,
-                "run_state": state,
-                "exception": block.get("traceback").cloned().unwrap_or(Value::Null),
-                "semantic_events": semantic_names,
-                "terminal_id": terminal_id,
-                "cell_index": number,
-            }),
+            &cell_run_finished_event(block, &run_id, &terminal_id, number, state, &semantic_names),
         );
-        let _ = start_cursor;
         builder.runs.push(json!({
             "schema": "automata.terminal-run.v1",
             "run_id": run_id,
@@ -886,30 +969,7 @@ fn project_terminals_inner(
             builder.state = String::from("running");
         }
     }
-    let mut terminals = Vec::new();
-    let mut deltas = Vec::new();
-    let mut sequence = 0u64;
-    for builder in builders.into_values() {
-        let terminal = builder.finish();
-        if include_deltas && let Some(events) = terminal.get("events").and_then(Value::as_array) {
-            for event in events {
-                sequence += 1;
-                let terminal_id = event
-                    .get("terminal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("main");
-                deltas.push(json!({
-                    "schema": TERMINAL_DELTA_SCHEMA,
-                    "seq": sequence,
-                    "terminal_id": terminal_id,
-                    "cursor": event.get("cursor").cloned().unwrap_or(Value::Null),
-                    "event": event,
-                }));
-            }
-        }
-        terminals.push(terminal);
-    }
-    (terminals, deltas)
+    finish_terminal_projection(builders, deltas_mode)
 }
 
 /// Build the canonical terminal snapshot envelope for one session view.
@@ -917,7 +977,7 @@ fn project_terminals_inner(
 pub fn terminal_snapshot(
     chat_session_id: &str,
     caller_chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     generated_at_ms: u64,
     terminals: &[Value],
     deltas: &[Value],
@@ -932,7 +992,7 @@ pub fn terminal_snapshot(
         "chat_session_id": chat_session_id,
         "caller_chat_session_id": caller_chat_session_id,
         "generated_at_ms": generated_at_ms,
-        "read_only": read_only,
+        "read_only": access.is_read_only(),
         "generated_from": "registry",
         "sequence": sequence,
         "terminals": terminals,
@@ -948,16 +1008,16 @@ pub fn attach_terminal_projection(
     snapshot: &mut Value,
     transcript: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) {
-    let (terminals, deltas) = project_terminals(transcript, chat_session_id, read_only, revision);
+    let (terminals, deltas) = project_terminals(transcript, chat_session_id, access, revision);
     attach_terminal_values(
         snapshot,
-        terminals,
-        deltas,
+        &terminals,
+        &deltas,
         chat_session_id,
-        read_only,
+        access,
         revision,
     );
 }
@@ -968,24 +1028,24 @@ pub fn attach_terminal_projection(
 /// cloning the transcript solely to hand it to `attach_terminal_projection`.
 pub fn attach_terminal_values(
     snapshot: &mut Value,
-    terminals: Vec<Value>,
-    deltas: Vec<Value>,
+    terminals: &[Value],
+    deltas: &[Value],
     chat_session_id: &str,
-    read_only: bool,
+    access: TerminalAccess,
     revision: u64,
 ) {
     let envelope = terminal_snapshot(
         chat_session_id,
         chat_session_id,
-        read_only,
+        access,
         revision.saturating_mul(1000),
-        &terminals,
-        &deltas,
+        terminals,
+        deltas,
     );
     snapshot["terminals"] = json!(terminals);
     snapshot["terminal_snapshot"] = envelope;
     snapshot["terminal_deltas"] = json!(deltas);
-    snapshot["read_only"] = json!(read_only);
+    snapshot["read_only"] = json!(access.is_read_only());
 }
 
 /// Mark an existing snapshot as an observer read-only projection.

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use automata_plugins::automation::{
     Action, AttemptOutcome, Automation, AutomationContext, AutomationEngine, AutomationExecutor,
-    CatchUpPolicy, current_unix_ms,
+    CatchUpPolicy, Enablement, OccurrenceDecision, current_unix_ms,
 };
 use serde_json::{Value, json};
 
@@ -202,8 +202,12 @@ fn parse_budget(flags: &Flags) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
-fn print_snapshot(snapshot: &Value, json_output: bool, id_filter: Option<&str>) -> u8 {
-    if json_output {
+fn print_snapshot(
+    snapshot: &Value,
+    json_output: output::OutputFormat,
+    id_filter: Option<&str>,
+) -> u8 {
+    if json_output == output::OutputFormat::Json {
         output::out(&format!("{snapshot}\n"));
         return OK;
     }
@@ -275,122 +279,12 @@ fn run_command(args: &[String]) -> u8 {
     };
     let now = parse_now(&flags);
     let budget = parse_budget(&flags);
-    let json_output = flags.bools.contains("--json");
-    let result: Result<Value, automata_plugins::automation::AutomationError> = (|| match verb
-        .as_str()
-    {
-        "list" | "logs" => Ok(engine.snapshot_json(now)),
-        "create" => {
-            let id = flags.positional[0].clone();
-            let trigger_raw = flags
-                .values
-                .get("--trigger")
-                .cloned()
-                .unwrap_or_else(|| String::from("{\"type\":\"manual\"}"));
-            let action_raw = flags.values.get("--action").cloned().unwrap_or_default();
-            let trigger: automata_plugins::automation::Trigger = serde_json::from_str(&trigger_raw)
-                .map_err(|error| {
-                    automata_plugins::automation::AutomationError::Invalid(error.to_string())
-                })?;
-            let action: Action = serde_json::from_str(&action_raw).map_err(|error| {
-                automata_plugins::automation::AutomationError::Invalid(error.to_string())
-            })?;
-            let policy: automata_plugins::automation::AutomationPolicy =
-                match flags.values.get("--policy") {
-                    Some(raw) => serde_json::from_str(raw).map_err(|error| {
-                        automata_plugins::automation::AutomationError::Invalid(error.to_string())
-                    })?,
-                    None => automata_plugins::automation::AutomationPolicy::default(),
-                };
-            let catch_up = match flags.values.get("--catch-up").map(String::as_str) {
-                None | Some("skip") => CatchUpPolicy::Skip,
-                Some("run_once") => CatchUpPolicy::RunOnce,
-                Some("all") => CatchUpPolicy::All,
-                Some(other) => {
-                    return Err(automata_plugins::automation::AutomationError::Invalid(
-                        format!("unknown catch-up `{other}`"),
-                    ));
-                }
-            };
-            let enabled = flags
-                .values
-                .get("--enabled")
-                .is_none_or(|value| value != "false");
-            let created_ms = flags
-                .values
-                .get("--created-ms")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(now);
-            let item = Automation {
-                id: id.clone(),
-                name: flags
-                    .values
-                    .get("--name")
-                    .cloned()
-                    .unwrap_or_else(|| id.clone()),
-                description: String::new(),
-                enabled,
-                trigger,
-                conditions: Vec::new(),
-                action,
-                policy,
-                catch_up,
-                created_ms,
-                updated_ms: now,
-            };
-            engine.upsert(item).map(|item| json!({"automation": item}))
-        }
-        "enable" => engine
-            .set_enabled(&flags.positional[0], true)
-            .map(|item| json!({"automation": item})),
-        "disable" => engine
-            .set_enabled(&flags.positional[0], false)
-            .map(|item| json!({"automation": item})),
-        "delete" => engine
-            .remove(&flags.positional[0])
-            .map(|removed| json!({"removed": removed})),
-        "run-now" => engine
-            .run_now(&flags.positional[0], now, &executor, budget)
-            .map(|report| json!({"report": report})),
-        "tick" => engine
-            .tick(now, &executor, budget)
-            .map(|report| json!({"report": report})),
-        "fire-event" => {
-            if flags.positional.len() < 2 {
-                return Err(automata_plugins::automation::AutomationError::Invalid(
-                    String::from("fire-event needs event id and topic"),
-                ));
-            }
-            let payload: Value = match flags.values.get("--payload") {
-                Some(raw) => serde_json::from_str(raw).map_err(|error| {
-                    automata_plugins::automation::AutomationError::Invalid(error.to_string())
-                })?,
-                None => json!({}),
-            };
-            engine
-                .fire_event(
-                    &flags.positional[0],
-                    &flags.positional[1],
-                    payload,
-                    now,
-                    &executor,
-                    budget,
-                )
-                .map(|report| json!({"report": report}))
-        }
-        "approve" => {
-            let occurrence = flags.positional[0].clone();
-            let approve = !flags.bools.contains("--deny");
-            engine
-                .approve_occurrence(&occurrence, approve)
-                .map(|occurrence| json!({"occurrence": occurrence}))
-        }
-        "pause" => engine.pause().map(|()| json!({"paused": true})),
-        "resume" => engine.resume().map(|()| json!({"paused": false})),
-        other => Err(automata_plugins::automation::AutomationError::Invalid(
-            format!("unknown verb `{other}`"),
-        )),
-    })();
+    let json_output = if flags.bools.contains("--json") {
+        output::OutputFormat::Json
+    } else {
+        output::OutputFormat::Text
+    };
+    let result = dispatch_verb(&mut engine, &flags, verb, now, &executor, budget);
     match result {
         Ok(value) => {
             if matches!(verb.as_str(), "list" | "logs") {
@@ -412,6 +306,141 @@ fn run_command(args: &[String]) -> u8 {
     }
 }
 
+fn dispatch_verb(
+    engine: &mut AutomationEngine,
+    flags: &Flags,
+    verb: &str,
+    now: u64,
+    executor: &CliExecutor,
+    budget: Option<u64>,
+) -> Result<Value, automata_plugins::automation::AutomationError> {
+    match verb {
+        "list" | "logs" => Ok(engine.snapshot_json(now)),
+        "create" => {
+            let item = build_automation(flags, now)?;
+            engine.upsert(item).map(|item| json!({"automation": item}))
+        }
+        "enable" => engine
+            .set_enabled(&flags.positional[0], Enablement::Enabled)
+            .map(|item| json!({"automation": item})),
+        "disable" => engine
+            .set_enabled(&flags.positional[0], Enablement::Disabled)
+            .map(|item| json!({"automation": item})),
+        "delete" => engine
+            .remove(&flags.positional[0])
+            .map(|removed| json!({"removed": removed})),
+        "run-now" => engine
+            .run_now(&flags.positional[0], now, executor, budget)
+            .map(|report| json!({"report": report})),
+        "tick" => engine
+            .tick(now, executor, budget)
+            .map(|report| json!({"report": report})),
+        "fire-event" => {
+            if flags.positional.len() < 2 {
+                return Err(automata_plugins::automation::AutomationError::Invalid(
+                    String::from("fire-event needs event id and topic"),
+                ));
+            }
+            let payload: Value = match flags.values.get("--payload") {
+                Some(raw) => serde_json::from_str(raw).map_err(|error| {
+                    automata_plugins::automation::AutomationError::Invalid(error.to_string())
+                })?,
+                None => json!({}),
+            };
+            engine
+                .fire_event(
+                    &flags.positional[0],
+                    &flags.positional[1],
+                    payload,
+                    now,
+                    executor,
+                    budget,
+                )
+                .map(|report| json!({"report": report}))
+        }
+        "approve" => {
+            let occurrence = flags.positional[0].clone();
+            let decision = if flags.bools.contains("--deny") {
+                OccurrenceDecision::Deny
+            } else {
+                OccurrenceDecision::Approve
+            };
+            engine
+                .approve_occurrence(&occurrence, decision)
+                .map(|occurrence| json!({"occurrence": occurrence}))
+        }
+        "pause" => engine.pause().map(|()| json!({"paused": true})),
+        "resume" => engine.resume().map(|()| json!({"paused": false})),
+        other => Err(automata_plugins::automation::AutomationError::Invalid(
+            format!("unknown verb `{other}`"),
+        )),
+    }
+}
+
+fn build_automation(
+    flags: &Flags,
+    now: u64,
+) -> Result<Automation, automata_plugins::automation::AutomationError> {
+    let id = flags.positional[0].clone();
+    let trigger_raw = flags
+        .values
+        .get("--trigger")
+        .cloned()
+        .unwrap_or_else(|| String::from("{\"type\":\"manual\"}"));
+    let action_raw = flags.values.get("--action").cloned().unwrap_or_default();
+    let trigger: automata_plugins::automation::Trigger = serde_json::from_str(&trigger_raw)
+        .map_err(|error| {
+            automata_plugins::automation::AutomationError::Invalid(error.to_string())
+        })?;
+    let action: Action = serde_json::from_str(&action_raw).map_err(|error| {
+        automata_plugins::automation::AutomationError::Invalid(error.to_string())
+    })?;
+    let policy: automata_plugins::automation::AutomationPolicy = match flags.values.get("--policy")
+    {
+        Some(raw) => serde_json::from_str(raw).map_err(|error| {
+            automata_plugins::automation::AutomationError::Invalid(error.to_string())
+        })?,
+        None => automata_plugins::automation::AutomationPolicy::default(),
+    };
+    let catch_up = match flags.values.get("--catch-up").map(String::as_str) {
+        None | Some("skip") => CatchUpPolicy::Skip,
+        Some("run_once") => CatchUpPolicy::RunOnce,
+        Some("all") => CatchUpPolicy::All,
+        Some(other) => {
+            return Err(automata_plugins::automation::AutomationError::Invalid(
+                format!("unknown catch-up `{other}`"),
+            ));
+        }
+    };
+    let enabled = flags
+        .values
+        .get("--enabled")
+        .is_none_or(|value| value != "false");
+    let created_ms = flags
+        .values
+        .get("--created-ms")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(now);
+    let item = Automation {
+        id: id.clone(),
+        name: flags
+            .values
+            .get("--name")
+            .cloned()
+            .unwrap_or_else(|| id.clone()),
+        description: String::new(),
+        enabled,
+        trigger,
+        conditions: Vec::new(),
+        action,
+        policy,
+        catch_up,
+        created_ms,
+        updated_ms: now,
+    };
+    Ok(item)
+}
+
 /// Main entry point for `automata automations`.
 pub fn main(args: &[String]) -> ExitCode {
     ExitCode::from(run_command(args))
@@ -422,8 +451,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_manages_lifecycle_and_logs() {
-        let dir = automata_testkit::TempDir::new("automations-cli").expect("temp dir");
+    fn cli_manages_lifecycle_and_logs() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = automata_testkit::TempDir::new("automations-cli")?;
         let root = dir.path().to_string_lossy().to_string();
         let action =
             json!({"type":"host_effect","effect":{"type":"notify","text":"cli"}}).to_string();
@@ -499,8 +528,7 @@ mod tests {
             OK
         );
         let state =
-            std::fs::read_to_string(state_root(Path::new(&root)).join("automations/state.json"))
-                .expect("state file");
+            std::fs::read_to_string(state_root(Path::new(&root)).join("automations/state.json"))?;
         assert!(state.contains("\"status\": \"succeeded\""), "{state}");
         assert_eq!(
             run_command(&[
@@ -515,5 +543,6 @@ mod tests {
             ]),
             REFUSED
         );
+        Ok(())
     }
 }

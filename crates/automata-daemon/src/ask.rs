@@ -92,12 +92,12 @@ impl AskReply {
     #[must_use]
     pub fn as_text(&self, options: &[String]) -> String {
         match self {
-            AskReply::Index(index) => options
+            Self::Index(index) => options
                 .get(*index)
                 .cloned()
                 .unwrap_or_else(|| format!("option {index}")),
-            AskReply::Decline => "declined".to_owned(),
-            AskReply::Text(text) => text.clone(),
+            Self::Decline => "declined".to_owned(),
+            Self::Text(text) => text.clone(),
         }
     }
 }
@@ -305,7 +305,7 @@ pub struct AskHub {
 impl AskHub {
     /// An empty ask log.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: Mutex::new(AskState {
                 next: 0,
@@ -526,8 +526,8 @@ impl AskHub {
     /// Read by the tests that prove the invariant, and by a client that reads
     /// the ask back; no production path needs it yet, so it is not dead weight
     /// the compiler should refuse.
-    #[allow(dead_code)]
     #[must_use]
+    #[cfg(test)]
     pub fn view(&self, session: SessionId, id: Option<u64>) -> Option<AskView> {
         let state = self.lock();
         id.map_or_else(
@@ -558,8 +558,8 @@ impl AskHub {
     /// The facts the log holds, in order.
     ///
     /// An unanswered ask has an `Asked` fact and no `Answered` one.
-    #[allow(dead_code)]
     #[must_use]
+    #[cfg(test)]
     pub fn events(&self) -> Vec<AskEvent> {
         self.lock().log.clone()
     }
@@ -705,8 +705,8 @@ impl AskHandle {
     }
 
     /// The ask as a client draws it.
-    #[allow(dead_code)]
     #[must_use]
+    #[cfg(test)]
     pub fn view(&self, id: Option<u64>) -> Option<AskView> {
         self.hub.view(self.session, id)
     }
@@ -871,6 +871,11 @@ mod tests {
         let opened = handle.open("which database?", &[], 0)?;
         assert!(opened.recorded.is_none(), "an open ask has no answer");
         assert_eq!(opened.view.state, "open");
+        let view = handle
+            .view(Some(opened.id))
+            .ok_or("the ask view is missing")?;
+        assert_eq!(view.state, "open");
+        assert!(hub.view(session()?, Some(opened.id)).is_some());
         assert!(hub.events().iter().any(|event| matches!(
             event,
             AskEvent::Asked { id, .. } if *id == opened.id

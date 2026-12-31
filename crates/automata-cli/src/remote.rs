@@ -73,12 +73,16 @@ pub struct RemoteConfig {
     pub max_connections_per_minute: u32,
 }
 
-fn default_max_connections() -> u32 {
+const fn default_max_connections() -> u32 {
     60
 }
 
 impl RemoteConfig {
-    #[allow(clippy::missing_errors_doc)]
+    /// Read the remote listener configuration, or `None` when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the file cannot be read or parsed.
     pub fn load(state_dir: &Path) -> Result<Option<Self>, String> {
         let path = state_dir.join(CONFIG_FILE);
         match std::fs::read_to_string(&path) {
@@ -90,7 +94,11 @@ impl RemoteConfig {
         }
     }
 
-    #[allow(clippy::missing_errors_doc)]
+    /// Persist the remote listener configuration with private permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the directory or file cannot be written.
     pub fn save(&self, state_dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(state_dir)
             .map_err(|error| format!("cannot create {}: {error}", state_dir.display()))?;
@@ -102,7 +110,10 @@ impl RemoteConfig {
     }
 
     /// Validate an enabled remote listener before any socket is bound.
-    #[allow(clippy::missing_errors_doc)]
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the bind address, TLS files or limits are invalid.
     pub fn validate(&self) -> Result<SocketAddr, String> {
         let addr: SocketAddr = self
             .bind
@@ -123,9 +134,9 @@ impl RemoteConfig {
         }
         for (label, path) in [("cert", &self.cert), ("key", &self.key)] {
             let metadata = std::fs::metadata(path)
-                .map_err(|error| format!("remote {label} {} is not readable: {error}", path))?;
+                .map_err(|error| format!("remote {label} {path} is not readable: {error}"))?;
             if !metadata.is_file() {
-                return Err(format!("remote {label} {} is not a regular file", path));
+                return Err(format!("remote {label} {path} is not a regular file"));
             }
         }
         if self.max_connections_per_minute == 0 {
@@ -231,7 +242,7 @@ pub struct TokenFile {
     pub pairing: Vec<PairingRecord>,
 }
 
-fn default_schema() -> u32 {
+const fn default_schema() -> u32 {
     1
 }
 
@@ -262,7 +273,11 @@ pub struct PairingRecord {
 }
 
 impl TokenFile {
-    #[allow(clippy::missing_errors_doc)]
+    /// Read the token and pairing store, or an empty store when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the file cannot be read or parsed.
     pub fn load(state_dir: &Path) -> Result<Self, String> {
         let path = state_dir.join(TOKENS_FILE);
         match std::fs::read_to_string(&path) {
@@ -283,7 +298,11 @@ impl TokenFile {
         write_private(&state_dir.join(TOKENS_FILE), &text)
     }
 
-    #[allow(clippy::missing_errors_doc)]
+    /// Issue a bearer token and return its record and one-time secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when randomness cannot be read or the store cannot be saved.
     pub fn issue(
         &mut self,
         state_dir: &Path,
@@ -308,7 +327,12 @@ impl TokenFile {
         Ok((record, raw))
     }
 
-    #[allow(clippy::missing_errors_doc)]
+    /// Replace an existing token's secret and return its record and new secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the id is unknown, randomness cannot be read or the
+    /// store cannot be saved.
     pub fn rotate(
         &mut self,
         state_dir: &Path,
@@ -333,7 +357,11 @@ impl TokenFile {
         Ok((summary, raw))
     }
 
-    #[allow(clippy::missing_errors_doc)]
+    /// Mark an existing token as revoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the id is unknown or the store cannot be saved.
     pub fn revoke(&mut self, state_dir: &Path, id: &str) -> Result<(), String> {
         let Some(record) = self.tokens.iter_mut().find(|token| token.id == id) else {
             return Err(format!("no token with id '{id}'"));
@@ -342,7 +370,11 @@ impl TokenFile {
         self.save(state_dir)
     }
 
-    #[allow(clippy::missing_errors_doc)]
+    /// Create a short-lived one-time pairing code and return it once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when randomness cannot be read or the store cannot be saved.
     pub fn pair(
         &mut self,
         state_dir: &Path,
@@ -366,7 +398,11 @@ impl TokenFile {
     }
 
     /// Authenticate one bearer token or exchange a single-use pairing code.
-    #[allow(clippy::missing_errors_doc)]
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal when the token or pairing code is invalid, revoked,
+    /// replayed, expired or cannot be generated.
     pub fn authenticate(&mut self, token: &str, now: u64) -> Result<AuthGrant, AuthFailure> {
         let hash = hash_secret(token);
         if token.starts_with("pair_") {
@@ -415,7 +451,11 @@ impl TokenFile {
     }
 
     /// Persist state after an authenticator mutated it (pairing exchange).
-    #[allow(clippy::missing_errors_doc)]
+    ///
+    /// # Errors
+    ///
+    /// Returns the authentication refusal, or an invalid refusal when the store
+    /// cannot be saved.
     pub fn authenticate_and_save(
         &mut self,
         state_dir: &Path,
@@ -436,7 +476,7 @@ pub struct RemoteAuthenticator {
 
 impl RemoteAuthenticator {
     #[must_use]
-    pub fn new(state_dir: PathBuf) -> Self {
+    pub const fn new(state_dir: PathBuf) -> Self {
         Self { state_dir }
     }
 
@@ -624,55 +664,89 @@ where
     }
 }
 
+fn show_status(state_dir: &Path) -> Result<(), String> {
+    let config = RemoteConfig::load(state_dir)?;
+    let store = TokenFile::load(state_dir)?;
+    match config {
+        Some(config) => output::out(&format!(
+            "remote {} bind={} cert={} key={} allow_remote={} tokens={} revoked={} pairing={}\n",
+            if config.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            config.bind,
+            config.cert,
+            config.key,
+            config.allow_remote,
+            store.tokens.len(),
+            store.tokens.iter().filter(|token| token.revoked).count(),
+            store.pairing.len(),
+        )),
+        None => output::out(&format!(
+            "remote disabled (no {}); default loopback Unix socket only\n",
+            state_dir.join(CONFIG_FILE).display()
+        )),
+    }
+    Ok(())
+}
+
+fn configure_remote(parsed: &CliArgs, state_dir: &Path) -> Result<(), String> {
+    if parsed.cert.is_empty() || parsed.key.is_empty() {
+        return Err(String::from(
+            "configure requires --cert <pem> and --key <pem>; TLS is required",
+        ));
+    }
+    let config = RemoteConfig {
+        enabled: true,
+        bind: parsed.bind.clone(),
+        cert: parsed.cert.clone(),
+        key: parsed.key.clone(),
+        allow_remote: parsed.allow_remote,
+        max_connections_per_minute: parsed.max_connections.unwrap_or(60),
+    };
+    let addr = config.validate()?;
+    config.save(state_dir)?;
+    output::out(&format!(
+        "remote enabled bind={addr} tls=required allow_remote={} max_connections_per_minute={}; restart automatad serve to listen\n",
+        config.allow_remote, config.max_connections_per_minute
+    ));
+    Ok(())
+}
+
+fn list_tokens(state_dir: &Path) -> Result<(), String> {
+    let store = TokenFile::load(state_dir)?;
+    for token in &store.tokens {
+        output::out(&format!(
+            "{} name={} scopes={} created={} expires={} revoked={}\n",
+            token.id,
+            token.name,
+            token.scopes.join(","),
+            token.created_unix,
+            token
+                .expires_unix
+                .map_or_else(|| String::from("never"), |value| value.to_string()),
+            token.revoked
+        ));
+    }
+    for pairing in &store.pairing {
+        output::out(&format!(
+            "{} name={} scopes={} pairing_expires={} used={}\n",
+            pairing.id,
+            pairing.name,
+            pairing.scopes.join(","),
+            pairing.expires_unix,
+            pairing.used
+        ));
+    }
+    Ok(())
+}
+
 fn run_verb(parsed: &CliArgs, verb: &str, state_dir: &Path) -> Result<(), String> {
     let now = now_unix();
     match verb {
-        "status" => {
-            let config = RemoteConfig::load(state_dir)?;
-            let store = TokenFile::load(state_dir)?;
-            match config {
-                Some(config) => output::out(&format!(
-                    "remote {} bind={} cert={} key={} allow_remote={} tokens={} revoked={} pairing={}\n",
-                    if config.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    config.bind,
-                    config.cert,
-                    config.key,
-                    config.allow_remote,
-                    store.tokens.len(),
-                    store.tokens.iter().filter(|token| token.revoked).count(),
-                    store.pairing.len(),
-                )),
-                None => output::out(&format!(
-                    "remote disabled (no {}); default loopback Unix socket only\n",
-                    state_dir.join(CONFIG_FILE).display()
-                )),
-            }
-        }
-        "configure" => {
-            if parsed.cert.is_empty() || parsed.key.is_empty() {
-                return Err(String::from(
-                    "configure requires --cert <pem> and --key <pem>; TLS is required",
-                ));
-            }
-            let config = RemoteConfig {
-                enabled: true,
-                bind: parsed.bind.clone(),
-                cert: parsed.cert.clone(),
-                key: parsed.key.clone(),
-                allow_remote: parsed.allow_remote,
-                max_connections_per_minute: parsed.max_connections.unwrap_or(60),
-            };
-            let addr = config.validate()?;
-            config.save(state_dir)?;
-            output::out(&format!(
-                "remote enabled bind={addr} tls=required allow_remote={} max_connections_per_minute={}; restart automatad serve to listen\n",
-                config.allow_remote, config.max_connections_per_minute
-            ));
-        }
+        "status" => show_status(state_dir)?,
+        "configure" => configure_remote(parsed, state_dir)?,
         "disable" => {
             let mut config = RemoteConfig::load(state_dir)?.unwrap_or_else(|| RemoteConfig {
                 enabled: false,
@@ -735,32 +809,7 @@ fn run_verb(parsed: &CliArgs, verb: &str, state_dir: &Path) -> Result<(), String
             store.revoke(state_dir, id)?;
             output::out(&format!("revoked token id={id}\n"));
         }
-        "list" => {
-            let store = TokenFile::load(state_dir)?;
-            for token in &store.tokens {
-                output::out(&format!(
-                    "{} name={} scopes={} created={} expires={} revoked={}\n",
-                    token.id,
-                    token.name,
-                    token.scopes.join(","),
-                    token.created_unix,
-                    token
-                        .expires_unix
-                        .map_or_else(|| String::from("never"), |value| value.to_string()),
-                    token.revoked
-                ));
-            }
-            for pairing in &store.pairing {
-                output::out(&format!(
-                    "{} name={} scopes={} pairing_expires={} used={}\n",
-                    pairing.id,
-                    pairing.name,
-                    pairing.scopes.join(","),
-                    pairing.expires_unix,
-                    pairing.used
-                ));
-            }
-        }
+        "list" => list_tokens(state_dir)?,
         "pair" => {
             let name = parsed
                 .positional
@@ -805,13 +854,15 @@ mod tests {
         )?;
         let old = store
             .authenticate(&raw, 102)
-            .expect_err("old token must fail");
+            .err()
+            .ok_or_else(|| String::from("old token must fail"))?;
         assert_eq!(old, AuthFailure::Invalid);
         assert!(store.authenticate(&rotated, 102).is_ok());
         store.revoke(state, &record.id)?;
         let revoked = store
             .authenticate(&rotated, 103)
-            .expect_err("revoked must fail");
+            .err()
+            .ok_or_else(|| String::from("revoked must fail"))?;
         assert_eq!(revoked, AuthFailure::Revoked);
 
         let (short, short_raw) =
@@ -819,7 +870,8 @@ mod tests {
         assert!(store.authenticate(&short_raw, 209).is_ok());
         let expired = store
             .authenticate(&short_raw, 210)
-            .expect_err("expiry must fail");
+            .err()
+            .ok_or_else(|| String::from("expiry must fail"))?;
         assert_eq!(expired, AuthFailure::Expired);
         assert_eq!(short.expires_unix, Some(210));
         Ok(())
@@ -834,8 +886,10 @@ mod tests {
         let code = store.pair(state, "browser", vec![String::from("read")], 60, 100)?;
         let first = store
             .authenticate(&code, 110)
-            .expect("pairing code accepted");
-        let issued = first.issued_token.expect("durable token issued");
+            .map_err(|error| format!("pairing code accepted: {error:?}"))?;
+        let issued = first
+            .issued_token
+            .ok_or_else(|| String::from("durable token issued"))?;
         assert!(
             store.authenticate(&code, 111).is_err(),
             "pairing replay must fail"
@@ -881,12 +935,18 @@ mod tests {
             allow_remote: false,
             max_connections_per_minute: 60,
         };
-        let error = config.validate().expect_err("non-loopback must be refused");
+        let error = config
+            .validate()
+            .err()
+            .ok_or_else(|| String::from("non-loopback must be refused"))?;
         assert!(error.contains("allow_remote"), "{error}");
         config.allow_remote = true;
         assert!(config.validate().is_ok());
         config.cert = String::new();
-        let error = config.validate().expect_err("missing cert must be refused");
+        let error = config
+            .validate()
+            .err()
+            .ok_or_else(|| String::from("missing cert must be refused"))?;
         assert!(error.contains("cert and key"), "{error}");
         Ok(())
     }

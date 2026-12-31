@@ -3,7 +3,7 @@ name = "automata-ui-web"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = false
 license = "MIT OR Apache-2.0"
 description = "Rust/WASM web frontend for Automata."
 
@@ -46,7 +46,7 @@ web-sys = { version = "0.3.83", features = [
   "EventSource",
   "MessageEvent",
 ] }
-automata-ui = { git = "https://github.com/Automata-Harness/automata-base.git", rev = "b2d431cdc689743b08dce16a8e7aa489168de678" }
+automata-ui = { version = "0.1.0", path = "../../../automata-base/crates/automata-ui" }
 
 [lints]
 workspace = true

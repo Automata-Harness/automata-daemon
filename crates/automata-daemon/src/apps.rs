@@ -37,14 +37,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use automata_app::CONTROL_ACTION;
-use automata_app::apps::{Apps, Clock, Denial, Gate, SystemClock};
+use automata_app::apps::{Apps, Denial, Gate};
 use automata_app::artifact::ArtifactStore;
+#[cfg(test)]
 use automata_app::browser::BrowserAdapter;
+#[cfg(test)]
 use automata_app::browser::policy::{NetworkPolicy, PolicyError};
+#[cfg(test)]
 use automata_app::browser::profile::{Profile, ProfileError};
+#[cfg(test)]
 use automata_app::browser::session::BrowserSession;
 use automata_app::desktop::{Bus, DesktopAdapter, NoBus};
-use automata_config::{ConfigError, Layers, resolve};
+#[cfg(test)]
+use automata_config::ConfigError;
+use automata_config::{Layers, resolve};
 use automata_core::WORKSPACE_MARKER;
 use automata_permissions::{Broker, Decision};
 use automata_proto::Refusal;
@@ -70,10 +76,7 @@ pub fn artifact_dir() -> PathBuf {
 /// The directory a browser session's profile lands in, relative to the
 /// workspace. It is derived and gitignored with the rest of `sessions/`, and
 /// the profile is deleted when the adapter is dropped.
-#[allow(
-    dead_code,
-    reason = "the session host that launches a browser is a later item; this is the wiring point it will call"
-)]
+#[cfg(test)]
 #[must_use]
 pub fn browser_profile_dir() -> PathBuf {
     Path::new(WORKSPACE_MARKER).join("sessions/browser")
@@ -84,7 +87,6 @@ pub struct AppHost {
     apps: Apps,
     root: PathBuf,
     layers: Layers,
-    clock: Arc<dyn Clock>,
 }
 
 impl AppHost {
@@ -103,12 +105,7 @@ impl AppHost {
         let store = ArtifactStore::new(&root, root.join(artifact_dir()))?;
         let mut apps = Apps::new();
         apps.register(Arc::new(DesktopAdapter::new(bus, store)));
-        Ok(Self {
-            apps,
-            root,
-            layers,
-            clock: Arc::new(SystemClock),
-        })
+        Ok(Self { apps, root, layers })
     }
 
     /// A host whose desktop adapter has no session bus.
@@ -156,10 +153,7 @@ impl AppHost {
     ///
     /// [`HostError`] when the artifact directory, the configuration, the
     /// allowlist, the profile or the browser session cannot be built.
-    #[allow(
-        dead_code,
-        reason = "the session host that launches a browser is a later item; the daemon binary has no live session to hand it yet"
-    )]
+    #[cfg(test)]
     pub fn with_browser(
         root: impl Into<PathBuf>,
         layers: &Layers,
@@ -327,10 +321,7 @@ impl From<automata_app::ArtifactError> for ArtifactStoreError {
 }
 
 /// Why an application host could not be built with a browser session.
-#[allow(
-    dead_code,
-    reason = "the return type of the session host's wiring point"
-)]
+#[cfg(test)]
 #[derive(Debug)]
 pub enum HostError {
     /// The artifact directory is unusable.
@@ -345,50 +336,58 @@ pub enum HostError {
     App(automata_app::AppError),
 }
 
+#[cfg(test)]
 impl std::fmt::Display for HostError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HostError::Artifact(error) => error.fmt(formatter),
-            HostError::Config(error) => error.fmt(formatter),
-            HostError::Policy(error) => error.fmt(formatter),
-            HostError::Profile(error) => error.fmt(formatter),
-            HostError::App(error) => error.fmt(formatter),
+            Self::Artifact(error) => error.fmt(formatter),
+            Self::Config(error) => error.fmt(formatter),
+            Self::Policy(error) => error.fmt(formatter),
+            Self::Profile(error) => error.fmt(formatter),
+            Self::App(error) => error.fmt(formatter),
         }
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for HostError {}
 
+#[cfg(test)]
 impl From<ArtifactStoreError> for HostError {
     fn from(source: ArtifactStoreError) -> Self {
         Self::Artifact(source)
     }
 }
 
+#[cfg(test)]
 impl From<automata_app::ArtifactError> for HostError {
     fn from(source: automata_app::ArtifactError) -> Self {
         Self::Artifact(ArtifactStoreError::from(source))
     }
 }
 
+#[cfg(test)]
 impl From<ConfigError> for HostError {
     fn from(source: ConfigError) -> Self {
         Self::Config(source)
     }
 }
 
+#[cfg(test)]
 impl From<PolicyError> for HostError {
     fn from(source: PolicyError) -> Self {
         Self::Policy(source)
     }
 }
 
+#[cfg(test)]
 impl From<ProfileError> for HostError {
     fn from(source: ProfileError) -> Self {
         Self::Profile(source)
     }
 }
 
+#[cfg(test)]
 impl From<automata_app::AppError> for HostError {
     fn from(source: automata_app::AppError) -> Self {
         Self::App(source)

@@ -190,6 +190,15 @@ impl SearchService {
     }
 }
 
+/// Whether a configure call enables or disables memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryToggle {
+    /// Disable memory.
+    Disable,
+    /// Enable memory.
+    Enable,
+}
+
 /// Workspace opt-in persistent memory service.
 #[derive(Clone, Debug)]
 pub struct MemoryService {
@@ -252,11 +261,11 @@ impl MemoryService {
     /// Returns load/save errors.
     pub fn configure(
         &self,
-        enabled: bool,
+        toggle: MemoryToggle,
         allowed_scopes: Option<BTreeSet<MemoryScope>>,
     ) -> Result<MemoryState, String> {
         let mut state = self.load()?;
-        state.policy.enabled = enabled;
+        state.policy.enabled = matches!(toggle, MemoryToggle::Enable);
         if let Some(scopes) = allowed_scopes {
             state.policy.allowed_scopes = scopes;
         }

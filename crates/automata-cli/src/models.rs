@@ -341,7 +341,11 @@ fn question(
             criteria.size,
             criteria.language,
             criteria.context,
-            criteria.vision,
+            if criteria.vision {
+                Vision::Requested
+            } else {
+                Vision::NotRequested
+            },
             criteria.max_cost,
         ))),
         (None, None) => Ok(Question::Route(Err(String::from(
@@ -359,12 +363,18 @@ const DEFAULT_SIZE: u8 = 2;
 /// The size is validated by [`Criteria::new`] and the rest are added in the
 /// order the item lists them, so the report's rows appear in a fixed order
 /// whatever order the flags were typed in.
+#[derive(Clone, Copy)]
+enum Vision {
+    NotRequested,
+    Requested,
+}
+
 fn build_criteria(
     role: &str,
     size: Option<u8>,
     language: Option<&str>,
     context: Option<u32>,
-    vision: bool,
+    vision: Vision,
     max_cost: Option<CostTier>,
 ) -> Result<Criteria, String> {
     let mut criteria = Criteria::new(role.to_owned(), size.unwrap_or(DEFAULT_SIZE))
@@ -375,7 +385,7 @@ fn build_criteria(
     if let Some(tokens) = context {
         criteria = criteria.with_context(tokens);
     }
-    if vision {
+    if matches!(vision, Vision::Requested) {
         criteria = criteria.with_vision();
     }
     if let Some(tier) = max_cost {
@@ -462,6 +472,7 @@ pub struct ExplainReport {
 /// Endpoint facts win over config for context, vision and efforts; config
 /// fills an unknown fact. Operator policy fields (`cost`, `languages`,
 /// `max_size`) are left as configured.
+#[must_use]
 pub fn effective_routing(config: &Effective) -> automata_config::EffectiveRouting {
     let mut routing = config.routing.clone();
     for (key, route) in &mut routing.models {
@@ -518,7 +529,7 @@ pub fn route_report(layers: &Layers, criteria: &Criteria) -> Result<ExplainRepor
 ///
 /// The usage sentence for a bad role or size, or the report's own error.
 pub fn role_report(layers: &Layers, role: &str, size: Option<u8>) -> Result<ExplainReport, String> {
-    let criteria = build_criteria(role, size, None, None, false, None)?;
+    let criteria = build_criteria(role, size, None, None, Vision::NotRequested, None)?;
     route_report(layers, &criteria).map_err(|error| error.to_string())
 }
 
@@ -552,7 +563,7 @@ fn line(out: &mut String, label: &str, value: &str) {
 /// `proven` always says what proved it, and an absent fixture is stated rather
 /// than left blank: the one failure this design must not have is an operator
 /// believing a default was a measurement.
-fn conformance_line(verdict: Verdict) -> &'static str {
+const fn conformance_line(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Proven => "proven: every fixture this provider has passes",
         Verdict::Failed => "failed: a fixture exists and the adapter does not satisfy it",
@@ -727,7 +738,13 @@ struct ActionArgs {
     store_dir: Option<PathBuf>,
 }
 
-fn parse_action(args: &[String], allow_model: bool) -> Result<ActionArgs, UsageError> {
+#[derive(Clone, Copy)]
+enum ModelPositional {
+    Forbidden,
+    Allowed,
+}
+
+fn parse_action(args: &[String], allow_model: ModelPositional) -> Result<ActionArgs, UsageError> {
     let mut iter = args.iter();
     let mut provider = None;
     let mut model = None;
@@ -755,7 +772,7 @@ fn parse_action(args: &[String], allow_model: bool) -> Result<ActionArgs, UsageE
             other => {
                 if provider.is_none() {
                     provider = Some(other.to_owned());
-                } else if allow_model && model.is_none() {
+                } else if matches!(allow_model, ModelPositional::Allowed) && model.is_none() {
                     model = Some(other.to_owned());
                 } else {
                     return Err(UsageError(format!("unexpected argument `{other}`")));
@@ -1047,6 +1064,7 @@ fn report_fact<T: std::fmt::Display + Clone + PartialEq>(
 }
 
 /// A human-readable report for one profile, with config conflicts.
+#[must_use]
 pub fn profile_report(profile: &ModelProfile, config: &Effective) -> String {
     let route = route_for(config, &profile.provider, &profile.model);
     let mut out = String::new();
@@ -1078,33 +1096,7 @@ pub fn profile_report(profile: &ModelProfile, config: &Effective) -> String {
         route.and_then(|r| r.context),
     );
     report_fact(&mut out, "max_output", &profile.max_output, None::<u32>);
-    let efforts_config = route.and_then(|r| r.efforts.clone());
-    let efforts = profile.efforts.effective(efforts_config);
-    let value = efforts
-        .value
-        .as_ref()
-        .map(|levels| {
-            if levels.is_empty() {
-                String::from("[]")
-            } else {
-                levels.join(",")
-            }
-        })
-        .unwrap_or_else(|| String::from("unknown"));
-    let mut details = format!(
-        "{value:<12} {} ({})",
-        efforts.source.label(),
-        efforts.kind.label()
-    );
-    if let Some(conflict) = &efforts.conflict {
-        let _ = write!(
-            details,
-            " conflict config={} endpoint={}",
-            conflict.config.join(","),
-            conflict.endpoint.join(",")
-        );
-    }
-    line(&mut out, "efforts", &details);
+    report_efforts(&mut out, profile, route);
     report_fact(
         &mut out,
         "default_effort",
@@ -1133,13 +1125,141 @@ pub fn profile_report(profile: &ModelProfile, config: &Effective) -> String {
     );
     report_fact(&mut out, "json_mode", &profile.json_mode, None::<bool>);
     report_fact(&mut out, "reasoning", &profile.reasoning, None::<bool>);
+    report_cache(&mut out, profile);
+    out
+}
+/// Which catalogue action a `models` subcommand runs.
+#[derive(Clone, Copy)]
+enum ActionKind {
+    Discover,
+    Probe,
+}
+
+impl ActionKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Discover => "automata models discover",
+            Self::Probe => "automata models probe",
+        }
+    }
+
+    const fn allows_model(self) -> bool {
+        matches!(self, Self::Probe)
+    }
+}
+
+/// The parsed action and the configuration it resolved against.
+struct ActionSetup {
+    invocation: ActionArgs,
+    resolved: automata_config::Resolved,
+    endpoint: DiscoveryEndpoint,
+    workspace: Workspace,
+    store: ModelStore,
+}
+
+fn action_setup(args: &[String], kind: ActionKind) -> Result<ActionSetup, ExitCode> {
+    let label = kind.label();
+    let invocation = match parse_action(
+        args,
+        if kind.allows_model() {
+            ModelPositional::Allowed
+        } else {
+            ModelPositional::Forbidden
+        },
+    ) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            output::err(&format!("{label}: {error}\n\n{USAGE}"));
+            return Err(ExitCode::from(2));
+        }
+    };
+    if invocation.options.help {
+        output::out(USAGE);
+        return Err(ExitCode::SUCCESS);
+    }
+    let layers = action_layers(&invocation);
+    let resolved = match resolve(&layers) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            output::err(&format!("{label}: {error}\n"));
+            return Err(ExitCode::from(2));
+        }
+    };
+    let endpoint = match open_endpoint(&resolved, &invocation.provider) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            output::err(&format!("{label}: {error}\n"));
+            return Err(ExitCode::from(1));
+        }
+    };
+    let workspace = match action_workspace(&invocation, &layers, &resolved) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            output::err(&format!("{label}: {error}\n"));
+            return Err(ExitCode::from(2));
+        }
+    };
+    if let Err(error) = authorize_discovery_net(&workspace, &endpoint.base_url, label) {
+        output::err(&format!("{error}\n"));
+        return Err(ExitCode::from(1));
+    }
+    let store = match action_store(&invocation) {
+        Ok(store) => store,
+        Err(error) => {
+            output::err(&format!("{label}: {error}\n"));
+            return Err(ExitCode::from(2));
+        }
+    };
+    Ok(ActionSetup {
+        invocation,
+        resolved,
+        endpoint,
+        workspace,
+        store,
+    })
+}
+/// Report the effort levels and the conflict a route can add.
+fn report_efforts(
+    out: &mut String,
+    profile: &ModelProfile,
+    route: Option<&automata_config::ModelRoute>,
+) {
+    let efforts_config = route.and_then(|r| r.efforts.clone());
+    let efforts = profile.efforts.effective(efforts_config);
+    let value = efforts.value.as_ref().map_or_else(
+        || String::from("unknown"),
+        |levels| {
+            if levels.is_empty() {
+                String::from("[]")
+            } else {
+                levels.join(",")
+            }
+        },
+    );
+    let mut details = format!(
+        "{value:<12} {} ({})",
+        efforts.source.label(),
+        efforts.kind.label()
+    );
+    if let Some(conflict) = &efforts.conflict {
+        let _ = write!(
+            details,
+            " conflict config={} endpoint={}",
+            conflict.config.join(","),
+            conflict.endpoint.join(",")
+        );
+    }
+    line(out, "efforts", &details);
+}
+
+/// Report the cache fields and the evidence behind them.
+fn report_cache(out: &mut String, profile: &ModelProfile) {
     let cache = profile
         .cache
         .effective(None::<automata_provider::CacheReporting>);
     let cache_value = cache
         .value
-        .map(automata_provider::CacheReporting::label)
-        .unwrap_or("unknown");
+        .map_or("unknown", automata_provider::CacheReporting::label);
     let mut cache_line = format!(
         "{cache_value:<12} {} ({})",
         cache.source.label(),
@@ -1150,56 +1270,19 @@ pub fn profile_report(profile: &ModelProfile, config: &Effective) -> String {
     {
         let _ = write!(cache_line, " — {evidence}");
     }
-    line(&mut out, "cache_fields", &cache_line);
-    out
+    line(out, "cache_fields", &cache_line);
 }
 /// Run `automata models discover`.
 pub fn discover_main(args: &[String]) -> ExitCode {
-    let invocation = match parse_action(args, false) {
-        Ok(invocation) => invocation,
-        Err(error) => {
-            output::err(&format!("automata models discover: {error}\n\n{USAGE}"));
-            return ExitCode::from(2);
-        }
-    };
-    if invocation.options.help {
-        output::out(USAGE);
-        return ExitCode::SUCCESS;
-    }
-    let layers = action_layers(&invocation);
-    let resolved = match resolve(&layers) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            output::err(&format!("automata models discover: {error}\n"));
-            return ExitCode::from(2);
-        }
-    };
-    let endpoint = match open_endpoint(&resolved, &invocation.provider) {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            output::err(&format!("automata models discover: {error}\n"));
-            return ExitCode::from(1);
-        }
-    };
-    let workspace = match action_workspace(&invocation, &layers, &resolved) {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            output::err(&format!("automata models discover: {error}\n"));
-            return ExitCode::from(2);
-        }
-    };
-    if let Err(error) =
-        authorize_discovery_net(&workspace, &endpoint.base_url, "automata models discover")
-    {
-        output::err(&format!("{error}\n"));
-        return ExitCode::from(1);
-    }
-    let store = match action_store(&invocation) {
-        Ok(store) => store,
-        Err(error) => {
-            output::err(&format!("automata models discover: {error}\n"));
-            return ExitCode::from(2);
-        }
+    let ActionSetup {
+        invocation,
+        resolved,
+        endpoint,
+        workspace,
+        store,
+    } = match action_setup(args, ActionKind::Discover) {
+        Ok(setup) => setup,
+        Err(code) => return code,
     };
     let headers = protocol_headers(endpoint.protocol);
     let mut declarations = match fetch_models(&endpoint.transport, &endpoint.base_url, &headers) {
@@ -1267,170 +1350,158 @@ pub fn discover_main(args: &[String]) -> ExitCode {
 
 /// Run `automata models probe`.
 pub fn probe_main(args: &[String]) -> ExitCode {
-    let invocation = match parse_action(args, true) {
-        Ok(invocation) => invocation,
-        Err(error) => {
-            output::err(&format!("automata models probe: {error}\n\n{USAGE}"));
-            return ExitCode::from(2);
-        }
+    let setup = match action_setup(args, ActionKind::Probe) {
+        Ok(setup) => setup,
+        Err(code) => return code,
     };
-    if invocation.options.help {
-        output::out(USAGE);
-        return ExitCode::SUCCESS;
-    }
-    let layers = action_layers(&invocation);
-    let resolved = match resolve(&layers) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            output::err(&format!("automata models probe: {error}\n"));
-            return ExitCode::from(2);
-        }
-    };
-    let endpoint = match open_endpoint(&resolved, &invocation.provider) {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            output::err(&format!("automata models probe: {error}\n"));
-            return ExitCode::from(1);
-        }
-    };
-    let workspace = match action_workspace(&invocation, &layers, &resolved) {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            output::err(&format!("automata models probe: {error}\n"));
-            return ExitCode::from(2);
-        }
-    };
-    if let Err(error) =
-        authorize_discovery_net(&workspace, &endpoint.base_url, "automata models probe")
-    {
-        output::err(&format!("{error}\n"));
-        return ExitCode::from(1);
-    }
-    let store = match action_store(&invocation) {
-        Ok(store) => store,
-        Err(error) => {
-            output::err(&format!("automata models probe: {error}\n"));
-            return ExitCode::from(2);
-        }
-    };
-    let headers = protocol_headers(endpoint.protocol);
-    let listed = match fetch_models(&endpoint.transport, &endpoint.base_url, &headers) {
+    let headers = protocol_headers(setup.endpoint.protocol);
+    let listed = match fetch_models(
+        &setup.endpoint.transport,
+        &setup.endpoint.base_url,
+        &headers,
+    ) {
         Ok(listed) => listed,
         Err(error) => {
             output::err(&format!("automata models probe: {error}\n"));
             return ExitCode::from(1);
         }
     };
-    let targets: Vec<String> = if invocation.all {
+    let targets: Vec<String> = if setup.invocation.all {
         listed
             .iter()
             .map(|declaration| declaration.id.clone())
             .collect()
-    } else if let Some(model) = &invocation.model {
-        vec![model.clone()]
-    } else if let Some(model) = &endpoint.provider_entry.default_model {
-        vec![model.clone()]
     } else {
-        output::err(
-            "automata models probe: name a model, pass --all, or set providers.catalog.<name>.default_model\n",
-        );
-        return ExitCode::from(2);
+        let model = setup.invocation.model.as_ref().or(setup
+            .endpoint
+            .provider_entry
+            .default_model
+            .as_ref());
+        let Some(model) = model else {
+            output::err(
+                "automata models probe: name a model, pass --all, or set providers.catalog.<name>.default_model\n",
+            );
+            return ExitCode::from(2);
+        };
+        vec![model.clone()]
     };
     if targets.is_empty() {
         output::err("automata models probe: the endpoint returned no models\n");
         return ExitCode::from(1);
     }
     let now = unix_now();
-    let config = resolved.config();
     let mut failed = 0;
     for target in &targets {
-        if !resolved.config().managed.allows_model(target) {
-            output::err(&format!(
-                "automata models probe: {target}: model refused by managed policy; add it to managed.allowed_models\n"
-            ));
+        if probe_target(&setup, target, &listed, &headers, now) {
             failed += 1;
-            continue;
-        }
-        let mut declaration = match listed
-            .iter()
-            .find(|declaration| declaration.id == *target)
-            .cloned()
-        {
-            Some(declaration) => declaration,
-            None => fetch_model(&endpoint.transport, &endpoint.base_url, target, &headers)
-                .unwrap_or_else(|_| ModelDeclaration::id_only(target.clone())),
-        };
-        if invocation.all
-            && let Ok(detail) =
-                fetch_model(&endpoint.transport, &endpoint.base_url, target, &headers)
-        {
-            merge_declaration(&mut declaration, detail);
-        }
-        let mut profile = match merge_profile(
-            &store,
-            &invocation.provider,
-            &endpoint.base_url,
-            &declaration,
-            endpoint.protocol,
-            now,
-        ) {
-            Ok(profile) => profile,
-            Err(error) => {
-                output::err(&format!("automata models probe: {error}\n"));
-                failed += 1;
-                continue;
-            }
-        };
-        if !invocation.refresh
-            && profile.probed
-            && profile.probe_version == Some(PROBE_VERSION)
-            && profile.is_current()
-        {
-            output::out(&profile_report(&profile, config));
-            continue;
-        }
-        if let Err(error) = authorize_model_call(&workspace, target) {
-            output::err(&format!("automata models probe: {target}: {error}\n"));
-            failed += 1;
-            continue;
-        }
-        if let Err(error) =
-            authorize_discovery_net(&workspace, &endpoint.base_url, "automata models probe")
-        {
-            output::err(&format!("automata models probe: {target}: {error}\n"));
-            failed += 1;
-            continue;
-        }
-        match probe_model(
-            &endpoint.transport,
-            &endpoint.base_url,
-            endpoint.protocol,
-            target,
-            &declaration,
-            &ProbeOptions::default(),
-        ) {
-            Ok(report) => {
-                profile.apply_probe(&report);
-                for error in &report.errors {
-                    output::err(&format!("automata models probe: {target}: {error}\n"));
-                }
-                if let Err(error) = store.save(&profile) {
-                    output::err(&format!("automata models probe: {error}\n"));
-                    failed += 1;
-                    continue;
-                }
-                output::out(&profile_report(&profile, config));
-            }
-            Err(error) => {
-                output::err(&format!("automata models probe: {target}: {error}\n"));
-                failed += 1;
-            }
         }
     }
     if failed > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Probe one model and store its refreshed profile.
+///
+/// Returns whether the target failed, so the caller can count failures
+/// without the loop body growing into a second command.
+fn probe_target(
+    setup: &ActionSetup,
+    target: &str,
+    listed: &[ModelDeclaration],
+    headers: &[(String, String)],
+    now: u64,
+) -> bool {
+    if !setup.resolved.config().managed.allows_model(target) {
+        output::err(&format!(
+            "automata models probe: {target}: model refused by managed policy; add it to managed.allowed_models\n"
+        ));
+        return true;
+    }
+    let mut declaration = listed
+        .iter()
+        .find(|declaration| declaration.id == *target)
+        .cloned()
+        .unwrap_or_else(|| {
+            fetch_model(
+                &setup.endpoint.transport,
+                &setup.endpoint.base_url,
+                target,
+                headers,
+            )
+            .unwrap_or_else(|_| ModelDeclaration::id_only(target.to_owned()))
+        });
+    if setup.invocation.all
+        && let Ok(detail) = fetch_model(
+            &setup.endpoint.transport,
+            &setup.endpoint.base_url,
+            target,
+            headers,
+        )
+    {
+        merge_declaration(&mut declaration, detail);
+    }
+    let mut profile = match merge_profile(
+        &setup.store,
+        &setup.invocation.provider,
+        &setup.endpoint.base_url,
+        &declaration,
+        setup.endpoint.protocol,
+        now,
+    ) {
+        Ok(profile) => profile,
+        Err(error) => {
+            output::err(&format!("automata models probe: {error}\n"));
+            return true;
+        }
+    };
+    let config = setup.resolved.config();
+    if !setup.invocation.refresh
+        && profile.probed
+        && profile.probe_version == Some(PROBE_VERSION)
+        && profile.is_current()
+    {
+        output::out(&profile_report(&profile, config));
+        return false;
+    }
+    if let Err(error) = authorize_model_call(&setup.workspace, target) {
+        output::err(&format!("automata models probe: {target}: {error}\n"));
+        return true;
+    }
+    if let Err(error) = authorize_discovery_net(
+        &setup.workspace,
+        &setup.endpoint.base_url,
+        "automata models probe",
+    ) {
+        output::err(&format!("automata models probe: {target}: {error}\n"));
+        return true;
+    }
+    match probe_model(
+        &setup.endpoint.transport,
+        &setup.endpoint.base_url,
+        setup.endpoint.protocol,
+        target,
+        &declaration,
+        &ProbeOptions::default(),
+    ) {
+        Ok(report) => {
+            profile.apply_probe(&report);
+            for error in &report.errors {
+                output::err(&format!("automata models probe: {target}: {error}\n"));
+            }
+            if let Err(error) = setup.store.save(&profile) {
+                output::err(&format!("automata models probe: {error}\n"));
+                return true;
+            }
+            output::out(&profile_report(&profile, config));
+            false
+        }
+        Err(error) => {
+            output::err(&format!("automata models probe: {target}: {error}\n"));
+            true
+        }
     }
 }
 
@@ -1453,6 +1524,7 @@ pub fn stored_profile(config: &Effective, provider: &str, model: &str) -> Option
 }
 
 /// Capability names this profile measured true, for display and protocol.
+#[must_use]
 pub fn profile_capabilities(profile: &ModelProfile) -> Vec<String> {
     let mut names = Vec::new();
     for (name, value) in [
@@ -1479,6 +1551,7 @@ pub fn profile_capabilities(profile: &ModelProfile) -> Vec<String> {
 }
 
 /// Configured values that disagree with the stored endpoint profile.
+#[must_use]
 pub fn profile_conflicts(
     profile: &ModelProfile,
     route: &automata_config::ModelRoute,
@@ -1780,7 +1853,7 @@ mod tests {
             root.path().to_string_lossy().into_owned(),
             String::from("llama"),
         ];
-        let invocation = super::parse_action(&args, true)?;
+        let invocation = super::parse_action(&args, super::ModelPositional::Allowed)?;
         let isolated =
             || automata_config::Layers::new().with_workspace(root.path().join(WORKSPACE_MARKER));
         let layers = isolated();

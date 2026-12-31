@@ -214,7 +214,7 @@ pub enum RunStatus {
 impl RunStatus {
     /// Whether the run still occupies a queue/lane slot.
     #[must_use]
-    pub fn is_active(self) -> bool {
+    pub const fn is_active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::Paused)
     }
 
@@ -292,7 +292,7 @@ pub struct SubagentSpec {
     pub max_duration_ms: Option<u64>,
 }
 
-fn default_role() -> Role {
+const fn default_role() -> Role {
     Role::Implementer
 }
 
@@ -635,7 +635,7 @@ impl DelegationManager {
 
     /// Current limits.
     #[must_use]
-    pub fn limits(&self) -> &DelegationLimits {
+    pub const fn limits(&self) -> &DelegationLimits {
         &self.limits
     }
 
@@ -693,10 +693,100 @@ impl DelegationManager {
     /// # Errors
     ///
     /// Returns validation, permission escalation, budget or state errors.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn start(&mut self, spec: SubagentSpec) -> Result<SubagentRun, String> {
         self.refresh()?;
         let (title, task) = validate_spec(&spec)?;
+        let (parent, depth) = self.admit_parent(&spec)?;
+        let (allowed, max_tokens, max_duration_ms) = self.admit_grants(&spec, parent.as_ref())?;
+        let role_label = spec.role.as_str();
+        let SubagentSpec {
+            task: _,
+            title: _,
+            role,
+            model,
+            effort,
+            parent_session,
+            parent_run,
+            permissions: _,
+            program,
+            args,
+            brief,
+            env,
+            max_tokens: _,
+            max_duration_ms: _,
+        } = spec;
+        let id = self.next_id();
+        let scratch = self.state_dir.join("runs").join(&id);
+        let context_dir = scratch.join("context");
+        fs::create_dir_all(&context_dir)
+            .map_err(|error| format!("cannot create {}: {error}", context_dir.display()))?;
+        let brief_path = scratch.join("brief.txt");
+        let summary_path = scratch.join("summary.txt");
+        let tokens_path = scratch.join("tokens");
+        let exit_path = scratch.join("exit");
+        let stdout_log = scratch.join("stdout.log");
+        let stderr_log = scratch.join("stderr.log");
+        let trace_path = scratch.join("trace.jsonl");
+        let brief_text = if brief.trim().is_empty() {
+            task.clone()
+        } else {
+            brief
+        };
+        fs::write(&brief_path, sanitize_text(&brief_text, 16_000))
+            .map_err(|error| format!("cannot write brief: {error}"))?;
+        fs::write(&trace_path, b"").map_err(|error| format!("cannot create trace: {error}"))?;
+        let created = now_ms();
+        let run = SubagentRun {
+            id: id.clone(),
+            session: format!("child-{id}"),
+            parent_session: sanitize_text(&parent_session, 200),
+            parent_run,
+            depth,
+            role,
+            model,
+            effort,
+            title,
+            task,
+            program,
+            args,
+            env,
+            status: RunStatus::Queued,
+            reason: String::from("queued"),
+            permissions: allowed.into_iter().collect(),
+            max_tokens,
+            used_tokens: 0,
+            max_duration_ms,
+            created_at_ms: created,
+            started_at_ms: None,
+            finished_at_ms: None,
+            updated_at_ms: created,
+            pid: None,
+            exit_code: None,
+            scratch_dir: scratch.display().to_string(),
+            context_dir: context_dir.display().to_string(),
+            brief_path: brief_path.display().to_string(),
+            summary_path: summary_path.display().to_string(),
+            tokens_path: tokens_path.display().to_string(),
+            exit_path: exit_path.display().to_string(),
+            stdout_log: stdout_log.display().to_string(),
+            stderr_log: stderr_log.display().to_string(),
+            trace_path: trace_path.display().to_string(),
+            summary: String::new(),
+            trace_seq: 0,
+            steer_count: 0,
+        };
+        self.runs.insert(id.clone(), run);
+        self.save_runs()?;
+        self.append_trace(&id, "spawned", &format!("role={role_label} depth={depth}"))?;
+        self.schedule()?;
+        self.runs
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| String::from("started subagent disappeared"))
+    }
+
+    /// Resolve the parent run and enforce the delegation depth and child limits.
+    fn admit_parent(&self, spec: &SubagentSpec) -> Result<(Option<SubagentRun>, u32), String> {
         let parent = if let Some(parent_id) = &spec.parent_run {
             let parent = self
                 .runs
@@ -743,6 +833,15 @@ impl DelegationManager {
                 ));
             }
         }
+        Ok((parent, depth))
+    }
+
+    /// Narrow the role grants by the parent grant, and enforce the run budget.
+    fn admit_grants(
+        &self,
+        spec: &SubagentSpec,
+        parent: Option<&SubagentRun>,
+    ) -> Result<(BTreeSet<Permission>, u64, u64), String> {
         let role_defaults = spec.role.default_permissions();
         let mut allowed = role_defaults.clone();
         if let Some(parent) = &parent {
@@ -789,78 +888,7 @@ impl DelegationManager {
         if max_duration_ms == 0 {
             return Err(String::from("max_duration_ms must be greater than zero"));
         }
-        let id = self.next_id();
-        let scratch = self.state_dir.join("runs").join(&id);
-        let context_dir = scratch.join("context");
-        fs::create_dir_all(&context_dir)
-            .map_err(|error| format!("cannot create {}: {error}", context_dir.display()))?;
-        let brief_path = scratch.join("brief.txt");
-        let summary_path = scratch.join("summary.txt");
-        let tokens_path = scratch.join("tokens");
-        let exit_path = scratch.join("exit");
-        let stdout_log = scratch.join("stdout.log");
-        let stderr_log = scratch.join("stderr.log");
-        let trace_path = scratch.join("trace.jsonl");
-        let brief_text = if spec.brief.trim().is_empty() {
-            task.clone()
-        } else {
-            spec.brief.clone()
-        };
-        fs::write(&brief_path, sanitize_text(&brief_text, 16_000))
-            .map_err(|error| format!("cannot write brief: {error}"))?;
-        fs::write(&trace_path, b"").map_err(|error| format!("cannot create trace: {error}"))?;
-        let created = now_ms();
-        let run = SubagentRun {
-            id: id.clone(),
-            session: format!("child-{id}"),
-            parent_session: sanitize_text(&spec.parent_session, 200),
-            parent_run: spec.parent_run.clone(),
-            depth,
-            role: spec.role,
-            model: spec.model.clone(),
-            effort: spec.effort.clone(),
-            title,
-            task,
-            program: spec.program.clone(),
-            args: spec.args.clone(),
-            env: spec.env.clone(),
-            status: RunStatus::Queued,
-            reason: String::from("queued"),
-            permissions: allowed.into_iter().collect(),
-            max_tokens,
-            used_tokens: 0,
-            max_duration_ms,
-            created_at_ms: created,
-            started_at_ms: None,
-            finished_at_ms: None,
-            updated_at_ms: created,
-            pid: None,
-            exit_code: None,
-            scratch_dir: scratch.display().to_string(),
-            context_dir: context_dir.display().to_string(),
-            brief_path: brief_path.display().to_string(),
-            summary_path: summary_path.display().to_string(),
-            tokens_path: tokens_path.display().to_string(),
-            exit_path: exit_path.display().to_string(),
-            stdout_log: stdout_log.display().to_string(),
-            stderr_log: stderr_log.display().to_string(),
-            trace_path: trace_path.display().to_string(),
-            summary: String::new(),
-            trace_seq: 0,
-            steer_count: 0,
-        };
-        self.runs.insert(id.clone(), run);
-        self.save_runs()?;
-        self.append_trace(
-            &id,
-            "spawned",
-            &format!("role={} depth={depth}", spec.role.as_str()),
-        )?;
-        self.schedule()?;
-        self.runs
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| String::from("started subagent disappeared"))
+        Ok((allowed, max_tokens, max_duration_ms))
     }
 }
 
@@ -995,98 +1023,7 @@ impl DelegationManager {
         let now = now_ms();
         let mut changed = false;
         for id in ids {
-            let Some(run) = self.runs.get(&id).cloned() else {
-                continue;
-            };
-            if !matches!(run.status, RunStatus::Running | RunStatus::Paused) {
-                continue;
-            }
-            let tokens = read_tokens(&run.tokens_path).unwrap_or(run.used_tokens);
-            if tokens > run.max_tokens {
-                if let Some(pid) = run.pid {
-                    let _ = signal_group(pid, Signal::SIGKILL);
-                }
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.status = RunStatus::Failed;
-                    record.reason = String::from("budget_exceeded");
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(&id, "failed", "budget_exceeded")?;
-                changed = true;
-                continue;
-            }
-            if let Some(started) = run.started_at_ms
-                && now.saturating_sub(started)
-                    > i64::try_from(run.max_duration_ms).unwrap_or(i64::MAX)
-            {
-                if let Some(pid) = run.pid {
-                    let _ = signal_group(pid, Signal::SIGKILL);
-                }
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.status = RunStatus::Failed;
-                    record.reason = String::from("time_cap_exceeded");
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(&id, "failed", "time_cap_exceeded")?;
-                changed = true;
-                continue;
-            }
-            if let Some(code) = read_outcome(&run.exit_path) {
-                let summary = fs::read_to_string(&run.summary_path)
-                    .ok()
-                    .map(|text| sanitize_text(&text, 4000))
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| {
-                        if code == 0 {
-                            String::from("completed")
-                        } else {
-                            format!("failed with exit {code}")
-                        }
-                    });
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.exit_code = Some(code);
-                    record.summary = summary;
-                    record.status = if code == 0 {
-                        RunStatus::Done
-                    } else {
-                        RunStatus::Failed
-                    };
-                    record.reason = if code == 0 {
-                        String::from("exit_0")
-                    } else {
-                        format!("exit_{code}")
-                    };
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(
-                    &id,
-                    if code == 0 { "completed" } else { "failed" },
-                    &format!("exit={code}"),
-                )?;
-                changed = true;
-                continue;
-            }
-            if let Some(pid) = run.pid
-                && !process_alive(pid)
-            {
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.status = RunStatus::Failed;
-                    record.reason = String::from("process_missing");
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(&id, "failed", "process_missing")?;
+            if self.refresh_run(&id, now)? {
                 changed = true;
             }
         }
@@ -1094,6 +1031,102 @@ impl DelegationManager {
             self.save_runs()?;
         }
         self.schedule()
+    }
+
+    /// Reap one run: enforce the token and time caps, and record a finished
+    /// process before the scheduler starts the next queued run.
+    fn refresh_run(&mut self, id: &str, now: i64) -> Result<bool, String> {
+        let Some(run) = self.runs.get(id).cloned() else {
+            return Ok(false);
+        };
+        if !matches!(run.status, RunStatus::Running | RunStatus::Paused) {
+            return Ok(false);
+        }
+        let tokens = read_tokens(&run.tokens_path).unwrap_or(run.used_tokens);
+        if tokens > run.max_tokens {
+            if let Some(pid) = run.pid {
+                let _ = signal_group(pid, Signal::SIGKILL);
+            }
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.status = RunStatus::Failed;
+                record.reason = String::from("budget_exceeded");
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(id, "failed", "budget_exceeded")?;
+            return Ok(true);
+        }
+        if let Some(started) = run.started_at_ms
+            && now.saturating_sub(started) > i64::try_from(run.max_duration_ms).unwrap_or(i64::MAX)
+        {
+            if let Some(pid) = run.pid {
+                let _ = signal_group(pid, Signal::SIGKILL);
+            }
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.status = RunStatus::Failed;
+                record.reason = String::from("time_cap_exceeded");
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(id, "failed", "time_cap_exceeded")?;
+            return Ok(true);
+        }
+        if let Some(code) = read_outcome(&run.exit_path) {
+            let summary = fs::read_to_string(&run.summary_path)
+                .ok()
+                .map(|text| sanitize_text(&text, 4000))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| {
+                    if code == 0 {
+                        String::from("completed")
+                    } else {
+                        format!("failed with exit {code}")
+                    }
+                });
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.exit_code = Some(code);
+                record.summary = summary;
+                record.status = if code == 0 {
+                    RunStatus::Done
+                } else {
+                    RunStatus::Failed
+                };
+                record.reason = if code == 0 {
+                    String::from("exit_0")
+                } else {
+                    format!("exit_{code}")
+                };
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(
+                id,
+                if code == 0 { "completed" } else { "failed" },
+                &format!("exit={code}"),
+            )?;
+            return Ok(true);
+        }
+        if let Some(pid) = run.pid
+            && !process_alive(pid)
+        {
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.status = RunStatus::Failed;
+                record.reason = String::from("process_missing");
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(id, "failed", "process_missing")?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// List runs after refreshing state.
@@ -1640,7 +1673,7 @@ pub struct WorkflowTemplate {
     pub phases: Vec<WorkflowPhase>,
 }
 
-fn workflow_schema() -> u32 {
+const fn workflow_schema() -> u32 {
     1
 }
 
@@ -1839,7 +1872,6 @@ impl DelegationManager {
     /// # Errors
     ///
     /// Returns validation, process or state errors.
-    #[allow(clippy::too_many_lines)]
     pub fn run_workflow(&mut self, template: WorkflowTemplate) -> Result<WorkflowRun, String> {
         template.validate()?;
         let started = now_ms();
@@ -1868,142 +1900,19 @@ impl DelegationManager {
                 template.phases.len()
             ),
         )?;
-        let mut phases = Vec::new();
-        let mut failed = false;
-        let mut reviewed = false;
-        let mut verified_gate = false;
-        let mut failure_reason = String::new();
-        for phase in &template.phases {
-            if failed {
-                phases.push(WorkflowPhaseRun {
-                    id: phase.id.clone(),
-                    title: phase.title.clone(),
-                    status: String::from("skipped"),
-                    reason: String::from("previous_phase_failed"),
-                    exit_code: None,
-                    review: phase.review,
-                    verify: phase.verify,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    artifact: phase.artifact.clone(),
-                });
-                continue;
-            }
-            Self::workflow_trace(
-                &mut trace,
-                &mut seq,
-                "phase_started",
-                Some(&phase.id),
-                "running",
-                &phase.title,
-            )?;
-            let stdout_path = scratch.join(format!("{}.stdout.log", phase.id));
-            let stderr_path = scratch.join(format!("{}.stderr.log", phase.id));
-            let stdout_file = private_log(&stdout_path.display().to_string())?;
-            let stderr_file = private_log(&stderr_path.display().to_string())?;
-            let mut command = Command::new(&phase.program);
-            command
-                .args(&phase.args)
-                .current_dir(&work_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(stdout_file))
-                .stderr(Stdio::from(stderr_file))
-                .env_clear()
-                .env(
-                    "PATH",
-                    std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin")),
-                )
-                .env("LANG", "C.UTF-8")
-                .env("HOME", scratch.join("home"))
-                .env("TMPDIR", scratch.join("tmp"))
-                .env("XDG_CACHE_HOME", scratch.join("cache"))
-                .env("AUTOMATA_WORKFLOW_ID", &id)
-                .env("AUTOMATA_WORKFLOW_TEMPLATE", &template.name)
-                .env("AUTOMATA_WORKFLOW_PHASE", &phase.id)
-                .env("AUTOMATA_WORKFLOW_WORKDIR", &work_dir);
-            let mut child = command
-                .spawn()
-                .map_err(|error| format!("cannot start workflow phase '{}': {error}", phase.id))?;
-            let limit = i64::try_from(self.limits.max_duration_ms).unwrap_or(i64::MAX);
-            let mut code = None;
-            let mut reason = String::from("completed");
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        code = status.code();
-                        if !status.success() {
-                            reason = format!(
-                                "exit_{}",
-                                code.map_or_else(|| String::from("signal"), |n| n.to_string())
-                            );
-                        }
-                        break;
-                    }
-                    Ok(None) => {
-                        if now_ms().saturating_sub(started) > limit {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            reason = String::from("time_cap_exceeded");
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    Err(error) => {
-                        reason = format!("wait_failed:{error}");
-                        break;
-                    }
-                }
-            }
-            let stdout = sanitize_text(&read_tail(&stdout_path.display().to_string(), 4000), 4000);
-            let stderr = sanitize_text(&read_tail(&stderr_path.display().to_string(), 4000), 4000);
-            let mut passed = reason == "completed";
-            if passed && let Some(artifact) = &phase.artifact {
-                let path = work_dir.join(artifact);
-                let valid = fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-                if !valid {
-                    passed = false;
-                    reason = format!("artifact_missing:{artifact}");
-                }
-            }
-            if phase.verify {
-                verified_gate = passed;
-            }
-            if phase.review && passed {
-                reviewed = true;
-            }
-            Self::workflow_trace(
-                &mut trace,
-                &mut seq,
-                if passed {
-                    "phase_passed"
-                } else {
-                    "phase_failed"
-                },
-                Some(&phase.id),
-                if passed { "passed" } else { "failed" },
-                &reason,
-            )?;
-            phases.push(WorkflowPhaseRun {
-                id: phase.id.clone(),
-                title: phase.title.clone(),
-                status: if passed {
-                    String::from("passed")
-                } else {
-                    String::from("failed")
-                },
-                reason: reason.clone(),
-                exit_code: code,
-                review: phase.review,
-                verify: phase.verify,
-                stdout,
-                stderr,
-                artifact: phase.artifact.clone(),
-            });
-            if !passed {
-                failed = true;
-                failure_reason = format!("phase '{}': {reason}", phase.id);
-            }
-        }
+        let limit = i64::try_from(self.limits.max_duration_ms).unwrap_or(i64::MAX);
+        let context = WorkflowPhaseContext {
+            template: &template,
+            scratch: &scratch,
+            work_dir: &work_dir,
+            id: &id,
+            started,
+            limit,
+        };
+        let (phases, failed, reviewed, verified_gate, failure_reason) =
+            Self::run_phases(&context, &mut trace, &mut seq)?;
+        let mut failed = failed;
+        let mut failure_reason = failure_reason;
         let mut artifacts = Vec::new();
         if !failed {
             collect_artifacts(&work_dir, &work_dir, &mut artifacts)?;
@@ -2058,15 +1967,217 @@ impl DelegationManager {
             started_at_ms: started,
             finished_at_ms: finished,
         };
+        self.persist_workflow_run(&run)?;
+        Ok(run)
+    }
+
+    fn persist_workflow_run(&self, run: &WorkflowRun) -> Result<(), String> {
         let mut runs = self.load_workflow_runs()?;
         runs.push(run.clone());
         if runs.len() > 100 {
             let drop = runs.len() - 100;
             runs.drain(..drop);
         }
-        write_private_json(&self.workflow_runs_path(), &runs)?;
-        Ok(run)
+        write_private_json(&self.workflow_runs_path(), &runs)
     }
+
+    fn run_phases(
+        context: &WorkflowPhaseContext<'_>,
+        trace: &mut fs::File,
+        seq: &mut u32,
+    ) -> Result<(Vec<WorkflowPhaseRun>, bool, bool, bool, String), String> {
+        let template = context.template;
+        let mut phases = Vec::new();
+        let mut failed = false;
+        let mut reviewed = false;
+        let mut verified_gate = false;
+        let mut failure_reason = String::new();
+        for phase in &template.phases {
+            if failed {
+                phases.push(skipped_phase(phase));
+                continue;
+            }
+            Self::workflow_trace(
+                trace,
+                seq,
+                "phase_started",
+                Some(&phase.id),
+                "running",
+                &phase.title,
+            )?;
+            let outcome = Self::execute_phase(context, phase)?;
+            if phase.verify {
+                verified_gate = outcome.passed;
+            }
+            if phase.review && outcome.passed {
+                reviewed = true;
+            }
+            Self::workflow_trace(
+                trace,
+                seq,
+                if outcome.passed {
+                    "phase_passed"
+                } else {
+                    "phase_failed"
+                },
+                Some(&phase.id),
+                if outcome.passed { "passed" } else { "failed" },
+                &outcome.reason,
+            )?;
+            phases.push(phase_run(phase, &outcome));
+            if !outcome.passed {
+                failed = true;
+                failure_reason = format!("phase '{}': {}", phase.id, outcome.reason);
+            }
+        }
+        Ok((phases, failed, reviewed, verified_gate, failure_reason))
+    }
+
+    fn execute_phase(
+        context: &WorkflowPhaseContext<'_>,
+        phase: &WorkflowPhase,
+    ) -> Result<PhaseOutcome, String> {
+        let scratch = context.scratch;
+        let work_dir = context.work_dir;
+        let template_name = &context.template.name;
+        let workflow_id = context.id;
+        let limit = context.limit;
+        let started = context.started;
+        let stdout_path = scratch.join(format!("{}.stdout.log", phase.id));
+        let stderr_path = scratch.join(format!("{}.stderr.log", phase.id));
+        let stdout_file = private_log(&stdout_path.display().to_string())?;
+        let stderr_file = private_log(&stderr_path.display().to_string())?;
+        let mut command = Command::new(&phase.program);
+        command
+            .args(&phase.args)
+            .current_dir(work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin")),
+            )
+            .env("LANG", "C.UTF-8")
+            .env("HOME", scratch.join("home"))
+            .env("TMPDIR", scratch.join("tmp"))
+            .env("XDG_CACHE_HOME", scratch.join("cache"))
+            .env("AUTOMATA_WORKFLOW_ID", workflow_id)
+            .env("AUTOMATA_WORKFLOW_TEMPLATE", template_name)
+            .env("AUTOMATA_WORKFLOW_PHASE", &phase.id)
+            .env("AUTOMATA_WORKFLOW_WORKDIR", work_dir);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot start workflow phase '{}': {error}", phase.id))?;
+        let (code, mut reason) = wait_for_phase(&mut child, limit, started);
+        let stdout = sanitize_text(&read_tail(&stdout_path.display().to_string(), 4000), 4000);
+        let stderr = sanitize_text(&read_tail(&stderr_path.display().to_string(), 4000), 4000);
+        let mut passed = reason == "completed";
+        if passed && let Some(artifact) = &phase.artifact {
+            let path = work_dir.join(artifact);
+            let valid = fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+            if !valid {
+                passed = false;
+                reason = format!("artifact_missing:{artifact}");
+            }
+        }
+        Ok(PhaseOutcome {
+            passed,
+            reason,
+            exit_code: code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+struct WorkflowPhaseContext<'a> {
+    template: &'a WorkflowTemplate,
+    scratch: &'a Path,
+    work_dir: &'a Path,
+    id: &'a str,
+    started: i64,
+    limit: i64,
+}
+
+struct PhaseOutcome {
+    passed: bool,
+    reason: String,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn skipped_phase(phase: &WorkflowPhase) -> WorkflowPhaseRun {
+    WorkflowPhaseRun {
+        id: phase.id.clone(),
+        title: phase.title.clone(),
+        status: String::from("skipped"),
+        reason: String::from("previous_phase_failed"),
+        exit_code: None,
+        review: phase.review,
+        verify: phase.verify,
+        stdout: String::new(),
+        stderr: String::new(),
+        artifact: phase.artifact.clone(),
+    }
+}
+
+fn phase_run(phase: &WorkflowPhase, outcome: &PhaseOutcome) -> WorkflowPhaseRun {
+    WorkflowPhaseRun {
+        id: phase.id.clone(),
+        title: phase.title.clone(),
+        status: if outcome.passed {
+            String::from("passed")
+        } else {
+            String::from("failed")
+        },
+        reason: outcome.reason.clone(),
+        exit_code: outcome.exit_code,
+        review: phase.review,
+        verify: phase.verify,
+        stdout: outcome.stdout.clone(),
+        stderr: outcome.stderr.clone(),
+        artifact: phase.artifact.clone(),
+    }
+}
+
+fn wait_for_phase(
+    child: &mut std::process::Child,
+    limit: i64,
+    started: i64,
+) -> (Option<i32>, String) {
+    let mut code = None;
+    let mut reason = String::from("completed");
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                code = status.code();
+                if !status.success() {
+                    reason = format!(
+                        "exit_{}",
+                        code.map_or_else(|| String::from("signal"), |n| n.to_string())
+                    );
+                }
+                break;
+            }
+            Ok(None) => {
+                if now_ms().saturating_sub(started) > limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    reason = String::from("time_cap_exceeded");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => {
+                reason = format!("wait_failed:{error}");
+                break;
+            }
+        }
+    }
+    (code, reason)
 }
 
 fn read_tail(path: &str, max_chars: usize) -> String {
@@ -2400,34 +2511,7 @@ fn run_delegate_verb(verb: &str, args: &[String]) -> Result<serde_json::Value, S
                 .map_err(|error| error.to_string())?,
         ),
         "limits" => {
-            let mut limits = manager.limits().clone();
-            let changed = options.max_concurrent.is_some()
-                || options.max_depth.is_some()
-                || options.max_children.is_some()
-                || options.budget_total.is_some()
-                || options.budget_run.is_some()
-                || options.duration_ms.is_some();
-            if let Some(value) = options.max_concurrent {
-                limits.max_concurrent = value;
-            }
-            if let Some(value) = options.max_depth {
-                limits.max_depth = value;
-            }
-            if let Some(value) = options.max_children {
-                limits.max_children_per_parent = value;
-            }
-            if let Some(value) = options.budget_total {
-                limits.budget_tokens_total = value;
-            }
-            if let Some(value) = options.budget_run {
-                limits.budget_tokens_per_run = value;
-            }
-            if let Some(value) = options.duration_ms {
-                limits.max_duration_ms = value;
-            }
-            if changed {
-                manager.set_limits(limits)?;
-            }
+            apply_limits(&mut manager, &options)?;
             Ok(serde_json::to_value(manager.limits()).map_err(|error| error.to_string())?)
         }
         "message-send" => {
@@ -2447,26 +2531,7 @@ fn run_delegate_verb(verb: &str, args: &[String]) -> Result<serde_json::Value, S
             )
         }
         "message-policy" => {
-            let mut policy = manager.message_policy()?;
-            let changed = options.allow_cross_session.is_some()
-                || options.allowed_sessions.is_some()
-                || options.max_messages.is_some()
-                || options.max_body.is_some();
-            if let Some(value) = options.allow_cross_session {
-                policy.allow_cross_session = value;
-            }
-            if let Some(value) = options.allowed_sessions {
-                policy.allowed_sessions = value;
-            }
-            if let Some(value) = options.max_messages {
-                policy.max_messages_per_minute = value;
-            }
-            if let Some(value) = options.max_body {
-                policy.max_body_chars = value;
-            }
-            if changed {
-                policy = manager.set_message_policy(policy)?;
-            }
+            let policy = apply_message_policy(&mut manager, &options)?;
             Ok(serde_json::to_value(policy).map_err(|error| error.to_string())?)
         }
         "message-audit" => Ok(serde_json::to_value(
@@ -2501,6 +2566,64 @@ fn run_delegate_verb(verb: &str, args: &[String]) -> Result<serde_json::Value, S
     }
 }
 
+fn apply_limits(manager: &mut DelegationManager, options: &DelegateOptions) -> Result<(), String> {
+    let mut limits = manager.limits().clone();
+    let changed = options.max_concurrent.is_some()
+        || options.max_depth.is_some()
+        || options.max_children.is_some()
+        || options.budget_total.is_some()
+        || options.budget_run.is_some()
+        || options.duration_ms.is_some();
+    if let Some(value) = options.max_concurrent {
+        limits.max_concurrent = value;
+    }
+    if let Some(value) = options.max_depth {
+        limits.max_depth = value;
+    }
+    if let Some(value) = options.max_children {
+        limits.max_children_per_parent = value;
+    }
+    if let Some(value) = options.budget_total {
+        limits.budget_tokens_total = value;
+    }
+    if let Some(value) = options.budget_run {
+        limits.budget_tokens_per_run = value;
+    }
+    if let Some(value) = options.duration_ms {
+        limits.max_duration_ms = value;
+    }
+    if changed {
+        manager.set_limits(limits)?;
+    }
+    Ok(())
+}
+
+fn apply_message_policy(
+    manager: &mut DelegationManager,
+    options: &DelegateOptions,
+) -> Result<MessagePolicy, String> {
+    let mut policy = manager.message_policy()?;
+    let changed = options.allow_cross_session.is_some()
+        || options.allowed_sessions.is_some()
+        || options.max_messages.is_some()
+        || options.max_body.is_some();
+    if let Some(value) = options.allow_cross_session {
+        policy.allow_cross_session = value;
+    }
+    if let Some(value) = &options.allowed_sessions {
+        policy.allowed_sessions.clone_from(value);
+    }
+    if let Some(value) = options.max_messages {
+        policy.max_messages_per_minute = value;
+    }
+    if let Some(value) = options.max_body {
+        policy.max_body_chars = value;
+    }
+    if changed {
+        policy = manager.set_message_policy(policy)?;
+    }
+    Ok(policy)
+}
 /// Run the delegation subcommand.
 pub fn main<I, S>(args: I) -> std::process::ExitCode
 where
@@ -2576,19 +2699,9 @@ mod tests {
         panic!("condition was not reached");
     }
 
-    #[test]
-    fn permissions_budget_isolation_summary_redaction_and_cancel_propagate()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = scratch("contract")?;
-        let mut manager = DelegationManager::open(&root)?;
-        manager.set_limits(DelegationLimits {
-            max_concurrent: 2,
-            max_depth: 2,
-            max_children_per_parent: 2,
-            budget_tokens_total: 4_000,
-            budget_tokens_per_run: 2_000,
-            max_duration_ms: 10_000,
-        })?;
+    fn start_parent_and_refusals(
+        manager: &mut DelegationManager,
+    ) -> Result<SubagentRun, Box<dyn std::error::Error>> {
         let (program, args) = shell("i=0; while [ ! -f stop.txt ]; do i=$((i+1)); done");
         let parent = manager.start(SubagentSpec {
             task: Some(String::from("parent coordinator")),
@@ -2670,9 +2783,15 @@ mod tests {
             .err()
             .ok_or("child of reviewer must fail")?;
         assert!(error.contains("delegate"), "{error}");
+        Ok(parent)
+    }
 
+    fn finish_child_and_check_redaction(
+        manager: &mut DelegationManager,
+        parent: &SubagentRun,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (program, args) = shell(
-            "printf 'summary sk-canary-0123456789' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 120 > \"$AUTOMATA_SUBAGENT_TOKENS\"; env > env.txt; printf child > child.txt",
+            "while [ ! -f go ]; do sleep 0.01; done; printf 'summary sk-canary-0123456789' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 120 > \"$AUTOMATA_SUBAGENT_TOKENS\"; env > env.txt; printf child > child.txt",
         );
         let child_spec = SubagentSpec {
             task: Some(String::from("review child")),
@@ -2701,6 +2820,7 @@ mod tests {
             child_limit.contains("children") || child_limit.contains("budget"),
             "{child_limit}"
         );
+        fs::write(Path::new(&child.context_dir).join("go"), "1")?;
         wait_until(|| {
             manager
                 .task(&child.id)
@@ -2728,7 +2848,13 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(events, vec!["spawned", "started", "completed"]);
+        Ok(())
+    }
 
+    fn cancel_parent_stops_children(
+        manager: &mut DelegationManager,
+        parent: &SubagentRun,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (program, args) = shell("i=0; while [ ! -f stop.txt ]; do i=$((i+1)); done");
         let long_child = SubagentSpec {
             task: Some(String::from("long child")),
@@ -2761,6 +2887,25 @@ mod tests {
             ..SubagentSpec::default()
         };
         assert!(manager.start(over).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_budget_isolation_summary_redaction_and_cancel_propagate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch("contract")?;
+        let mut manager = DelegationManager::open(&root)?;
+        manager.set_limits(DelegationLimits {
+            max_concurrent: 2,
+            max_depth: 2,
+            max_children_per_parent: 2,
+            budget_tokens_total: 4_000,
+            budget_tokens_per_run: 2_000,
+            max_duration_ms: 10_000,
+        })?;
+        let parent = start_parent_and_refusals(&mut manager)?;
+        finish_child_and_check_redaction(&mut manager, &parent)?;
+        cancel_parent_stops_children(&mut manager, &parent)?;
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

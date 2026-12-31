@@ -473,8 +473,8 @@ fn render_overview(root: &Path, answer: &Overview) -> String {
     let _ = writeln!(text, "matched: {}", answer.matched);
     let _ = writeln!(text, "clusters: {}", answer.clusters.len());
     let _ = writeln!(text, "coverage: {}", coverage_line(&answer.coverage));
-    let _ = writeln!(text, "truncated: {}", answer.truncated);
-    let _ = writeln!(text, "clamped: {}", answer.clamped);
+    let _ = writeln!(text, "truncated: {}", answer.cuts.truncated);
+    let _ = writeln!(text, "clamped: {}", answer.cuts.clamped);
     if let Some(aggregated) = &answer.aggregated {
         let _ = writeln!(
             text,
@@ -634,8 +634,8 @@ fn overview_json(answer: &Overview) -> serde_json::Value {
         "edges": answer.edges,
         "matched": answer.matched,
         "depth": answer.depth,
-        "truncated": answer.truncated,
-        "clamped": answer.clamped,
+        "truncated": answer.cuts.truncated,
+        "clamped": answer.cuts.clamped,
         "coverage": coverage_json(&answer.coverage),
         "clusters": clusters,
     })

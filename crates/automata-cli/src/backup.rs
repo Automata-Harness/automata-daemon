@@ -227,7 +227,6 @@ fn excluded_workspace_path(relative: &str) -> bool {
 fn collect_tree(
     root: &Path,
     base: &Path,
-    skip_derived: bool,
     scope: &str,
     out: &mut Vec<(String, String, PathBuf, u32)>,
 ) -> Result<(), String> {
@@ -256,16 +255,15 @@ fn collect_tree(
             .ok_or_else(|| format!("non-UTF-8 path in backup tree: {}", path.display()))?
             .replace('\\', "/");
         if metadata.is_dir() {
-            if skip_derived && scope == "workspace" && excluded_workspace_path(&format!("{text}/x"))
-            {
+            if scope == "workspace" && excluded_workspace_path(&format!("{text}/x")) {
                 continue;
             }
-            if skip_derived && scope == "global" && matches!(text.as_str(), "state" | "backups") {
+            if scope == "global" && matches!(text.as_str(), "state" | "backups") {
                 continue;
             }
-            collect_tree(root, &path, skip_derived, scope, out)?;
+            collect_tree(root, &path, scope, out)?;
         } else if metadata.is_file() {
-            if skip_derived && scope == "workspace" && excluded_workspace_path(&text) {
+            if scope == "workspace" && excluded_workspace_path(&text) {
                 continue;
             }
             if out.len() >= MAX_BACKUP_FILES {
@@ -315,11 +313,70 @@ fn write_file_checked(
     Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX), digest))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Whether a backup includes the global configuration directory.
+#[derive(Clone, Copy)]
+pub enum IncludeGlobal {
+    /// Workspace files only.
+    No,
+    /// Include global configuration files.
+    Yes,
+}
+
+/// Collect the workspace and, when asked, the global configuration files that
+/// a backup covers.
+fn collect_backup_sources(
+    root: &Path,
+    marker: &Path,
+    include_global: IncludeGlobal,
+    global_dir: Option<&Path>,
+) -> Result<Vec<(String, String, PathBuf, u32)>, String> {
+    let mut sources = Vec::new();
+    collect_tree(root, marker, "workspace", &mut sources)?;
+    if matches!(include_global, IncludeGlobal::Yes) {
+        let global = global_dir.map(absolute_path).ok_or_else(|| {
+            String::from("--include-global requested but no global config directory exists")
+        })?;
+        if !global.is_dir() {
+            return Err(format!(
+                "global config directory does not exist: {}",
+                global.display()
+            ));
+        }
+        collect_tree(&global, &global, "global", &mut sources)?;
+    }
+    Ok(sources)
+}
+
+/// Copy every collected file into the staging tree and describe what landed.
+fn write_backup_entries(
+    temp: &Path,
+    sources: &[(String, String, PathBuf, u32)],
+    fail_after: Option<usize>,
+) -> Result<(Vec<BackupEntry>, Option<String>), String> {
+    let mut written = 0usize;
+    let mut entries = Vec::new();
+    let mut event_log_digest = None;
+    for (scope, path, source, mode) in sources {
+        let destination = temp.join("files").join(scope).join(path);
+        let (size, digest) =
+            write_file_checked(source, &destination, *mode, &mut written, fail_after)?;
+        if scope == "workspace" && path.ends_with("/events.sqlite") && event_log_digest.is_none() {
+            event_log_digest = Some(digest.clone());
+        }
+        entries.push(BackupEntry {
+            scope: scope.clone(),
+            path: path.clone(),
+            size,
+            mode: *mode,
+            blake3: digest,
+        });
+    }
+    Ok((entries, event_log_digest))
+}
 fn create_backup_at(
     root: &Path,
     out: &Path,
-    include_global: bool,
+    include_global: IncludeGlobal,
     global_dir: Option<&Path>,
     fail_after: Option<usize>,
 ) -> Result<BackupReport, String> {
@@ -357,46 +414,13 @@ fn create_backup_at(
         .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
     set_private_dir(&temp)?;
     let result = (|| -> Result<BackupReport, String> {
-        let mut sources = Vec::new();
-        collect_tree(&root, &marker, true, "workspace", &mut sources)?;
-        if include_global {
-            let global = global_dir.map(absolute_path).ok_or_else(|| {
-                String::from("--include-global requested but no global config directory exists")
-            })?;
-            if !global.is_dir() {
-                return Err(format!(
-                    "global config directory does not exist: {}",
-                    global.display()
-                ));
-            }
-            collect_tree(&global, &global, true, "global", &mut sources)?;
-        }
-        let mut written = 0usize;
-        let mut entries = Vec::new();
-        let mut event_log_digest = None;
-        for (scope, path, source, mode) in &sources {
-            let destination = temp.join("files").join(scope).join(path);
-            let (size, digest) =
-                write_file_checked(source, &destination, *mode, &mut written, fail_after)?;
-            if scope == "workspace"
-                && path.ends_with("/events.sqlite")
-                && event_log_digest.is_none()
-            {
-                event_log_digest = Some(digest.clone());
-            }
-            entries.push(BackupEntry {
-                scope: scope.clone(),
-                path: path.clone(),
-                size,
-                mode: *mode,
-                blake3: digest,
-            });
-        }
+        let sources = collect_backup_sources(&root, &marker, include_global, global_dir)?;
+        let (mut entries, event_log_digest) = write_backup_entries(&temp, &sources, fail_after)?;
         entries.sort_by(|left, right| (&left.scope, &left.path).cmp(&(&right.scope, &right.path)));
         let manifest = BackupManifest {
             schema_version: BACKUP_SCHEMA_VERSION,
             created_ns: now_ns(),
-            include_global,
+            include_global: matches!(include_global, IncludeGlobal::Yes),
             entries: entries.clone(),
             excluded: vec![
                 String::from(".automata/index"),
@@ -452,7 +476,7 @@ fn create_backup_at(
 pub fn create_backup(
     root: &Path,
     out: &Path,
-    include_global: bool,
+    include_global: IncludeGlobal,
     global_dir: Option<&Path>,
 ) -> Result<BackupReport, String> {
     create_backup_at(root, out, include_global, global_dir, None)
@@ -595,9 +619,10 @@ fn stage_entries(
     from: &Path,
     root: &Path,
     global_dir: Option<&Path>,
-    restore_global: bool,
+    restore_global: RestoreGlobal,
     fail_after: Option<usize>,
 ) -> Result<StagedRestore, String> {
+    let restore_global = matches!(restore_global, RestoreGlobal::Yes);
     let marker = root.join(WORKSPACE_MARKER);
     let workspace_stage = next_temp_name(&marker, "restore");
     fs::create_dir_all(&workspace_stage)
@@ -731,6 +756,15 @@ fn restore_staged(
     Ok((previous_text, None))
 }
 
+/// Whether a restore replaces the global configuration directory.
+#[derive(Clone, Copy)]
+pub enum RestoreGlobal {
+    /// Restore workspace files only.
+    No,
+    /// Restore workspace and global files.
+    Yes,
+}
+
 /// Restore a verified backup into the workspace marker.
 ///
 /// # Errors
@@ -742,7 +776,7 @@ pub fn restore_backup(
     root: &Path,
     from: &Path,
     global_dir: Option<&Path>,
-    restore_global: bool,
+    restore_global: RestoreGlobal,
 ) -> Result<RestoreReport, String> {
     restore_backup_at(root, from, global_dir, restore_global, None)
 }
@@ -751,7 +785,7 @@ fn restore_backup_at(
     root: &Path,
     from: &Path,
     global_dir: Option<&Path>,
-    restore_global: bool,
+    restore_global: RestoreGlobal,
     fail_after: Option<usize>,
 ) -> Result<RestoreReport, String> {
     let root = absolute_path(root);
@@ -794,7 +828,7 @@ struct BackupOptions {
     root: Option<PathBuf>,
     out: Option<PathBuf>,
     include_global: bool,
-    json: bool,
+    output: output::OutputFormat,
     help: bool,
 }
 
@@ -803,7 +837,7 @@ fn parse_backup(args: &[String]) -> Result<BackupOptions, String> {
         root: None,
         out: None,
         include_global: false,
-        json: false,
+        output: output::OutputFormat::Text,
         help: false,
     };
     let mut index = 0;
@@ -811,7 +845,7 @@ fn parse_backup(args: &[String]) -> Result<BackupOptions, String> {
         match args[index].as_str() {
             "-h" | "--help" => options.help = true,
             "--include-global" => options.include_global = true,
-            "--json" => options.json = true,
+            "--json" => options.output = output::OutputFormat::Json,
             "--root" | "--out" => {
                 let flag = args[index].clone();
                 index += 1;
@@ -850,9 +884,14 @@ pub fn backup_main(args: &[String]) -> std::process::ExitCode {
             .join(format!("backup-{}", now_ns()))
     });
     let global = automata_config::global_config_dir();
-    match create_backup(&root, &out, options.include_global, global.as_deref()) {
+    let include_global = if options.include_global {
+        IncludeGlobal::Yes
+    } else {
+        IncludeGlobal::No
+    };
+    match create_backup(&root, &out, include_global, global.as_deref()) {
         Ok(report) => {
-            if options.json {
+            if options.output == output::OutputFormat::Json {
                 match serde_json::to_string(&report) {
                     Ok(text) => output::out(&format!("{text}\n")),
                     Err(error) => {
@@ -879,13 +918,18 @@ pub fn backup_main(args: &[String]) -> std::process::ExitCode {
     }
 }
 
-#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreMode {
+    Apply,
+    VerifyOnly,
+}
+
 struct RestoreOptions {
     root: Option<PathBuf>,
     from: Option<PathBuf>,
-    restore_global: bool,
-    verify_only: bool,
-    json: bool,
+    restore_global: RestoreGlobal,
+    mode: RestoreMode,
+    output: output::OutputFormat,
     help: bool,
 }
 
@@ -893,18 +937,18 @@ fn parse_restore(args: &[String]) -> Result<RestoreOptions, String> {
     let mut options = RestoreOptions {
         root: None,
         from: None,
-        restore_global: false,
-        verify_only: false,
-        json: false,
+        restore_global: RestoreGlobal::No,
+        mode: RestoreMode::Apply,
+        output: output::OutputFormat::Text,
         help: false,
     };
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "-h" | "--help" => options.help = true,
-            "--restore-global" => options.restore_global = true,
-            "--verify-only" => options.verify_only = true,
-            "--json" => options.json = true,
+            "--restore-global" => options.restore_global = RestoreGlobal::Yes,
+            "--verify-only" => options.mode = RestoreMode::VerifyOnly,
+            "--json" => options.output = output::OutputFormat::Json,
             "--root" | "--from" => {
                 let flag = args[index].clone();
                 index += 1;
@@ -944,7 +988,7 @@ pub fn restore_main(args: &[String]) -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     };
     let root = absolute_path(options.root.as_deref().unwrap_or_else(|| Path::new(".")));
-    if options.verify_only {
+    if options.mode == RestoreMode::VerifyOnly {
         match verify_backup(&from) {
             Ok((manifest, digest)) => {
                 let workspace_entries = manifest
@@ -962,7 +1006,7 @@ pub fn restore_main(args: &[String]) -> std::process::ExitCode {
                     previous_global: None,
                     manifest_digest: digest,
                 };
-                if options.json {
+                if options.output == output::OutputFormat::Json {
                     match serde_json::to_string(&report) {
                         Ok(text) => output::out(&format!("{text}\n")),
                         Err(error) => {
@@ -987,7 +1031,7 @@ pub fn restore_main(args: &[String]) -> std::process::ExitCode {
     let global = automata_config::global_config_dir();
     match restore_backup(&root, &from, global.as_deref(), options.restore_global) {
         Ok(report) => {
-            if options.json {
+            if options.output == output::OutputFormat::Json {
                 match serde_json::to_string(&report) {
                     Ok(text) => output::out(&format!("{text}\n")),
                     Err(error) => {
@@ -1023,40 +1067,41 @@ pub fn restore_main(args: &[String]) -> std::process::ExitCode {
 mod tests {
     use super::*;
 
-    fn write(path: &Path, bytes: &[u8]) {
+    fn write(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("parent");
+            fs::create_dir_all(parent)?;
         }
-        fs::write(path, bytes).expect("write");
+        fs::write(path, bytes)?;
+        Ok(())
     }
 
-    fn make_workspace(root: &Path, global: &Path) {
+    fn make_workspace(root: &Path, global: &Path) -> Result<(), Box<dyn std::error::Error>> {
         write(
             &root.join(".automata/config.toml"),
             b"schema_version = 1\n[git]\nhistory = \"rebase\"\n",
-        );
+        )?;
         write(
             &root.join(".automata/permissions.toml"),
             b"schema_version = 1\n[permissions]\nmode = \"ask\"\n",
-        );
+        )?;
         write(
             &root.join(".automata/sessions/sess_1/events.sqlite"),
             b"SQLite format 3\0event-log-bytes",
-        );
+        )?;
         write(
             &root.join(".automata/sessions/sess_1/events.sqlite-wal"),
             b"wal-bytes",
-        );
+        )?;
         write(
             &root.join(".automata/state/plugins/kv/probe/profile.json"),
             b"{\"count\":2}",
-        );
+        )?;
         write(
             &root.join(".automata/state/automations/state.json"),
             b"{\"automations\":[]}",
-        );
-        write(&root.join(".automata/checkpoints/cp1.toml"), b"checkpoint");
-        write(&root.join(".automata/plans/board.toml"), b"plan");
+        )?;
+        write(&root.join(".automata/checkpoints/cp1.toml"), b"checkpoint")?;
+        write(&root.join(".automata/plans/board.toml"), b"plan")?;
         for derived in [
             ".automata/index/walk.bin",
             ".automata/cache/compiled.bin",
@@ -1066,43 +1111,46 @@ mod tests {
             ".automata/state/backups/old.bak",
             ".automata/state/plugins/runtime/probe/tmp",
         ] {
-            write(&root.join(derived), b"derived");
+            write(&root.join(derived), b"derived")?;
         }
         write(
             &global.join("config.toml"),
             b"schema_version = 1\n[providers.default]\nkind = \"mock\"\n",
-        );
-        write(&global.join("credentials.toml"), b"secret-placeholder");
-        write(&global.join("trust.toml"), b"schema_version = 1\n");
+        )?;
+        write(&global.join("credentials.toml"), b"secret-placeholder")?;
+        write(&global.join("trust.toml"), b"schema_version = 1\n")?;
+        Ok(())
     }
 
-    fn copy_dir(source: &Path, destination: &Path) {
-        fs::create_dir_all(destination).expect("copy dir");
-        for entry in fs::read_dir(source).expect("read") {
-            let entry = entry.expect("entry");
+    fn copy_dir(source: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
             let target = destination.join(entry.file_name());
             if entry.path().is_dir() {
-                copy_dir(&entry.path(), &target);
+                copy_dir(&entry.path(), &target)?;
             } else {
-                fs::copy(entry.path(), target).expect("copy");
+                fs::copy(entry.path(), target)?;
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn backup_restore_roundtrip_verifies_checksums_and_keeps_previous_marker() {
-        let fixture = automata_testkit::TempDir::new("backup-roundtrip").expect("temp");
+    fn backup_restore_roundtrip_verifies_checksums_and_keeps_previous_marker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = automata_testkit::TempDir::new("backup-roundtrip")?;
         let root = fixture.join("workspace");
-        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&root)?;
         let global = fixture.join("global");
-        fs::create_dir_all(&global).expect("global");
-        make_workspace(&root, &global);
+        fs::create_dir_all(&global)?;
+        make_workspace(&root, &global)?;
         let backup = fixture.join("backup");
-        let report = create_backup(&root, &backup, true, Some(&global)).expect("backup");
+        let report = create_backup(&root, &backup, IncludeGlobal::Yes, Some(&global))?;
         assert_eq!(report.workspace_entries, 8);
         assert_eq!(report.global_entries, 3);
         assert!(report.event_log_digest.is_some());
-        let manifest_text = fs::read_to_string(backup.join("manifest.json")).expect("manifest");
+        let manifest_text = fs::read_to_string(backup.join("manifest.json"))?;
         for excluded in [
             "index",
             "cache",
@@ -1116,123 +1164,123 @@ mod tests {
                 "derived path leaked into backup: {excluded}\n{manifest_text}"
             );
         }
-        let (manifest, digest) = verify_backup(&backup).expect("verify");
+        let (manifest, digest) = verify_backup(&backup)?;
         assert_eq!(manifest.schema_version, BACKUP_SCHEMA_VERSION);
         assert_eq!(digest, report.manifest_digest);
 
-        write(&root.join(".automata/config.toml"), b"mutated");
+        write(&root.join(".automata/config.toml"), b"mutated")?;
         write(
             &root.join(".automata/sessions/sess_1/events.sqlite"),
             b"mutated-db",
-        );
-        write(&global.join("config.toml"), b"mutated-global");
-        let restored = restore_backup(&root, &backup, Some(&global), true).expect("restore");
+        )?;
+        write(&global.join("config.toml"), b"mutated-global")?;
+        let restored = restore_backup(&root, &backup, Some(&global), RestoreGlobal::Yes)?;
         assert!(restored.restored);
         assert_eq!(
-            fs::read(root.join(".automata/config.toml")).expect("config"),
+            fs::read(root.join(".automata/config.toml"))?,
             b"schema_version = 1\n[git]\nhistory = \"rebase\"\n"
         );
         assert_eq!(
-            fs::read(root.join(".automata/sessions/sess_1/events.sqlite")).expect("db"),
+            fs::read(root.join(".automata/sessions/sess_1/events.sqlite"))?,
             b"SQLite format 3\0event-log-bytes"
         );
         assert_eq!(
-            fs::read(root.join(".automata/sessions/sess_1/events.sqlite-wal")).expect("wal"),
+            fs::read(root.join(".automata/sessions/sess_1/events.sqlite-wal"))?,
             b"wal-bytes"
         );
         assert_eq!(
-            fs::read(global.join("credentials.toml")).expect("credentials"),
+            fs::read(global.join("credentials.toml"))?,
             b"secret-placeholder"
         );
-        let previous = restored.previous_marker.expect("previous marker");
+        let previous = restored.previous_marker.ok_or("previous marker")?;
         assert_eq!(
-            fs::read(Path::new(&previous).join("config.toml")).expect("previous config"),
+            fs::read(Path::new(&previous).join("config.toml"))?,
             b"mutated"
         );
         assert!(restored.previous_global.is_some());
         assert!(!root.join(".automata/index/walk.bin").exists());
+        Ok(())
     }
 
     #[test]
-    fn tampered_missing_extra_and_newer_manifest_backups_are_refused() {
-        let fixture = automata_testkit::TempDir::new("backup-tamper").expect("temp");
+    fn tampered_missing_extra_and_newer_manifest_backups_are_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = automata_testkit::TempDir::new("backup-tamper")?;
         let root = fixture.join("workspace");
-        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&root)?;
         let global = fixture.join("global");
-        fs::create_dir_all(&global).expect("global");
-        make_workspace(&root, &global);
+        fs::create_dir_all(&global)?;
+        make_workspace(&root, &global)?;
         let good = fixture.join("good");
-        create_backup(&root, &good, false, None).expect("backup");
-        let before = fs::read(root.join(".automata/config.toml")).expect("before");
+        create_backup(&root, &good, IncludeGlobal::No, None)?;
+        let before = fs::read(root.join(".automata/config.toml"))?;
 
         let tampered = fixture.join("tampered");
-        copy_dir(&good, &tampered);
+        copy_dir(&good, &tampered)?;
         let file = tampered.join("files/workspace/.automata/config.toml");
-        let mut bytes = fs::read(&file).expect("bytes");
+        let mut bytes = fs::read(&file)?;
         bytes.push(b'x');
-        fs::write(&file, bytes).expect("tamper");
-        let error = restore_backup(&root, &tampered, None, false).expect_err("tamper refused");
+        fs::write(&file, bytes)?;
+        let error = restore_backup(&root, &tampered, None, RestoreGlobal::No)
+            .err()
+            .ok_or("tamper refused")?;
         assert!(
             error.contains("size mismatch") || error.contains("checksum"),
             "{error}"
         );
-        assert_eq!(
-            fs::read(root.join(".automata/config.toml")).expect("unchanged"),
-            before
-        );
+        assert_eq!(fs::read(root.join(".automata/config.toml"))?, before);
 
         let missing = fixture.join("missing");
-        copy_dir(&good, &missing);
-        fs::remove_file(missing.join("files/workspace/.automata/permissions.toml"))
-            .expect("remove");
+        copy_dir(&good, &missing)?;
+        fs::remove_file(missing.join("files/workspace/.automata/permissions.toml"))?;
         assert!(verify_backup(&missing).is_err());
 
         let extra = fixture.join("extra");
-        copy_dir(&good, &extra);
+        copy_dir(&good, &extra)?;
         write(
             &extra.join("files/workspace/.automata/unsigned.txt"),
             b"unsigned",
-        );
-        let error = verify_backup(&extra).expect_err("extra refused");
+        )?;
+        let error = verify_backup(&extra).err().ok_or("extra refused")?;
         assert!(error.contains("unsigned extra file"), "{error}");
 
         let corrupt = fixture.join("corrupt");
-        copy_dir(&good, &corrupt);
-        write(&corrupt.join("manifest.json"), b"{}");
+        copy_dir(&good, &corrupt)?;
+        write(&corrupt.join("manifest.json"), b"{}")?;
         assert!(verify_backup(&corrupt).is_err());
 
         let newer = fixture.join("newer");
-        copy_dir(&good, &newer);
+        copy_dir(&good, &newer)?;
         let mut manifest: BackupManifest =
-            serde_json::from_slice(&fs::read(newer.join("manifest.json")).expect("manifest"))
-                .expect("parse");
+            serde_json::from_slice(&fs::read(newer.join("manifest.json"))?)?;
         manifest.schema_version = BACKUP_SCHEMA_VERSION + 1;
-        let bytes = serde_json::to_vec_pretty(&manifest).expect("encode");
-        fs::write(newer.join("manifest.json"), &bytes).expect("write manifest");
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        fs::write(newer.join("manifest.json"), &bytes)?;
         fs::write(
             newer.join("manifest.blake3"),
             format!("{}\n", blake3::hash(&bytes).to_hex()),
-        )
-        .expect("write manifest digest");
-        let error = verify_backup(&newer).expect_err("newer schema refused");
+        )?;
+        let error = verify_backup(&newer).err().ok_or("newer schema refused")?;
         assert!(error.contains("newer than supported"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn simulated_disk_full_leaves_no_partial_backup_or_restore() {
-        let fixture = automata_testkit::TempDir::new("backup-disk-full").expect("temp");
+    fn simulated_disk_full_leaves_no_partial_backup_or_restore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = automata_testkit::TempDir::new("backup-disk-full")?;
         let root = fixture.join("workspace");
-        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&root)?;
         let global = fixture.join("global");
-        fs::create_dir_all(&global).expect("global");
-        make_workspace(&root, &global);
+        fs::create_dir_all(&global)?;
+        make_workspace(&root, &global)?;
         let failed = fixture.join("failed-backup");
-        let error = create_backup_at(&root, &failed, false, None, Some(1))
-            .expect_err("simulated disk full");
+        let error = create_backup_at(&root, &failed, IncludeGlobal::No, None, Some(1))
+            .err()
+            .ok_or("simulated disk full")?;
         assert!(error.contains("simulated disk full"), "{error}");
         assert!(!failed.exists(), "no partial backup output");
-        let leftovers: Vec<_> = fs::read_dir(fixture.path())
-            .expect("read")
+        let leftovers: Vec<_> = fs::read_dir(fixture.path())?
             .filter_map(Result::ok)
             .filter(|entry| {
                 entry
@@ -1247,17 +1295,14 @@ mod tests {
         );
 
         let good = fixture.join("good");
-        create_backup(&root, &good, false, None).expect("backup");
-        let before = fs::read(root.join(".automata/config.toml")).expect("before");
-        let error =
-            restore_backup_at(&root, &good, None, false, Some(1)).expect_err("simulated disk full");
+        create_backup(&root, &good, IncludeGlobal::No, None)?;
+        let before = fs::read(root.join(".automata/config.toml"))?;
+        let error = restore_backup_at(&root, &good, None, RestoreGlobal::No, Some(1))
+            .err()
+            .ok_or("simulated disk full")?;
         assert!(error.contains("simulated disk full"), "{error}");
-        assert_eq!(
-            fs::read(root.join(".automata/config.toml")).expect("unchanged"),
-            before
-        );
-        let restore_leftovers: Vec<_> = fs::read_dir(&root)
-            .expect("read")
+        assert_eq!(fs::read(root.join(".automata/config.toml"))?, before);
+        let restore_leftovers: Vec<_> = fs::read_dir(&root)?
             .filter_map(Result::ok)
             .filter(|entry| {
                 entry
@@ -1270,26 +1315,27 @@ mod tests {
             restore_leftovers.is_empty(),
             "restore staging cleaned after failure: {restore_leftovers:?}"
         );
+        Ok(())
     }
 
     #[test]
-    fn verify_only_and_existing_output_refusal() {
-        let fixture = automata_testkit::TempDir::new("backup-verify-only").expect("temp");
+    fn verify_only_and_existing_output_refusal() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = automata_testkit::TempDir::new("backup-verify-only")?;
         let root = fixture.join("workspace");
-        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&root)?;
         let global = fixture.join("global");
-        fs::create_dir_all(&global).expect("global");
-        make_workspace(&root, &global);
+        fs::create_dir_all(&global)?;
+        make_workspace(&root, &global)?;
         let backup = fixture.join("backup");
-        create_backup(&root, &backup, false, None).expect("backup");
-        let error = create_backup(&root, &backup, false, None).expect_err("existing refused");
+        create_backup(&root, &backup, IncludeGlobal::No, None)?;
+        let error = create_backup(&root, &backup, IncludeGlobal::No, None)
+            .err()
+            .ok_or("existing refused")?;
         assert!(error.contains("already exists"), "{error}");
-        write(&root.join(".automata/config.toml"), b"changed");
-        let (manifest, _) = verify_backup(&backup).expect("verify");
+        write(&root.join(".automata/config.toml"), b"changed")?;
+        let (manifest, _) = verify_backup(&backup)?;
         assert_ne!(manifest.entries.len(), 0);
-        assert_eq!(
-            fs::read(root.join(".automata/config.toml")).expect("unchanged"),
-            b"changed"
-        );
+        assert_eq!(fs::read(root.join(".automata/config.toml"))?, b"changed");
+        Ok(())
     }
 }

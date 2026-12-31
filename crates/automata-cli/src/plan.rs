@@ -353,7 +353,7 @@ struct Changes {
 
 impl Changes {
     /// Whether any change was named.
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.description.is_none()
             && self.acceptance.is_none()

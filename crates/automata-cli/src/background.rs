@@ -137,13 +137,13 @@ pub enum TaskStatus {
 impl TaskStatus {
     /// Whether the task still occupies a concurrency slot.
     #[must_use]
-    pub fn is_active(self) -> bool {
+    pub const fn is_active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::Paused)
     }
 
     /// Whether a process slot is held.
     #[must_use]
-    pub fn holds_lane(self) -> bool {
+    pub const fn holds_lane(self) -> bool {
         matches!(self, Self::Running | Self::Paused)
     }
 }
@@ -230,7 +230,7 @@ impl TaskSpec {
 
     /// Set priority.
     #[must_use]
-    pub fn priority(mut self, priority: u8) -> Self {
+    pub const fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
@@ -244,7 +244,7 @@ impl TaskSpec {
 
     /// Set token reservation.
     #[must_use]
-    pub fn budget(mut self, tokens: u64) -> Self {
+    pub const fn budget(mut self, tokens: u64) -> Self {
         self.budget_tokens = Some(tokens);
         self
     }
@@ -328,6 +328,15 @@ pub struct RecoveryReport {
     pub dirty: Vec<String>,
 }
 
+/// Whether cleanup may discard uncommitted changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupForce {
+    /// Refuse a dirty worktree.
+    No,
+    /// Remove a dirty worktree with `--force`.
+    Yes,
+}
+
 /// File-backed background worker manager.
 #[derive(Debug, Clone)]
 pub struct BackgroundManager {
@@ -391,7 +400,7 @@ impl BackgroundManager {
 
     /// Current limits.
     #[must_use]
-    pub fn limits(&self) -> &Limits {
+    pub const fn limits(&self) -> &Limits {
         &self.limits
     }
 
@@ -461,7 +470,6 @@ impl BackgroundManager {
     /// # Errors
     ///
     /// Returns validation, git or persistence errors.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn start(&mut self, spec: TaskSpec) -> Result<TaskRecord, String> {
         self.refresh()?;
         validate_spec(&spec)?;
@@ -471,6 +479,119 @@ impl BackgroundManager {
                 spec.worker
             ));
         }
+        let (depth, budget) = self.admit(&spec)?;
+        let TaskSpec {
+            title,
+            worker,
+            program,
+            args,
+            brief,
+            env,
+            priority,
+            budget_tokens: _,
+            network,
+            parent,
+        } = spec;
+        let id = self.next_id();
+        let base_commit = run_git(&self.root, &["rev-parse", "HEAD"])?;
+        let worktree = self.create_task_worktree(&id, &base_commit)?;
+        let branch = format!("bg/{id}");
+        let worktree_text = worktree.display().to_string();
+        let branch_text = branch.clone();
+        let scratch = self.task_scratch(&id);
+        let brief_path = scratch.join("brief.txt");
+        let inbox_path = scratch.join("inbox.log");
+        let artifacts_dir = scratch.join("artifacts");
+        let stdout_log = scratch.join("stdout.log");
+        let stderr_log = scratch.join("stderr.log");
+        let exit_path = scratch.join("exit");
+        let created = now_ms();
+        let result = (|| -> Result<TaskRecord, String> {
+            fs::create_dir_all(&artifacts_dir)
+                .map_err(|error| format!("cannot create artifacts dir: {error}"))?;
+            fs::write(&brief_path, brief.as_bytes())
+                .map_err(|error| format!("cannot write brief: {error}"))?;
+            fs::write(&inbox_path, b"").map_err(|error| format!("cannot write inbox: {error}"))?;
+            Ok(TaskRecord {
+                id: id.clone(),
+                title,
+                worker,
+                status: TaskStatus::Queued,
+                reason: String::from("queued"),
+                program,
+                args,
+                env,
+                brief_path: brief_path.display().to_string(),
+                worktree: worktree.display().to_string(),
+                branch: branch.clone(),
+                base_commit: base_commit.clone(),
+                pid: None,
+                created_at_ms: created,
+                started_at_ms: None,
+                finished_at_ms: None,
+                updated_at_ms: created,
+                priority,
+                budget_tokens: budget,
+                depth,
+                parent,
+                network,
+                steer_count: 0,
+                exit_code: None,
+                cleaned: false,
+                stdout_log: stdout_log.display().to_string(),
+                stderr_log: stderr_log.display().to_string(),
+                scratch_dir: scratch.display().to_string(),
+                inbox_path: inbox_path.display().to_string(),
+                exit_path: exit_path.display().to_string(),
+                artifacts_dir: artifacts_dir.display().to_string(),
+            })
+        })();
+        match result {
+            Ok(record) => {
+                self.tasks.insert(id.clone(), record);
+                self.save_tasks()?;
+                self.schedule()?;
+                self.tasks
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| String::from("started task disappeared"))
+            }
+            Err(error) => {
+                let _ = run_git(
+                    &self.root,
+                    &["worktree", "remove", "--force", &worktree_text],
+                );
+                let _ = run_git(&self.root, &["branch", "-D", &branch_text]);
+                Err(error)
+            }
+        }
+    }
+
+    fn create_task_worktree(&self, id: &str, base_commit: &str) -> Result<PathBuf, String> {
+        let worktree = self.worktree_path(id);
+        let branch = format!("bg/{id}");
+        if let Some(parent) = worktree.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        let worktree_text = worktree.display().to_string();
+        run_git(
+            &self.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                &worktree_text,
+                base_commit,
+            ],
+        )?;
+        Ok(worktree)
+    }
+
+    /// Check the delegation depth, queue capacity and budget of one task.
+    fn admit(&self, spec: &TaskSpec) -> Result<(u32, u64), String> {
         let depth = if let Some(parent) = &spec.parent {
             let parent_task = self
                 .tasks
@@ -506,95 +627,7 @@ impl BackgroundManager {
                 self.limits.budget_tokens_total
             ));
         }
-        let id = self.next_id();
-        let base_commit = run_git(&self.root, &["rev-parse", "HEAD"])?;
-        let worktree = self.worktree_path(&id);
-        let branch = format!("bg/{id}");
-        if let Some(parent) = worktree.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-        let worktree_text = worktree.display().to_string();
-        let branch_text = branch.clone();
-        run_git(
-            &self.root,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                &branch_text,
-                &worktree_text,
-                &base_commit,
-            ],
-        )?;
-        let scratch = self.task_scratch(&id);
-        let brief_path = scratch.join("brief.txt");
-        let inbox_path = scratch.join("inbox.log");
-        let artifacts_dir = scratch.join("artifacts");
-        let stdout_log = scratch.join("stdout.log");
-        let stderr_log = scratch.join("stderr.log");
-        let exit_path = scratch.join("exit");
-        let created = now_ms();
-        let result = (|| -> Result<TaskRecord, String> {
-            fs::create_dir_all(&artifacts_dir)
-                .map_err(|error| format!("cannot create artifacts dir: {error}"))?;
-            fs::write(&brief_path, spec.brief.as_bytes())
-                .map_err(|error| format!("cannot write brief: {error}"))?;
-            fs::write(&inbox_path, b"").map_err(|error| format!("cannot write inbox: {error}"))?;
-            Ok(TaskRecord {
-                id: id.clone(),
-                title: spec.title.clone(),
-                worker: spec.worker,
-                status: TaskStatus::Queued,
-                reason: String::from("queued"),
-                program: spec.program.clone(),
-                args: spec.args.clone(),
-                env: spec.env.clone(),
-                brief_path: brief_path.display().to_string(),
-                worktree: worktree.display().to_string(),
-                branch: branch.clone(),
-                base_commit: base_commit.clone(),
-                pid: None,
-                created_at_ms: created,
-                started_at_ms: None,
-                finished_at_ms: None,
-                updated_at_ms: created,
-                priority: spec.priority,
-                budget_tokens: budget,
-                depth,
-                parent: spec.parent.clone(),
-                network: spec.network.clone(),
-                steer_count: 0,
-                exit_code: None,
-                cleaned: false,
-                stdout_log: stdout_log.display().to_string(),
-                stderr_log: stderr_log.display().to_string(),
-                scratch_dir: scratch.display().to_string(),
-                inbox_path: inbox_path.display().to_string(),
-                exit_path: exit_path.display().to_string(),
-                artifacts_dir: artifacts_dir.display().to_string(),
-            })
-        })();
-        match result {
-            Ok(record) => {
-                self.tasks.insert(id.clone(), record);
-                self.save_tasks()?;
-                self.schedule()?;
-                self.tasks
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| String::from("started task disappeared"))
-            }
-            Err(error) => {
-                let _ = run_git(
-                    &self.root,
-                    &["worktree", "remove", "--force", &worktree_text],
-                );
-                let _ = run_git(&self.root, &["branch", "-D", &branch_text]);
-                Err(error)
-            }
-        }
+        Ok((depth, budget))
     }
 }
 fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
@@ -1187,13 +1220,13 @@ impl BackgroundManager {
                 continue;
             }
             let file_path = worktree.join(relative);
-            let preview = fs::read(&file_path)
-                .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]).to_string())
-                .unwrap_or_default();
+            let preview = fs::read(&file_path).map_or_default(|bytes| {
+                String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]).to_string()
+            });
             untracked.push(serde_json::json!({
                 "path": relative,
                 "preview": preview,
-                "truncated": fs::metadata(&file_path).map(|meta| meta.len() > 16_384).unwrap_or(true),
+                "truncated": fs::metadata(&file_path).map_or(true, |meta| meta.len() > 16_384),
             }));
         }
         Ok(serde_json::json!({
@@ -1212,7 +1245,7 @@ impl BackgroundManager {
     /// # Errors
     ///
     /// Returns state or git errors; a dirty worktree is refused without `force`.
-    pub fn cleanup(&mut self, id: &str, force: bool) -> Result<TaskRecord, String> {
+    pub fn cleanup(&mut self, id: &str, force: CleanupForce) -> Result<TaskRecord, String> {
         self.refresh()?;
         let task = self
             .tasks
@@ -1225,14 +1258,15 @@ impl BackgroundManager {
         let worktree = PathBuf::from(&task.worktree);
         if worktree.is_dir() {
             let status = run_git(&worktree, &["status", "--short"]).unwrap_or_default();
-            if !status.trim().is_empty() && !force {
+            let force_all = matches!(force, CleanupForce::Yes);
+            if !status.trim().is_empty() && !force_all {
                 return Err(format!(
                     "task {id} worktree has uncommitted changes; use force to discard"
                 ));
             }
             let worktree_text = task.worktree;
             let mut args = vec!["worktree", "remove"];
-            if force || !status.trim().is_empty() {
+            if force_all || !status.trim().is_empty() {
                 args.push("--force");
             }
             args.push(&worktree_text);
@@ -1293,7 +1327,7 @@ impl BackgroundManager {
             let clean = run_git(&worktree, &["status", "--short"])
                 .is_ok_and(|status| status.trim().is_empty());
             if clean {
-                match self.cleanup(id, false) {
+                match self.cleanup(id, CleanupForce::No) {
                     Ok(_) => report.cleaned.push(id.clone()),
                     Err(error) => return Err(format!("recover cleanup {id}: {error}")),
                 }
@@ -1458,6 +1492,38 @@ fn required_id(options: &CliOptions, verb: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{verb} requires --id <id>"))
 }
 
+fn apply_limits(manager: &mut BackgroundManager, options: &CliOptions) -> Result<(), String> {
+    let update = options.max_concurrency.is_some()
+        || options.max_depth.is_some()
+        || options.queue_capacity.is_some()
+        || options.rate_limit.is_some()
+        || options.budget_total.is_some()
+        || options.budget_task.is_some();
+    if update {
+        let mut limits = manager.limits().clone();
+        if let Some(value) = options.max_concurrency {
+            limits.max_concurrency = value;
+        }
+        if let Some(value) = options.max_depth {
+            limits.max_depth = value;
+        }
+        if let Some(value) = options.queue_capacity {
+            limits.queue_capacity = value;
+        }
+        if let Some(value) = options.rate_limit {
+            limits.rate_limit_per_minute = value;
+        }
+        if let Some(value) = options.budget_total {
+            limits.budget_tokens_total = value;
+        }
+        if let Some(value) = options.budget_task {
+            limits.budget_tokens_per_task = value;
+        }
+        manager.set_limits(limits)?;
+    }
+    Ok(())
+}
+
 fn run_bg_verb(verb: &str, args: &[String]) -> Result<(serde_json::Value, i64), String> {
     let options = parse_bg_options(args)?;
     let root = options
@@ -1532,39 +1598,19 @@ fn run_bg_verb(verb: &str, args: &[String]) -> Result<(serde_json::Value, i64), 
         }
         "cleanup" => {
             let id = required_id(&options, verb)?;
-            serde_json::to_value(manager.cleanup(&id, options.force)?)
-                .map_err(|error| error.to_string())?
+            serde_json::to_value(manager.cleanup(
+                &id,
+                if options.force {
+                    CleanupForce::Yes
+                } else {
+                    CleanupForce::No
+                },
+            )?)
+            .map_err(|error| error.to_string())?
         }
         "recover" => serde_json::to_value(manager.recover()?).map_err(|error| error.to_string())?,
         "limits" => {
-            let update = options.max_concurrency.is_some()
-                || options.max_depth.is_some()
-                || options.queue_capacity.is_some()
-                || options.rate_limit.is_some()
-                || options.budget_total.is_some()
-                || options.budget_task.is_some();
-            if update {
-                let mut limits = manager.limits().clone();
-                if let Some(value) = options.max_concurrency {
-                    limits.max_concurrency = value;
-                }
-                if let Some(value) = options.max_depth {
-                    limits.max_depth = value;
-                }
-                if let Some(value) = options.queue_capacity {
-                    limits.queue_capacity = value;
-                }
-                if let Some(value) = options.rate_limit {
-                    limits.rate_limit_per_minute = value;
-                }
-                if let Some(value) = options.budget_total {
-                    limits.budget_tokens_total = value;
-                }
-                if let Some(value) = options.budget_task {
-                    limits.budget_tokens_per_task = value;
-                }
-                manager.set_limits(limits)?;
-            }
+            apply_limits(&mut manager, &options)?;
             serde_json::to_value(manager.limits()).map_err(|error| error.to_string())?
         }
         other => return Err(format!("unknown bg verb {other}")),
@@ -1628,23 +1674,23 @@ mod tests {
             now_ms()
         ));
         fs::create_dir_all(&root)?;
-        git(&root, &["init", "-q"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["init", "-q"])?;
+        git(&root, &["config", "user.email", "test@example.com"])?;
+        git(&root, &["config", "user.name", "Test"])?;
         fs::write(root.join("README.md"), "fixture\n")?;
-        git(&root, &["add", "README.md"]);
-        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["add", "README.md"])?;
+        git(&root, &["commit", "-q", "-m", "init"])?;
         Ok(root)
     }
 
-    fn git(root: &Path, args: &[&str]) {
+    fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
         let status = Command::new("git")
             .arg("-C")
             .arg(root)
             .args(args)
-            .status()
-            .expect("git command starts");
+            .status()?;
         assert!(status.success(), "git {args:?} failed");
+        Ok(())
     }
 
     fn wait_script(marker: &str) -> Vec<String> {
@@ -1727,9 +1773,9 @@ mod tests {
         assert!(!env_text.contains("OPENAI_API_KEY"), "{env_text}");
         assert!(env_text.contains("AUTOMATA_NETWORK=off"), "{env_text}");
         assert!(fs::read_to_string(one_tree.join("steered.txt"))?.contains("hello one"));
-        assert!(manager.cleanup(&first.id, false).is_err());
-        manager.cleanup(&first.id, true)?;
-        manager.cleanup(&second.id, true)?;
+        assert!(manager.cleanup(&first.id, CleanupForce::No).is_err());
+        manager.cleanup(&first.id, CleanupForce::Yes)?;
+        manager.cleanup(&second.id, CleanupForce::Yes)?;
         assert!(!one_tree.exists());
         assert!(!two_tree.exists());
         let branches = Command::new("git")
@@ -1790,9 +1836,9 @@ mod tests {
         for task in manager.list()? {
             assert_eq!(task.status, TaskStatus::Cancelled, "{task:?}");
         }
-        manager.cleanup(&first.id, true)?;
-        manager.cleanup(&forked.id, true)?;
-        manager.cleanup(&second.id, true)?;
+        manager.cleanup(&first.id, CleanupForce::Yes)?;
+        manager.cleanup(&forked.id, CleanupForce::Yes)?;
+        manager.cleanup(&second.id, CleanupForce::Yes)?;
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

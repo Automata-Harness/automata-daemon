@@ -479,8 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn kill_signal_restarts_with_backoff_then_reports_crash_loop() {
-        let fixture = automata_testkit::TempDir::new("supervise-crash").expect("temp");
+    fn kill_signal_restarts_with_backoff_then_reports_crash_loop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = automata_testkit::TempDir::new("supervise-crash")?;
         let health_path = fixture.join("health.json");
         let policy = RestartPolicy {
             max_restarts: 2,
@@ -492,15 +493,13 @@ mod tests {
         let mut delays = Vec::new();
         let outcome = supervise_with(factory.as_mut(), policy, &health_path, |delay| {
             delays.push(delay);
-        })
-        .expect("supervise");
+        })?;
         assert_eq!(delays, vec![1, 2]);
         assert_eq!(outcome.exit_code, 1);
         assert_eq!(outcome.health.state, "crash_loop");
         assert_eq!(outcome.health.restarts, 2);
         assert_eq!(outcome.health.total_failures, 3);
-        let stored: HealthRecord =
-            serde_json::from_slice(&fs::read(&health_path).expect("health")).expect("parse");
+        let stored: HealthRecord = serde_json::from_slice(&fs::read(&health_path)?)?;
         assert_eq!(stored.state, "crash_loop");
         assert_eq!(stored.pid, None);
         assert!(
@@ -509,11 +508,13 @@ mod tests {
                 .as_deref()
                 .is_some_and(|text| text.contains("signal"))
         );
+        Ok(())
     }
 
     #[test]
-    fn clean_exit_stops_and_refusal_code_two_does_not_restart() {
-        let fixture = automata_testkit::TempDir::new("supervise-clean").expect("temp");
+    fn clean_exit_stops_and_refusal_code_two_does_not_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = automata_testkit::TempDir::new("supervise-clean")?;
         let clean_path = fixture.join("clean.json");
         let policy = RestartPolicy {
             max_restarts: 3,
@@ -524,19 +525,18 @@ mod tests {
         let mut clean = shell_child("exit 0");
         let outcome = supervise_with(clean.as_mut(), policy, &clean_path, |_| {
             panic!("clean exit must not sleep")
-        })
-        .expect("supervise");
+        })?;
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.health.state, "stopped");
         let refused_path = fixture.join("refused.json");
         let mut refused = shell_child("exit 2");
         let outcome = supervise_with(refused.as_mut(), policy, &refused_path, |_| {
             panic!("refusal must not sleep")
-        })
-        .expect("supervise");
+        })?;
         assert_eq!(outcome.exit_code, 2);
         assert_eq!(outcome.health.state, "refused");
         assert_eq!(outcome.health.total_failures, 1);
+        Ok(())
     }
 
     #[test]

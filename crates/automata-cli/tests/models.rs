@@ -88,7 +88,7 @@ fn assert_order(report: &str, needles: &[&str]) {
 ///
 /// The `note` line is printed only for `Unproven`, so a caller says whether it
 /// expects it.
-fn decision_order(unproven: bool) -> Vec<&'static str> {
+fn decision_order() -> Vec<&'static str> {
     let mut order = vec![
         "provider        ",
         "entry           ",
@@ -98,9 +98,7 @@ fn decision_order(unproven: bool) -> Vec<&'static str> {
         "approved        ",
         "conformance     ",
     ];
-    if unproven {
-        order.push("note            ");
-    }
+    order.push("note            ");
     order.extend([
         "tools           ",
         "parallel_tools  ",
@@ -312,7 +310,7 @@ fn a_provider_with_no_entry_prints_the_refusal_verbatim() -> Result<(), Box<dyn 
         report.contains("transport       not asked: the entry names no kind"),
         "{report}"
     );
-    assert_order(&report, &decision_order(true));
+    assert_order(&report, &decision_order());
     Ok(())
 }
 
@@ -365,7 +363,7 @@ fn a_refusal_keeps_the_verdict_the_provenance_and_the_transport_before_it()
         report.contains("reason          provider `groq` is not in `[routing.approved]`"),
         "{report}"
     );
-    assert_order(&report, &decision_order(true));
+    assert_order(&report, &decision_order());
     Ok(())
 }
 

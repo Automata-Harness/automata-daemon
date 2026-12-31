@@ -397,14 +397,15 @@ pub fn bridge_with_skills(workspace: &Workspace, host: SkillHost) -> Result<Brid
     bridge
         .declare(schema, handler)
         .map_err(|error| RunError::Capability(format!("`skill.call`: {error}")))?;
-    for (verb, activate) in [("skills.activate", true), ("skills.deactivate", false)] {
-        let schema = activation_schema(verb, activate)
+    for activation in [SkillActivation::Activate, SkillActivation::Deactivate] {
+        let verb = activation.verb();
+        let schema = activation_schema(verb, activation)
             .map_err(|error| RunError::Capability(format!("`{verb}`: {error}")))?;
         let handler = activation_handler(
             workspace.clone(),
             Arc::clone(&skills),
             Arc::clone(&active),
-            activate,
+            activation,
         );
         bridge
             .declare(schema, handler)
@@ -903,7 +904,7 @@ impl SkillRefusal {
     }
 
     /// The stable code for the refusal.
-    fn code(&self) -> ErrorCode {
+    const fn code(&self) -> ErrorCode {
         match self {
             Self::Untrusted { .. } | Self::Mcp(_) => ErrorCode::PermissionDenied,
             Self::Pure => ErrorCode::ToolInvalidArgument,
@@ -1387,7 +1388,7 @@ fn skill_test_answer(
 /// The two vocabularies are the same four words; the mapping is written out
 /// rather than derived so a change to either enum is a compile error here
 /// instead of a silent wire change.
-fn skill_test_status(status: TestStatus) -> SkillTestStatus {
+const fn skill_test_status(status: TestStatus) -> SkillTestStatus {
     match status {
         TestStatus::Pass => SkillTestStatus::Pass,
         TestStatus::Fail => SkillTestStatus::Fail,
@@ -1470,13 +1471,10 @@ fn activation_handler(
     workspace: Workspace,
     skills: Arc<SkillSet>,
     active: Arc<Mutex<BTreeSet<String>>>,
-    activate: bool,
+    activation: SkillActivation,
 ) -> NativeHandler {
-    let verb = if activate {
-        "skills.activate"
-    } else {
-        "skills.deactivate"
-    };
+    let verb = activation.verb();
+    let activate = activation.is_activate();
     Box::new(move |arguments: &Value, context: &CallContext| {
         if context.expired() {
             return Err(expired(verb));
@@ -1624,7 +1622,7 @@ impl AuthorVerb {
     const ALL: [Self; 4] = [Self::Scaffold, Self::Validate, Self::Promote, Self::Reject];
 
     /// The capability name the bridge declares and a cell calls.
-    fn capability(self) -> &'static str {
+    const fn capability(self) -> &'static str {
         match self {
             Self::Scaffold => "skills.scaffold",
             Self::Validate => "skills.validate",
@@ -1639,12 +1637,12 @@ impl AuthorVerb {
     /// up. The other three answer a typo with the declared list, exactly as
     /// `skill.call` does, rather than turning it into a question for a person
     /// who is not there.
-    fn needs_draft(self) -> bool {
+    const fn needs_draft(self) -> bool {
         !matches!(self, Self::Scaffold)
     }
 
     /// The one-sentence summary `capability.list` publishes.
-    fn summary(self) -> &'static str {
+    const fn summary(self) -> &'static str {
         match self {
             Self::Scaffold => {
                 "Create a draft skill outside the catalog, with a manifest, a module and a test."
@@ -1662,7 +1660,7 @@ impl AuthorVerb {
     }
 
     /// The long description `help()` shows.
-    fn description(self) -> &'static str {
+    const fn description(self) -> &'static str {
         match self {
             Self::Scaffold => {
                 "The draft lives in the workspace's `skill-drafts/<name>/` directory, \
@@ -1961,14 +1959,10 @@ fn caller_permissions(
 /// class.
 fn session_capabilities(workspace: &Workspace) -> PermissionSet {
     PermissionSet::empty()
-        .with_network(caller_allows_every(
-            workspace,
-            &[Action::NetHttp, Action::NetRaw],
-        ))
-        .with_subprocess(caller_allows_every(
-            workspace,
-            &[Action::ProcExec, Action::ProcSpawn],
-        ))
+        .with_network(caller_allows_every(workspace, &[Action::NetHttp, Action::NetRaw]).into())
+        .with_subprocess(
+            caller_allows_every(workspace, &[Action::ProcExec, Action::ProcSpawn]).into(),
+        )
 }
 
 /// Whether the caller's rules allow every action in a class and deny none.
@@ -2745,7 +2739,7 @@ fn mcp_lifecycle(workspace: &Workspace, server: &str, transport: &str, event: &s
         server.replace('"', ""),
         transport,
         event,
-        detail.replace('"', " ").replace('\n', " ")
+        detail.replace(['"', '\n'], " ")
     );
     let _ = std::fs::OpenOptions::new()
         .create(true)
@@ -2775,214 +2769,222 @@ fn mount_repl_mcp(
         }
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
-                let command = server.command().ok_or_else(|| {
-                    RunError::Capability(format!(
-                        "repl-mcp server `{}` has no command",
-                        server.name()
-                    ))
-                })?;
-                let program = resolve_mcp_program(workspace.root(), command).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                let mut profile = automata_sandbox::Profile::new("mcp-server", workspace.root())
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                for path in ["/usr", "/etc"] {
-                    profile = profile
-                        .grant_if_present(path, automata_sandbox::Access::Read)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                for path in [
-                    "/usr/bin",
-                    "/usr/sbin",
-                    "/usr/local",
-                    "/bin",
-                    "/sbin",
-                    "/usr/lib",
-                    "/usr/lib64",
-                    "/lib64",
-                    "/lib",
-                ] {
-                    profile = profile
-                        .grant_if_present(path, automata_sandbox::Access::ReadExecute)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
-                    profile = profile
-                        .grant_if_present(path, automata_sandbox::Access::ReadWrite)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                profile = profile
-                    .grant(workspace.root(), automata_sandbox::Access::Read)
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                if let Some(parent) = program.parent() {
-                    profile = profile
-                        .grant(parent, automata_sandbox::Access::Read)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                profile = profile
-                    .grant(&program, automata_sandbox::Access::ReadExecute)
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                let log_dir = workspace.root().join(".automata").join("mcp");
-                std::fs::create_dir_all(&log_dir).map_err(|error| {
-                    RunError::Capability(format!("the MCP log directory: {error}"))
-                })?;
-                profile = profile
-                    .grant(&log_dir, automata_sandbox::Access::ReadWrite)
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                profile
-                    .validate()
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                let stderr = log_dir.join(format!("{}.stderr.log", server.name()));
-                let args: Vec<std::ffi::OsString> =
-                    server.args().iter().map(std::ffi::OsString::from).collect();
-                let env_names: Vec<&str> = server.env().iter().map(String::as_str).collect();
-                let plan = automata_mcp::Plan::stdio(
-                    server.name(),
-                    &launcher,
-                    profile.launcher_args(),
-                    program.as_os_str().to_owned(),
-                )
-                .and_then(|plan| plan.with_args(args))
-                .and_then(|plan| plan.with_env(&env_names))
-                .and_then(|plan| plan.with_stderr(&stderr))
-                .and_then(|plan| plan.with_cwd(workspace.root()))
-                .map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                let transport = plan.transport(None, None).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                mcp.attach(automata_tools::mcp::Route::Stdio { stderr }, transport)
-                    .map_err(|error| {
-                        mcp_lifecycle(
-                            workspace,
-                            server.name(),
-                            "stdio",
-                            "failed",
-                            &error.to_string(),
-                        );
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                mcp_lifecycle(workspace, server.name(), "stdio", "mounted", "");
+                mount_stdio_server(mcp, workspace, server, &launcher)?;
             }
             automata_repl_mcp::Transport::Http => {
-                let url = server.url().ok_or_else(|| {
-                    RunError::Capability(format!("repl-mcp server `{}` has no url", server.name()))
-                })?;
-                let target = automata_net::Target::parse(url).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                let rule = automata_net::AllowRule::host(target.host())
-                    .map_err(|error| {
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?
-                    .port(target.port());
-                let mut policy = automata_net::Policy::deny_all()
-                    .allow_method(automata_net::Method::Post)
-                    .allow(rule);
-                if target.scheme() == "http" {
-                    policy = policy.allow_http();
-                }
-                let mode = if workspace
-                    .broker()
-                    .decide(
-                        &automata_permissions::Request::parse(
-                            "net.http",
-                            &format!(
-                                "{}://{}:{}{}",
-                                target.scheme(),
-                                target.host(),
-                                target.port(),
-                                target.path()
-                            ),
-                            workspace.root(),
-                        )
-                        .map_err(|error| {
-                            RunError::Capability(format!(
-                                "repl-mcp server `{}`: {error}",
-                                server.name()
-                            ))
-                        })?,
-                    )
-                    .decision()
-                    == automata_permissions::Decision::Allow
-                {
-                    automata_net::NetworkMode::On
-                } else {
-                    automata_net::NetworkMode::Off
-                };
-                let artifacts = workspace
-                    .root()
-                    .join(".automata")
-                    .join("mcp")
-                    .join("http")
-                    .join(server.name());
-                let mut client =
-                    automata_net::Client::new(policy, mode, &artifacts).map_err(|error| {
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                if target.host() == "127.0.0.1" || target.host() == "localhost" {
-                    client = client.with_ip_policy(automata_net::IpPolicy::with_loopback());
-                }
-                let mut plan = automata_mcp::Plan::http(server.name(), url).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                if let Some(key) = server.credential() {
-                    plan = plan
-                        .with_credential(automata_mcp::Credential::new(key))
-                        .map_err(|error| {
-                            RunError::Capability(format!(
-                                "repl-mcp server `{}`: {error}",
-                                server.name()
-                            ))
-                        })?;
-                }
-                let broker = Box::new(automata_mcp::SecretStore::new(
-                    automata_secrets::Broker::new(),
-                ));
-                let transport = plan
-                    .transport(Some(Box::new(client)), Some(broker))
-                    .map_err(|error| {
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                mcp.attach(automata_tools::mcp::Route::Http, transport)
-                    .map_err(|error| {
-                        mcp_lifecycle(
-                            workspace,
-                            server.name(),
-                            "http",
-                            "failed",
-                            &error.to_string(),
-                        );
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                mcp_lifecycle(workspace, server.name(), "http", "mounted", "");
+                mount_http_server(mcp, workspace, server)?;
             }
         }
     }
+    Ok(())
+}
+
+/// Build the sandbox profile an MCP server process runs under.
+fn mcp_profile(
+    workspace: &Workspace,
+    program: &Path,
+    log_dir: &Path,
+) -> Result<automata_sandbox::Profile, RunError> {
+    let mut profile = automata_sandbox::Profile::new("mcp-server", workspace.root())
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    for path in ["/usr", "/etc"] {
+        profile = profile
+            .grant_if_present(path, automata_sandbox::Access::Read)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    for path in [
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib64",
+        "/lib",
+    ] {
+        profile = profile
+            .grant_if_present(path, automata_sandbox::Access::ReadExecute)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+        profile = profile
+            .grant_if_present(path, automata_sandbox::Access::ReadWrite)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    profile = profile
+        .grant(workspace.root(), automata_sandbox::Access::Read)
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    if let Some(parent) = program.parent() {
+        profile = profile
+            .grant(parent, automata_sandbox::Access::Read)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    profile = profile
+        .grant(program, automata_sandbox::Access::ReadExecute)
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    profile = profile
+        .grant(log_dir, automata_sandbox::Access::ReadWrite)
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    profile
+        .validate()
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    Ok(profile)
+}
+
+fn mount_stdio_server(
+    mcp: &automata_tools::mcp::Mcp,
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+    launcher: &automata_mcp::Launcher,
+) -> Result<(), RunError> {
+    let command = server.command().ok_or_else(|| {
+        RunError::Capability(format!(
+            "repl-mcp server `{}` has no command",
+            server.name()
+        ))
+    })?;
+    let program = resolve_mcp_program(workspace.root(), command).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    let log_dir = workspace.root().join(".automata").join("mcp");
+    std::fs::create_dir_all(&log_dir)
+        .map_err(|error| RunError::Capability(format!("the MCP log directory: {error}")))?;
+    let profile = mcp_profile(workspace, &program, &log_dir)?;
+    let stderr = log_dir.join(format!("{}.stderr.log", server.name()));
+    let args: Vec<std::ffi::OsString> =
+        server.args().iter().map(std::ffi::OsString::from).collect();
+    let env_names: Vec<&str> = server.env().iter().map(String::as_str).collect();
+    let plan = automata_mcp::Plan::stdio(
+        server.name(),
+        launcher,
+        profile.launcher_args(),
+        program.as_os_str().to_owned(),
+    )
+    .and_then(|plan| plan.with_args(args))
+    .and_then(|plan| plan.with_env(&env_names))
+    .and_then(|plan| plan.with_stderr(&stderr))
+    .and_then(|plan| plan.with_cwd(workspace.root()))
+    .map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    let transport = plan.transport(None, None).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    mcp.attach(automata_tools::mcp::Route::Stdio { stderr }, transport)
+        .map_err(|error| {
+            mcp_lifecycle(
+                workspace,
+                server.name(),
+                "stdio",
+                "failed",
+                &error.to_string(),
+            );
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?;
+    mcp_lifecycle(workspace, server.name(), "stdio", "mounted", "");
+    Ok(())
+}
+
+/// Ask the permission broker whether an MCP HTTP server may use the network.
+fn http_network_mode(
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+    target: &automata_net::Target,
+) -> Result<automata_net::NetworkMode, RunError> {
+    let mode = if workspace
+        .broker()
+        .decide(
+            &automata_permissions::Request::parse(
+                "net.http",
+                &format!(
+                    "{}://{}:{}{}",
+                    target.scheme(),
+                    target.host(),
+                    target.port(),
+                    target.path()
+                ),
+                workspace.root(),
+            )
+            .map_err(|error| {
+                RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+            })?,
+        )
+        .decision()
+        == automata_permissions::Decision::Allow
+    {
+        automata_net::NetworkMode::On
+    } else {
+        automata_net::NetworkMode::Off
+    };
+    Ok(mode)
+}
+
+fn mount_http_server(
+    mcp: &automata_tools::mcp::Mcp,
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+) -> Result<(), RunError> {
+    let url = server.url().ok_or_else(|| {
+        RunError::Capability(format!("repl-mcp server `{}` has no url", server.name()))
+    })?;
+    let target = automata_net::Target::parse(url).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    let rule = automata_net::AllowRule::host(target.host())
+        .map_err(|error| {
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?
+        .port(target.port());
+    let mut policy = automata_net::Policy::deny_all()
+        .allow_method(automata_net::Method::Post)
+        .allow(rule);
+    if target.scheme() == "http" {
+        policy = policy.allow_http();
+    }
+    let mode = http_network_mode(workspace, server, &target)?;
+    let artifacts = workspace
+        .root()
+        .join(".automata")
+        .join("mcp")
+        .join("http")
+        .join(server.name());
+    let mut client = automata_net::Client::new(policy, mode, &artifacts).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    if target.host() == "127.0.0.1" || target.host() == "localhost" {
+        client = client.with_ip_policy(automata_net::IpPolicy::with_loopback());
+    }
+    let mut plan = automata_mcp::Plan::http(server.name(), url).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    if let Some(key) = server.credential() {
+        plan = plan
+            .with_credential(automata_mcp::Credential::new(key))
+            .map_err(|error| {
+                RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+            })?;
+    }
+    let broker = Box::new(automata_mcp::SecretStore::new(
+        automata_secrets::Broker::new(),
+    ));
+    let transport = plan
+        .transport(Some(Box::new(client)), Some(broker))
+        .map_err(|error| {
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?;
+    mcp.attach(automata_tools::mcp::Route::Http, transport)
+        .map_err(|error| {
+            mcp_lifecycle(
+                workspace,
+                server.name(),
+                "http",
+                "failed",
+                &error.to_string(),
+            );
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?;
+    mcp_lifecycle(workspace, server.name(), "http", "mounted", "");
     Ok(())
 }
 
@@ -3320,7 +3322,7 @@ pub fn worker_tool_schema() -> Result<CapabilitySchema, SchemaError> {
         "Call one tool in a skill worker process, or join the job that does.",
     )?
     .deferring(Deferral::Always)
-    .cancellable(true)
+    .cancellable()
     .described(
         "A skill worker runs outside the cell with the skill's declared permissions. \
          `skill` names the installed skill, `tool` names one identifier in its manifest, \
@@ -3347,6 +3349,28 @@ pub fn worker_tool_schema() -> Result<CapabilitySchema, SchemaError> {
     ))
 }
 
+/// Which direction one skill activation verb moves the active set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillActivation {
+    /// Add a skill to the active set.
+    Activate,
+    /// Remove a skill from the active set.
+    Deactivate,
+}
+
+impl SkillActivation {
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Activate => "skills.activate",
+            Self::Deactivate => "skills.deactivate",
+        }
+    }
+
+    const fn is_activate(self) -> bool {
+        matches!(self, Self::Activate)
+    }
+}
+
 /// The declaration of one skill activation verb.
 ///
 /// `skills.activate` and `skills.deactivate` are the two verbs the dynamic
@@ -3361,8 +3385,11 @@ pub fn worker_tool_schema() -> Result<CapabilitySchema, SchemaError> {
 /// name that is not `namespace.member`, or a parameter that is not a Python
 /// identifier or is declared twice. The declaration is a constant, so a
 /// failure is a bug in it.
-pub fn activation_schema(verb: &str, activate: bool) -> Result<CapabilitySchema, SchemaError> {
-    let (summary, described) = if activate {
+pub fn activation_schema(
+    verb: &str,
+    activation: SkillActivation,
+) -> Result<CapabilitySchema, SchemaError> {
+    let (summary, described) = if activation.is_activate() {
         (
             "Activate one installed skill for the next turn.",
             "`skills.activate` adds an installed skill to the active set. The next request \
@@ -3855,17 +3882,27 @@ mod tests {
     }
 
     /// Write one global skill fixture and answer its directory.
+    #[derive(Clone, Copy)]
+    enum WorkerPurity {
+        Impure,
+        Pure,
+    }
+
     fn worker_skill(
         root: &Path,
         name: &str,
         tool: &str,
-        pure: bool,
+        pure: WorkerPurity,
         permissions: &str,
         source: &str,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let directory = root.join(name);
         fs::create_dir_all(&directory)?;
         let module = name.replace('-', "_");
+        let pure = match pure {
+            WorkerPurity::Pure => "true",
+            WorkerPurity::Impure => "false",
+        };
         let mut manifest = format!(
             "[skill]\n\
              name = \"{name}\"\n\
@@ -3987,8 +4024,8 @@ mod tests {
         )?;
         let workspace = Workspace::open(root.path())?.with_policy(policy);
         let declared = PermissionSet::empty()
-            .with_network(true)
-            .with_subprocess(true);
+            .with_network(true.into())
+            .with_subprocess(true.into());
         let caller = caller_permissions(&workspace, &declared)?;
         assert!(
             !caller.network(),
@@ -4015,7 +4052,7 @@ mod tests {
             &root.path().join("skills"),
             "class-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "network = true\nsubprocess = true",
             "def run(args):\n    return {\"ok\": True}\n",
         )?;
@@ -4058,7 +4095,7 @@ mod tests {
             &root.path().join("skills"),
             "plain-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4127,7 +4164,7 @@ mod tests {
             &root.join("skills"),
             "scale-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "filesystem = [\"read:.\"]",
             "def run(args):\n    return {\"ok\": True}\n",
         )?;
@@ -4289,7 +4326,7 @@ mod tests {
             &root.join("skills"),
             "activate-probe",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4334,7 +4371,7 @@ mod tests {
             &root.join("skills"),
             "deny-activate",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4372,7 +4409,7 @@ mod tests {
             &root.join("skills"),
             "known-activate",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4443,7 +4480,7 @@ mod tests {
             &root.join("skills"),
             "echo-worker",
             "read_file",
-            false,
+            WorkerPurity::Impure,
             "filesystem = [\"read:.\"]\nnetwork = false\nsubprocess = false",
             source,
         )?;
@@ -4478,7 +4515,7 @@ mod tests {
             &root.join("skills"),
             "print-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             source,
         )?;
@@ -4503,7 +4540,7 @@ mod tests {
             &root.join("skills"),
             "overlay-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             source,
         )?;
@@ -4534,7 +4571,7 @@ mod tests {
             &root.join("skills"),
             "inside-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4565,7 +4602,7 @@ mod tests {
             &root.join("skills"),
             "pin-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "import os\n\n\ndef run(args):\n    return {\"root\": os.environ[\"AUTOMATA_SKILL_ROOT\"]}\n",
         )?;
@@ -4594,7 +4631,7 @@ mod tests {
             &root.join("skills"),
             "no-scratch-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4640,7 +4677,7 @@ mod tests {
             &root.join("skills"),
             "read-worker",
             "read_file",
-            false,
+            WorkerPurity::Impure,
             "filesystem = [\"read:.\"]\nnetwork = false\nsubprocess = false",
             source,
         )?;
@@ -4702,7 +4739,7 @@ mod tests {
             &root.join("skills"),
             "known-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4733,7 +4770,7 @@ mod tests {
             &root.join("skills"),
             "denied-worker",
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;
@@ -4773,7 +4810,7 @@ mod tests {
             &root.join("skills"),
             "lying-pure",
             "run",
-            true,
+            WorkerPurity::Pure,
             "",
             "import os\n\n\ndef run(args):\n    return {\"cwd\": os.getcwd()}\n",
         )?;
@@ -4831,7 +4868,7 @@ mod tests {
             &root.join("skills"),
             "headless-pure",
             "run",
-            true,
+            WorkerPurity::Pure,
             "",
             "import json\n\n\ndef run(args):\n    return json.loads(json.dumps(args))\n",
         )?;
@@ -4861,7 +4898,7 @@ mod tests {
             &root.join("skills"),
             "plain-pure",
             "run",
-            true,
+            WorkerPurity::Pure,
             "",
             "import json\n\n\ndef run(args):\n    return json.loads(json.dumps(args))\n",
         )?;
@@ -5296,7 +5333,7 @@ mod tests {
             &root.join("skills"),
             name,
             "run",
-            false,
+            WorkerPurity::Impure,
             "",
             "def run(args):\n    return args\n",
         )?;

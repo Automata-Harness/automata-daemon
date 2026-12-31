@@ -37,10 +37,11 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(test)]
+use automata_config::ChangeSet;
 use automata_config::socket::{RunDirError, SocketError};
-use automata_config::{
-    ChangeSet, ConfigWatcher, Layers, Resolved, WatchSettings, WatchWait, resolve,
-};
+use automata_config::{ConfigWatcher, Layers, Resolved, WatchSettings, WatchWait, resolve};
+#[cfg(test)]
 use automata_proto::event::PendingEvent;
 use automata_proto::handshake::ServerIdentity;
 use automata_proto::server::{Backend, Disconnect, Hub, Limits, Publisher};
@@ -303,74 +304,74 @@ pub enum ServeError {
 impl std::fmt::Display for ServeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ServeError::Config { source } => {
+            Self::Config { source } => {
                 write!(f, "cannot resolve the configuration: {source}")
             }
-            ServeError::Untrusted { refusal } => {
+            Self::Untrusted { refusal } => {
                 write!(f, "the workspace is not trusted: {refusal}")
             }
-            ServeError::Trust { message } => {
+            Self::Trust { message } => {
                 write!(f, "cannot check the workspace's trust record: {message}")
             }
-            ServeError::Policy { message } => write!(f, "managed policy refused start: {message}"),
-            ServeError::Peer { found, expected } => write!(
+            Self::Policy { message } => write!(f, "managed policy refused start: {message}"),
+            Self::Peer { found, expected } => write!(
                 f,
                 "refused a Unix socket peer with uid {found}: this daemon serves only uid {expected}"
             ),
-            ServeError::Remote { message } => write!(f, "remote TLS listener refused: {message}"),
-            ServeError::Generation { message } => {
+            Self::Remote { message } => write!(f, "remote TLS listener refused: {message}"),
+            Self::Generation { message } => {
                 write!(
                     f,
                     "cannot stage the initial configuration generation: {message}"
                 )
             }
-            ServeError::Workspace { message } => {
+            Self::Workspace { message } => {
                 write!(f, "cannot initialize the workspace: {message}")
             }
-            ServeError::Unexpandable { value } => write!(
+            Self::Unexpandable { value } => write!(
                 f,
                 "`{value}` starts with `~`, which this build expands only as `~/...` with a \
                  known home directory: set an absolute path or pass --socket",
             ),
-            ServeError::Directory { path, source } => {
+            Self::Directory { path, source } => {
                 write!(f, "cannot create {}: {source}", path.display())
             }
-            ServeError::Bind { path, source } => write!(
+            Self::Bind { path, source } => write!(
                 f,
                 "cannot bind {}: {source}; another daemon may hold it, or the file is stale",
                 path.display(),
             ),
-            ServeError::SocketPathTooLong { path, bytes, limit } => write!(
+            Self::SocketPathTooLong { path, bytes, limit } => write!(
                 f,
                 "cannot bind {}: the path is {bytes} bytes, over the kernel's {limit}-byte \
                  limit for a Unix socket: pass a shorter --socket or move workspace.state_dir",
                 path.display(),
             ),
-            ServeError::Accept { source } => write!(f, "cannot accept a connection: {source}"),
-            ServeError::Duplicate { source } => {
+            Self::Accept { source } => write!(f, "cannot accept a connection: {source}"),
+            Self::Duplicate { source } => {
                 write!(f, "cannot duplicate a connection: {source}")
             }
-            ServeError::Symlink { path } => write!(
+            Self::Symlink { path } => write!(
                 f,
                 "{} is a symbolic link: the socket's directory must be a real directory",
                 path.display(),
             ),
-            ServeError::NotADirectory { path } => {
+            Self::NotADirectory { path } => {
                 write!(f, "{} exists and is not a directory", path.display())
             }
-            ServeError::Detach { source } => {
+            Self::Detach { source } => {
                 write!(
                     f,
                     "cannot detach from the terminal that started the daemon: {source}"
                 )
             }
-            ServeError::SharedDirectory { path, found } => write!(
+            Self::SharedDirectory { path, found } => write!(
                 f,
                 "{} is {found:04o} and world-writable, so it is not the daemon's to tighten: \
                  point --socket at a directory of its own",
                 path.display(),
             ),
-            ServeError::Mode { path, source } => {
+            Self::Mode { path, source } => {
                 write!(f, "cannot set the mode of {}: {source}", path.display())
             }
         }
@@ -380,25 +381,25 @@ impl std::fmt::Display for ServeError {
 impl std::error::Error for ServeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ServeError::Config { source } => Some(source),
-            ServeError::Directory { source, .. }
-            | ServeError::Bind { source, .. }
-            | ServeError::Accept { source }
-            | ServeError::Duplicate { source }
-            | ServeError::Mode { source, .. } => Some(source),
-            ServeError::Detach { source } => Some(source),
-            ServeError::Unexpandable { .. }
-            | ServeError::Symlink { .. }
-            | ServeError::NotADirectory { .. }
-            | ServeError::SharedDirectory { .. }
-            | ServeError::SocketPathTooLong { .. }
-            | ServeError::Untrusted { .. }
-            | ServeError::Trust { .. }
-            | ServeError::Policy { .. }
-            | ServeError::Peer { .. }
-            | ServeError::Remote { .. }
-            | ServeError::Generation { .. }
-            | ServeError::Workspace { .. } => None,
+            Self::Config { source } => Some(source),
+            Self::Directory { source, .. }
+            | Self::Bind { source, .. }
+            | Self::Accept { source }
+            | Self::Duplicate { source }
+            | Self::Mode { source, .. } => Some(source),
+            Self::Detach { source } => Some(source),
+            Self::Unexpandable { .. }
+            | Self::Symlink { .. }
+            | Self::NotADirectory { .. }
+            | Self::SharedDirectory { .. }
+            | Self::SocketPathTooLong { .. }
+            | Self::Untrusted { .. }
+            | Self::Trust { .. }
+            | Self::Policy { .. }
+            | Self::Peer { .. }
+            | Self::Remote { .. }
+            | Self::Generation { .. }
+            | Self::Workspace { .. } => None,
         }
     }
 }
@@ -514,6 +515,13 @@ enum TrustOpening {
     Restricted(automata_config::HeadlessRefusal),
 }
 
+/// Who started the daemon, for the trust-opening decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientOrigin {
+    Operator,
+    Client,
+}
+
 /// Decide whether a start may serve, and in which mode.
 ///
 /// A refusal is [`ServeError::Untrusted`] only when there is no client to ask.
@@ -524,11 +532,13 @@ enum TrustOpening {
 fn trust_opening(
     root: &Path,
     trust_path: Option<&Path>,
-    client_started: bool,
+    origin: ClientOrigin,
 ) -> Result<TrustOpening, ServeError> {
     match automata_config::headless_refusal(root, trust_path) {
         Ok(None) => Ok(TrustOpening::Trusted),
-        Ok(Some(refusal)) if client_started => Ok(TrustOpening::Restricted(refusal)),
+        Ok(Some(refusal)) if origin == ClientOrigin::Client => {
+            Ok(TrustOpening::Restricted(refusal))
+        }
         Ok(Some(refusal)) => Err(ServeError::Untrusted { refusal }),
         Err(error) => Err(ServeError::Trust {
             message: error.to_string(),
@@ -536,38 +546,11 @@ fn trust_opening(
     }
 }
 
-/// Resolve the configuration, bind the socket and serve until the listener
-/// fails.
-///
-/// This blocks: a daemon is a process whose lifetime is the workspace's.
-pub fn start(root: &Path, socket: Option<&Path>, ask_policy: AskPolicy) -> Result<(), ServeError> {
-    start_with_web_port(root, socket, None, ask_policy)
-}
-
-/// Start the daemon with a chosen embedded web port.
-///
-/// # Errors
-///
-/// Returns the same typed refusals as [`start`].
-pub fn start_with_web_port(
-    root: &Path,
-    socket: Option<&Path>,
-    web_port: Option<u16>,
-    ask_policy: AskPolicy,
-) -> Result<(), ServeError> {
-    start_with_trust(
-        root,
-        socket,
-        automata_config::default_trust_path().as_deref(),
-        ask_policy,
-        web_port,
-    )
-}
-
 /// The same start, with the trust record named by the caller.
 ///
-/// The production path is [`start`]'s, from `$HOME`/`$XDG_CONFIG_HOME`; a test
-/// names a temporary file so it never reads or writes the operator's record.
+/// A test names a temporary file so it never reads or writes the operator's
+/// record.
+#[cfg(test)]
 fn start_with_trust(
     root: &Path,
     socket: Option<&Path>,
@@ -592,7 +575,7 @@ pub struct WorkspaceBuild {
 ///
 /// # Errors
 ///
-/// Returns the same typed refusals as [`start_with_trust`].
+/// Returns the same typed refusals as `start_with_trust`.
 pub fn build_workspace(
     root: &Path,
     socket: Option<&Path>,
@@ -626,8 +609,12 @@ pub fn build_workspace(
     // wrote. Even an operator who exports it by hand gets a *restricted* daemon,
     // not a trusted one - the marker chooses refusal versus the request, and
     // the record alone grants an artifact.
-    let client_started = std::env::var_os(DETACH_MARKER).is_some();
-    match trust_opening(root, trust_path, client_started)? {
+    let origin = if std::env::var_os(DETACH_MARKER).is_some() {
+        ClientOrigin::Client
+    } else {
+        ClientOrigin::Operator
+    };
+    match trust_opening(root, trust_path, origin)? {
         TrustOpening::Trusted => {}
         TrustOpening::Restricted(refusal) => {
             eprintln!(
@@ -643,7 +630,7 @@ pub fn build_workspace(
     let web_port = web_port
         .or_else(|| std::env::var("AUTOMATA_PORT").ok()?.parse().ok())
         .unwrap_or(DEFAULT_WEB_PORT);
-    let config_cache = Arc::new(Mutex::new(Some(resolved.clone())));
+    let config_cache = Arc::new(Mutex::new(Some(resolved)));
     let plugin_runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
         root,
         Some(&state_dir),
@@ -680,7 +667,7 @@ pub fn build_workspace(
         layers: layers.clone(),
         config_cache: Arc::clone(&config_cache),
         plugin_runtime,
-        state_dir: state_dir.clone(),
+        state_dir,
         generations: Arc::clone(&generations),
     };
     // The production launcher starts `python3 -m automata_runtime` in the workspace
@@ -843,127 +830,166 @@ fn served_provider_build(
     broker: &Broker,
 ) -> Result<Option<crate::generation::ProviderBuild>, String> {
     for name in &resolved.routing.approved {
-        if !resolved.managed.allows_provider(name) {
-            eprintln!("automatad: provider {name} is refused by managed policy");
+        if !provider_trusted(root, trust_path, resolved, name) {
             continue;
         }
-        match automata_config::provider_refusal(root, trust_path, name) {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
-                eprintln!("automatad: provider {name} is not trusted: {refusal}");
-                continue;
-            }
-            Err(error) => {
-                eprintln!(
-                    "automatad: cannot check provider {name} against the trust record: {error}"
-                );
-                continue;
-            }
+        if let Some(build) = provider_build_for(resolved, state_dir, broker, name)? {
+            return Ok(Some(build));
         }
-        let entry = resolved.providers.catalog.get(name);
-        let Ok(admitted) = automata_cli::admit_entry(name, entry, &resolved.routing.approved)
-        else {
-            continue;
-        };
-        let Some(entry) = entry else { continue };
-        if admitted.kind == AdapterKind::Mock {
-            let model = entry
-                .default_model
-                .as_deref()
-                .filter(|model| !model.is_empty())
-                .unwrap_or(MOCK_MODEL)
-                .to_owned();
-            if !resolved.managed.allows_model(&model) {
-                eprintln!(
-                    "automatad: model {model} for provider {name} is refused by managed policy"
-                );
-                continue;
-            }
-            let capabilities = provider_capabilities(resolved, name, &model, &admitted);
-            let provider =
-                Routed::with_capabilities(&admitted, MockTransport, MOCK_BASE_URL, capabilities);
-            return Ok(Some(crate::generation::ProviderBuild {
-                name: name.clone(),
-                model,
-                base_url: MOCK_BASE_URL.to_owned(),
-                credential_resolved: false,
-                provider: Arc::new(provider),
-                on_close: None,
-            }));
-        }
-        let Some(model) = entry
-            .default_model
-            .as_deref()
-            .filter(|model| !model.is_empty())
-        else {
-            eprintln!("automatad: provider {name} names no default_model; trying the next one");
-            continue;
-        };
-        if !resolved.managed.allows_model(model) {
-            eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
-            continue;
-        }
-        let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.is_empty()) else {
-            eprintln!("automatad: provider {name} names no base_url; trying the next one");
-            continue;
-        };
-        let credential = if admitted.kind == AdapterKind::Local {
-            None
-        } else {
-            match broker.resolve(&automata_cli::credential_entry(name, Some(entry))) {
-                Ok(resolved) => Some(resolved),
-                Err(error) => {
-                    eprintln!("automatad: provider {name} has no usable credential: {error}");
-                    continue;
-                }
-            }
-        };
-        let credential_resolved = credential.is_some();
-        let timeout = Duration::from_millis(resolved.providers.timeout_ms.max(1));
-        let mut net = NetTransport::new(base_url, NetworkMode::On, state_dir.to_path_buf())
-            .map_err(|error| format!("provider {name} has no usable endpoint: {error}"))?
-            .with_deadline(timeout);
-        if admitted.kind == AdapterKind::Local {
-            net = net.with_loopback();
-        }
-        let net = match credential {
-            Some(credential) => {
-                let auth =
-                    automata_cli::provider_auth(admitted.kind, entry).unwrap_or_else(Auth::bearer);
-                let secret = Arc::new(credential);
-                net.with_credential(auth, move |client| {
-                    let registered = client.with_credential(secret.secret());
-                    let reader = {
-                        let secret = Arc::clone(&secret);
-                        Box::new(move || secret.secret().expose().to_owned())
-                    };
-                    (registered, reader)
-                })
-            }
-            None => net,
-        };
-        let capabilities = provider_capabilities(resolved, name, model, &admitted);
-        let routed = Arc::new(Routed::with_capabilities(
-            &admitted,
-            net,
-            base_url,
-            capabilities,
-        ));
-        let marked: Arc<dyn Provider + Send + Sync> = Arc::new(
-            automata_cli::spend::LiveProvider::new(routed, name.to_owned(), base_url.to_owned()),
-        );
-        return Ok(Some(crate::generation::ProviderBuild {
-            name: name.clone(),
-            model: model.to_owned(),
-            base_url: base_url.to_owned(),
-            credential_resolved,
-            provider: marked,
-            on_close: None,
-        }));
     }
     Ok(None)
 }
 
+fn provider_trusted(
+    root: &Path,
+    trust_path: Option<&Path>,
+    resolved: &automata_config::Effective,
+    name: &str,
+) -> bool {
+    if !resolved.managed.allows_provider(name) {
+        eprintln!("automatad: provider {name} is refused by managed policy");
+        return false;
+    }
+    match automata_config::provider_refusal(root, trust_path, name) {
+        Ok(None) => true,
+        Ok(Some(refusal)) => {
+            eprintln!("automatad: provider {name} is not trusted: {refusal}");
+            false
+        }
+        Err(error) => {
+            eprintln!("automatad: cannot check provider {name} against the trust record: {error}");
+            false
+        }
+    }
+}
+
+fn provider_build_for(
+    resolved: &automata_config::Effective,
+    state_dir: &Path,
+    broker: &Broker,
+    name: &str,
+) -> Result<Option<crate::generation::ProviderBuild>, String> {
+    let entry = resolved.providers.catalog.get(name);
+    let Ok(admitted) = automata_cli::admit_entry(name, entry, &resolved.routing.approved) else {
+        return Ok(None);
+    };
+    let Some(entry) = entry else { return Ok(None) };
+    if admitted.kind == AdapterKind::Mock {
+        return Ok(mock_provider_build(resolved, name, entry, &admitted));
+    }
+    live_provider_build(resolved, state_dir, broker, name, entry, &admitted)
+}
+
+fn mock_provider_build(
+    resolved: &automata_config::Effective,
+    name: &str,
+    entry: &automata_config::ProviderEntry,
+    admitted: &Admitted,
+) -> Option<crate::generation::ProviderBuild> {
+    let model = entry
+        .default_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(MOCK_MODEL)
+        .to_owned();
+    if !resolved.managed.allows_model(&model) {
+        eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
+        return None;
+    }
+    let capabilities = provider_capabilities(resolved, name, &model, admitted);
+    let provider = Routed::with_capabilities(admitted, MockTransport, MOCK_BASE_URL, capabilities);
+    Some(crate::generation::ProviderBuild {
+        name: name.to_owned(),
+        model,
+        base_url: MOCK_BASE_URL.to_owned(),
+        credential_resolved: false,
+        provider: Arc::new(provider),
+        on_close: None,
+    })
+}
+
+fn live_provider_build(
+    resolved: &automata_config::Effective,
+    state_dir: &Path,
+    broker: &Broker,
+    name: &str,
+    entry: &automata_config::ProviderEntry,
+    admitted: &Admitted,
+) -> Result<Option<crate::generation::ProviderBuild>, String> {
+    let Some(model) = entry
+        .default_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+    else {
+        eprintln!("automatad: provider {name} names no default_model; trying the next one");
+        return Ok(None);
+    };
+    if !resolved.managed.allows_model(model) {
+        eprintln!("automatad: model {model} for provider {name} is refused by managed policy");
+        return Ok(None);
+    }
+    let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.is_empty()) else {
+        eprintln!("automatad: provider {name} names no base_url; trying the next one");
+        return Ok(None);
+    };
+    let credential = if admitted.kind == AdapterKind::Local {
+        None
+    } else {
+        match broker.resolve(&automata_cli::credential_entry(name, Some(entry))) {
+            Ok(resolved) => Some(resolved),
+            Err(error) => {
+                eprintln!("automatad: provider {name} has no usable credential: {error}");
+                return Ok(None);
+            }
+        }
+    };
+    let credential_resolved = credential.is_some();
+    let timeout = Duration::from_millis(resolved.providers.timeout_ms.max(1));
+    let mut net = NetTransport::new(base_url, NetworkMode::On, state_dir.to_path_buf())
+        .map_err(|error| format!("provider {name} has no usable endpoint: {error}"))?
+        .with_deadline(timeout);
+    if admitted.kind == AdapterKind::Local {
+        net = net.with_loopback();
+    }
+    let net = match credential {
+        Some(credential) => {
+            let auth =
+                automata_cli::provider_auth(admitted.kind, entry).unwrap_or_else(Auth::bearer);
+            let secret = Arc::new(credential);
+            net.with_credential(auth, move |client| {
+                let registered = client.with_credential(secret.secret());
+                let reader = {
+                    let secret = Arc::clone(&secret);
+                    Box::new(move || secret.secret().expose().to_owned())
+                };
+                (registered, reader)
+            })
+        }
+        None => net,
+    };
+    let capabilities = provider_capabilities(resolved, name, model, admitted);
+    let routed = Arc::new(Routed::with_capabilities(
+        admitted,
+        net,
+        base_url,
+        capabilities,
+    ));
+    let marked: Arc<dyn Provider + Send + Sync> = Arc::new(automata_cli::spend::LiveProvider::new(
+        routed,
+        name.to_owned(),
+        base_url.to_owned(),
+    ));
+    Ok(Some(crate::generation::ProviderBuild {
+        name: name.to_owned(),
+        model: model.to_owned(),
+        base_url: base_url.to_owned(),
+        credential_resolved,
+        provider: marked,
+        on_close: None,
+    }))
+}
+
+#[cfg(test)]
 fn served_provider(
     root: &Path,
     trust_path: Option<&Path>,
@@ -1001,6 +1027,7 @@ fn served_full_registry_with_generations(
     .with_generations(generations)
 }
 
+#[cfg(test)]
 fn served_full_registry(
     root: &Path,
     layers: Layers,
@@ -1048,6 +1075,7 @@ fn session_run_limits() -> automata_agent::Limits {
 /// `workspace.trust.request` from the same record the start gate read.
 /// `Registry::with_layers` deliberately leaves the trust path empty (a unit
 /// registry reads no host file), so the production path is set here, once.
+#[cfg(test)]
 fn served_registry(
     root: &Path,
     layers: Layers,
@@ -1073,7 +1101,7 @@ fn served_registry_with_generations(
     let mut registry = Registry::with_layers(launcher, root, layers.clone())
         .with_ask_policy(ask_policy)
         .with_event_log(event_log)
-        .with_keep_running(true)
+        .with_keep_running()
         .with_limits(session_run_limits())
         .with_ledger(Arc::new(automata_budget::Ledger::new(
             automata_budget::PoolConfig::new(400, 250_000)
@@ -1153,22 +1181,50 @@ pub fn socket_path(config: &Resolved, chosen: Option<&Path>) -> Result<PathBuf, 
 /// a run ends it, and the operator reads why.
 pub const MAX_CONSECUTIVE_ACCEPT_FAILURES: u32 = 8;
 
+/// Which optional surfaces a serve start turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeOptions {
+    /// Start the embedded web surface in the background.
+    pub start_web: bool,
+    /// Start the authenticated remote TLS listener.
+    pub start_remote: bool,
+}
+
+impl ServeOptions {
+    /// A standalone daemon with both the web and remote surfaces.
+    #[cfg(test)]
+    pub const STANDALONE: Self = Self {
+        start_web: true,
+        start_remote: true,
+    };
+    /// A supervised workspace daemon with only the local socket.
+    pub const WORKSPACE: Self = Self {
+        start_web: false,
+        start_remote: false,
+    };
+    /// A supervised workspace daemon with the remote listener.
+    pub const WORKSPACE_REMOTE: Self = Self {
+        start_web: false,
+        start_remote: true,
+    };
+}
+
 /// Bind the socket and serve every connection until the listener is broken.
 ///
 /// A failure to serve one connection is logged and forgotten: the daemon's job
 /// is the workspace, and one client's bad luck is not the workspace's problem.
+#[cfg(test)]
 pub fn serve(config: &ServeConfig, backend: Arc<dyn Backend>) -> Result<(), ServeError> {
-    serve_with_options(config, backend, true, true)
+    serve_with_options(config, backend, ServeOptions::STANDALONE)
 }
 
 /// Serve one workspace, optionally starting its embedded web surface.
 pub fn serve_with_options(
     config: &ServeConfig,
     backend: Arc<dyn Backend>,
-    start_web: bool,
-    start_remote: bool,
+    options: ServeOptions,
 ) -> Result<(), ServeError> {
-    let remote_binding = if start_remote {
+    let remote_binding = if options.start_remote {
         crate::remote::prepare(&config.state_dir)
             .map_err(|message| ServeError::Remote { message })?
     } else {
@@ -1181,7 +1237,7 @@ pub fn serve_with_options(
         "automatad: serving the client protocol on {}",
         config.socket.display()
     );
-    if start_web && std::env::var_os("AUTOMATA_WEB_MANAGED").is_none() {
+    if options.start_web && std::env::var_os("AUTOMATA_WEB_MANAGED").is_none() {
         let workspace = config.root.clone();
         let socket = config.socket.clone();
         let port = config.web_port;
@@ -1300,7 +1356,12 @@ fn run_config_watcher(
             WatchWait::Timeout => continue,
             WatchWait::Closed => break,
         };
-        let report = generations.reload(batch.touches_extensions());
+        let extension_hint = if batch.touches_extensions() {
+            crate::generation::ExtensionHint::Touched
+        } else {
+            crate::generation::ExtensionHint::Untouched
+        };
+        let report = generations.reload(extension_hint);
         if let crate::generation::ReloadReport::Updated { snapshot, .. } = report {
             *cache
                 .lock()
@@ -1310,6 +1371,7 @@ fn run_config_watcher(
     }
 }
 
+#[cfg(test)]
 fn emit_reload_update(publisher: &Arc<dyn Publisher>, generation: u64, changes: ChangeSet) {
     use automata_proto::serde_json::json;
     emit_reload_kind(
@@ -1338,6 +1400,7 @@ fn emit_reload_update(publisher: &Arc<dyn Publisher>, generation: u64, changes: 
     }
 }
 
+#[cfg(test)]
 fn emit_config_diagnostic(publisher: &Arc<dyn Publisher>, generation: u64, message: &str) {
     use automata_proto::serde_json::json;
     emit_reload_kind(
@@ -1352,6 +1415,7 @@ fn emit_config_diagnostic(publisher: &Arc<dyn Publisher>, generation: u64, messa
     );
 }
 
+#[cfg(test)]
 fn emit_reload_kind(
     publisher: &Arc<dyn Publisher>,
     kind: &str,
@@ -1367,7 +1431,7 @@ fn emit_reload_kind(
 /// The kind is taken so a caller can log it, and so the rule has one place to
 /// live if a kind ever needs different treatment; today every kind is worth
 /// retrying until the run of failures gets long.
-fn accept_recovers(consecutive: u32, kind: io::ErrorKind) -> bool {
+const fn accept_recovers(consecutive: u32, kind: io::ErrorKind) -> bool {
     let _ = kind;
     consecutive < MAX_CONSECUTIVE_ACCEPT_FAILURES
 }
@@ -1785,18 +1849,18 @@ mod tests {
         use std::io::Read;
 
         let request = |messages: automata_proto::serde_json::Value| {
-            HttpRequest::post(
+            let body = automata_proto::serde_json::to_vec(&automata_proto::serde_json::json!({
+                "messages": messages
+            }))?;
+            Ok::<_, automata_proto::serde_json::Error>(HttpRequest::post(
                 "https://mock.invalid/v1/chat/completions",
                 Vec::new(),
-                automata_proto::serde_json::to_vec(&automata_proto::serde_json::json!({
-                    "messages": messages
-                }))
-                .expect("request body"),
-            )
+                body,
+            ))
         };
         let first = MockTransport.send(request(automata_proto::serde_json::json!([
             {"role": "user", "content": "do the work"}
-        ])))?;
+        ]))?)?;
         let mut first_body = String::new();
         first.into_body().read_to_string(&mut first_body)?;
         assert!(
@@ -1810,7 +1874,7 @@ mod tests {
         let second = MockTransport.send(request(automata_proto::serde_json::json!([
             {"role": "user", "content": "do the work"},
             {"role": "tool", "content": "42"}
-        ])))?;
+        ]))?)?;
         let mut second_body = String::new();
         second.into_body().read_to_string(&mut second_body)?;
         assert!(
@@ -2402,10 +2466,10 @@ mod tests {
         // definition of a session leader.
         let directory = scratch("detach")?;
 
-        let marked = detach_child(&directory, "marked", true)?;
+        let marked = detach_child(&directory, "marked", DetachMode::Marked)?;
         assert_eq!(marked, "leader", "a daemon the client started must detach");
 
-        let plain = detach_child(&directory, "plain", false)?;
+        let plain = detach_child(&directory, "plain", DetachMode::Unmarked)?;
         assert_eq!(
             plain, "attached",
             "a daemon started by hand keeps the terminal's session, because Ctrl-C is how \
@@ -2416,14 +2480,25 @@ mod tests {
         Ok(())
     }
 
+    /// Whether the detach probe is started with the client marker set.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DetachMode {
+        Marked,
+        Unmarked,
+    }
+
     /// Run the detach probe in a child and read its one-word verdict.
-    fn detach_child(directory: &Path, name: &str, marked: bool) -> Result<String, Box<dyn Error>> {
+    fn detach_child(
+        directory: &Path,
+        name: &str,
+        mode: DetachMode,
+    ) -> Result<String, Box<dyn Error>> {
         let report = directory.join(name);
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command
             .args(["--exact", DETACH_PROBE, "--ignored", "--nocapture"])
             .env("AUTOMATA_DETACH_REPORT", &report);
-        if marked {
+        if mode == DetachMode::Marked {
             command.env(DETACH_MARKER, "1");
         }
         let output = command.output()?;
@@ -3884,13 +3959,13 @@ history = \"merge\"
 
         // A hand-started daemon has no client to ask: it refuses.
         assert!(matches!(
-            trust_opening(&root, Some(&trust), false),
+            trust_opening(&root, Some(&trust), ClientOrigin::Operator),
             Err(ServeError::Untrusted { .. })
         ));
 
         // A client-started daemon serves, but only the request: the checkout's
         // workflow is still refused, not accepted by the marker.
-        let opening = trust_opening(&root, Some(&trust), true)?;
+        let opening = trust_opening(&root, Some(&trust), ClientOrigin::Client)?;
         let TrustOpening::Restricted(refusal) = opening else {
             return Err(
                 "a client-started daemon over an untrusted checkout must be restricted".into(),
@@ -3980,6 +4055,7 @@ history = \"merge\"
                 .as_str()
                 .is_some_and(|message| message.contains("bad TOML"))
         );
+        drop(events);
     }
 
     #[test]
@@ -4055,7 +4131,7 @@ history = \"merge\"
 
         // The client-marked opening is restricted, not refused...
         assert!(matches!(
-            trust_opening(&root, Some(&trust), true)?,
+            trust_opening(&root, Some(&trust), ClientOrigin::Client)?,
             TrustOpening::Restricted(_)
         ));
         // ...and the registry `start` would serve answers the request from the
@@ -4082,7 +4158,7 @@ history = \"merge\"
             format!("workflow:board@{WORKSPACE_MARKER}/workflows/board.toml")
         );
         assert_eq!(view.delta[0].state, TrustState::Pending);
-        assert!(view.restricted.workflows);
+        assert!(view.restricted.documents.workflows);
         assert!(view.pending);
         cleanup(&directory);
         cleanup(&record);
@@ -4094,7 +4170,8 @@ history = \"merge\"
         let expected = nix::unistd::geteuid().as_raw();
         check_peer_uid(&server, expected)?;
         let error = check_peer_uid(&server, expected.wrapping_add(1))
-            .expect_err("a different peer uid must be refused");
+            .err()
+            .ok_or("a different peer uid must be refused")?;
         match error {
             ServeError::Peer {
                 found,

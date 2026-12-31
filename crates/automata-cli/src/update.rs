@@ -74,7 +74,11 @@ where
         return ExitCode::SUCCESS;
     }
     if parsed.check {
-        return check(parsed.json);
+        return check(if parsed.json {
+            output::OutputFormat::Json
+        } else {
+            output::OutputFormat::Text
+        });
     }
     let report = local_report();
     output::out(&if parsed.json {
@@ -157,7 +161,7 @@ fn local_report() -> Report {
     Report::local()
 }
 
-fn check(json: bool) -> ExitCode {
+fn check(format: output::OutputFormat) -> ExitCode {
     let feed = match opt_in_feed() {
         Ok(feed) => feed,
         Err(error) => {
@@ -171,7 +175,11 @@ fn check(json: bool) -> ExitCode {
             if let Some(latest) = &report.latest {
                 report.update_available = Some(is_newer(latest, &report.current));
             }
-            output::out(&if json { report.json() } else { report.text() });
+            output::out(&if format == output::OutputFormat::Json {
+                report.json()
+            } else {
+                report.text()
+            });
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -313,15 +321,18 @@ mod tests {
     }
 
     #[test]
-    fn update_check_requires_an_https_feed() {
-        let error = validate_feed("http://updates.example/v1.json").expect_err("http must fail");
+    fn update_check_requires_an_https_feed() -> Result<(), String> {
+        let error = validate_feed("http://updates.example/v1.json")
+            .err()
+            .ok_or("http must fail")?;
         assert!(error.contains("https"), "{error}");
         assert!(validate_feed("https://updates.example/v1.json").is_ok());
         assert!(validate_feed("   ").is_err());
+        Ok(())
     }
 
     #[test]
-    fn feed_version_comparison_is_three_part_semver() {
+    fn feed_version_comparison_is_three_part_semver() -> Result<(), String> {
         assert!(is_newer("0.2.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
@@ -329,9 +340,9 @@ mod tests {
         assert!(!is_newer("not-a-version", "0.1.0"));
         let report = parse_feed(
             r#"{"version":"0.2.0","url":"https://example.test/v0.2.0","notes":"fixes"}"#,
-        )
-        .expect("feed");
+        )?;
         assert_eq!(report.latest.as_deref(), Some("0.2.0"));
         assert_eq!(report.url.as_deref(), Some("https://example.test/v0.2.0"));
+        Ok(())
     }
 }

@@ -222,25 +222,25 @@ pub enum TrustCommandError {
 impl std::fmt::Display for TrustCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TrustCommandError::NoGlobal => f.write_str(
+            Self::NoGlobal => f.write_str(
                 "no global configuration directory is known: set HOME or AUTOMATA_HOME, then \
                  accept again",
             ),
-            TrustCommandError::Trust(error) => write!(f, "{error}"),
-            TrustCommandError::Unknown { artifact, known } => {
+            Self::Trust(error) => write!(f, "{error}"),
+            Self::Unknown { artifact, known } => {
                 write!(
                     f,
                     "`{artifact}` is not a checkout artifact; this workspace carries [{}]",
                     known.join(", ")
                 )
             }
-            TrustCommandError::Ambiguous { artifact, known } => write!(
+            Self::Ambiguous { artifact, known } => write!(
                 f,
                 "`{artifact}` names {} checkout artifacts; paste one of [{}]",
                 known.len(),
                 known.join(", ")
             ),
-            TrustCommandError::NotAnswerable { artifact } => write!(
+            Self::NotAnswerable { artifact } => write!(
                 f,
                 "`{artifact}` is a checkout skill with a `tools` section; automata-skills' overlay does \
                  not read this record, so it stays refused until S5.6 and cannot be accepted or \
@@ -254,7 +254,7 @@ impl std::error::Error for TrustCommandError {}
 
 impl From<TrustError> for TrustCommandError {
     fn from(error: TrustError) -> Self {
-        TrustCommandError::Trust(error)
+        Self::Trust(error)
     }
 }
 
@@ -273,8 +273,10 @@ pub fn run_with(
     match &invocation.command {
         Command::Help => Ok(usage()),
         Command::List => list(invocation, &gate),
-        Command::Accept { artifacts } => decide(invocation, &mut gate, artifacts, true),
-        Command::Decline { artifacts } => decide(invocation, &mut gate, artifacts, false),
+        Command::Accept { artifacts } => decide(invocation, &mut gate, artifacts, Decision::Accept),
+        Command::Decline { artifacts } => {
+            decide(invocation, &mut gate, artifacts, Decision::Decline)
+        }
     }
 }
 
@@ -319,11 +321,17 @@ fn list(invocation: &Invocation, gate: &TrustGate) -> Result<String, TrustComman
 }
 
 /// Accept or decline each artifact named on the command line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Accept,
+    Decline,
+}
+
 fn decide(
     invocation: &Invocation,
     gate: &mut TrustGate,
     names: &[String],
-    accept: bool,
+    decision: Decision,
 ) -> Result<String, TrustCommandError> {
     let artifacts = inventory(&invocation.root)?;
     let at = timestamp();
@@ -336,7 +344,7 @@ fn decide(
                 artifact: artifact.id().key(),
             });
         }
-        let outcome = if accept {
+        let outcome = if decision == Decision::Accept {
             gate.accept(artifact, &at)
         } else {
             gate.decline(artifact, &at)
@@ -345,7 +353,11 @@ fn decide(
         let _ = writeln!(
             out,
             "{} {} ({})",
-            if accept { "accepted" } else { "declined" },
+            if decision == Decision::Accept {
+                "accepted"
+            } else {
+                "declined"
+            },
             artifact.id(),
             artifact.hash()
         );

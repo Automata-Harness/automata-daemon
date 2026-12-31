@@ -320,10 +320,6 @@ fn finding<'a>(findings: &'a [Finding], check: &str) -> Result<&'a Finding, Stri
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end doctor test asserts every healthy finding"
-)]
 fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>> {
     let (root, config_home) = healthy_workspace("healthy")?;
     let output = run_in(
@@ -332,7 +328,14 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
     )?;
     let text = stdout(&output);
     let findings = json_findings(&text)?;
+    assert_healthy_checks(&findings)?;
+    assert_healthy_capabilities(&findings)?;
+    let failed = findings.iter().any(|finding| finding.status == "fail");
+    assert_eq!(code(&output)?, i32::from(failed), "{text}");
+    Ok(())
+}
 
+fn assert_healthy_checks(findings: &[Finding]) -> Result<(), Box<dyn std::error::Error>> {
     for expected in [
         "workspace",
         "config",
@@ -351,7 +354,7 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
         "lsp",
         "kernel",
     ] {
-        finding(&findings, expected)?;
+        finding(findings, expected)?;
     }
 
     for check in [
@@ -362,7 +365,7 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
         "vault",
         "skills",
     ] {
-        let finding = finding(&findings, check)?;
+        let finding = finding(findings, check)?;
         assert_eq!(
             finding.status, "ok",
             "`{check}` is not ok: {}",
@@ -372,9 +375,12 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
 
     // The credentials check must have run. No file in a fresh config home is a
     // warning, not a skip and not a pass.
-    let credentials = finding(&findings, "credentials")?;
+    let credentials = finding(findings, "credentials")?;
     assert_eq!(credentials.status, "warn", "{}", credentials.detail);
+    Ok(())
+}
 
+fn assert_healthy_capabilities(findings: &[Finding]) -> Result<(), Box<dyn std::error::Error>> {
     // Every capability check runs in this build, and every backend is declared
     // and unimplemented, so each one warns and names the stale catalogue that
     // still calls it missing. It must not name an item: every item that owned
@@ -388,7 +394,7 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
         "tools.markdown",
         "tools.graph-layout",
     ] {
-        let finding = finding(&findings, check)?;
+        let finding = finding(findings, check)?;
         assert_ne!(
             finding.status, "skipped",
             "`{check}` can run in this build and must not be skipped: {}",
@@ -413,7 +419,7 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
     // fixture keeps the kernel runtime in the workspace, which is the
     // documented writable residual, so the status may be ok or warn - never
     // fail - and the detail must say what it verified either way.
-    let sandbox = finding(&findings, "sandbox")?;
+    let sandbox = finding(findings, "sandbox")?;
     assert_ne!(sandbox.status, "fail", "{}", sandbox.detail);
     assert!(
         sandbox.detail.contains("grant(s) in force"),
@@ -424,17 +430,17 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
     // The LSP and kernel checks run, and neither may promise an item as the
     // thing that will make it work: both items have landed, so a detail that
     // names one is a false promise and a test that pins it is worse than none.
-    let kernel = finding(&findings, "kernel")?;
+    let kernel = finding(findings, "kernel")?;
     assert_eq!(kernel.status, "ok", "{}", kernel.detail);
     assert!(
         kernel.detail.contains("automata_runtime"),
         "the kernel check must resolve the runtime package: {}",
         kernel.detail
     );
-    let lsp = finding(&findings, "lsp")?;
+    let lsp = finding(findings, "lsp")?;
     assert_ne!(lsp.status, "skipped", "{}", lsp.detail);
     for check in ["lsp", "kernel"] {
-        let detail = &finding(&findings, check)?.detail;
+        let detail = &finding(findings, check)?.detail;
         for closed in ["X7.7", "R2.1"] {
             assert!(
                 !detail.contains(closed),
@@ -447,10 +453,6 @@ fn doctor_reports_a_healthy_workspace() -> Result<(), Box<dyn std::error::Error>
         );
     }
 
-    // The disk check reads the host, so the assertion is the rule rather than
-    // the answer: the exit code is 1 exactly when a check failed.
-    let failed = findings.iter().any(|finding| finding.status == "fail");
-    assert_eq!(code(&output)?, i32::from(failed), "{text}");
     Ok(())
 }
 

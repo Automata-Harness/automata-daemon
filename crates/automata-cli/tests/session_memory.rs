@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -8,23 +7,26 @@ use automata_core::{RunId, SessionId};
 use automata_events::{Actor, EventDraft, Payload, Timestamp};
 use automata_store::Store;
 
-fn bin() -> &'static str {
+const fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_automata")
 }
 
-fn invoke(root: &Path, args: &[&str]) -> (bool, String, String) {
+fn invoke(
+    root: &Path,
+    args: &[&str],
+) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
     let mut command = Command::new(bin());
     command
         .arg(args[0])
         .args(&args[1..])
         .arg("--root")
         .arg(root);
-    let output = command.output().expect("run automata");
-    (
+    let output = command.output()?;
+    Ok((
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    ))
 }
 
 #[test]
@@ -32,6 +34,13 @@ fn cli_search_backfills_event_log_and_memory_commands_work()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = automata_testkit::TempDir::new("cli-session-memory")?;
     let root = temp.path();
+    seed_session_log(root)?;
+    assert_search(root)?;
+    assert_memory_lifecycle(root)?;
+    Ok(())
+}
+
+fn seed_session_log(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let session = SessionId::parse("sess_0000000000000000000000000d")?;
     let run = RunId::generate();
     let session_dir = root.join(".automata/sessions").join(session.to_string());
@@ -72,8 +81,11 @@ fn cli_search_backfills_event_log_and_memory_commands_work()
     .caused_by(second.seq);
     let _ = store.append(&tool)?;
     store.close()?;
+    Ok(())
+}
 
-    let (ok, stdout, stderr) = invoke(root, &["search", "parser", "--rebuild", "--json"]);
+fn assert_search(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let (ok, stdout, stderr) = invoke(root, &["search", "parser", "--rebuild", "--json"])?;
     assert!(ok, "{stderr}");
     let hits: serde_json::Value = serde_json::from_str(&stdout)?;
     assert!(hits.as_array().is_some_and(|items| items.len() >= 3));
@@ -91,26 +103,30 @@ fn cli_search_backfills_event_log_and_memory_commands_work()
             "100000000",
             "--json",
         ],
-    );
+    )?;
     assert!(ok, "{stderr}");
     let hits: serde_json::Value = serde_json::from_str(&stdout)?;
     assert_eq!(hits.as_array().map(Vec::len), Some(0));
 
-    let (ok, stdout, stderr) = invoke(root, &["memory", "state", "--json"]);
+    Ok(())
+}
+
+fn assert_memory_lifecycle(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let (ok, stdout, stderr) = invoke(root, &["memory", "state", "--json"])?;
     assert!(ok, "{stderr}");
     let state: serde_json::Value = serde_json::from_str(&stdout)?;
     assert_eq!(state["policy"]["enabled"], false);
     let (ok, stdout, stderr) = invoke(
         root,
         &["memory", "remember", "release", "--id", "m0", "--json"],
-    );
+    )?;
     assert!(!ok, "disabled memory accepted: {stdout}");
     assert!(stderr.contains("disabled"), "{stderr}");
 
     let (ok, stdout, stderr) = invoke(
         root,
         &["memory", "enable", "--scope", "workspace", "--json"],
-    );
+    )?;
     assert!(ok, "{stderr}");
     let state: serde_json::Value = serde_json::from_str(&stdout)?;
     assert_eq!(state["policy"]["enabled"], true);
@@ -129,7 +145,7 @@ fn cli_search_backfills_event_log_and_memory_commands_work()
             "deploy",
             "--json",
         ],
-    );
+    )?;
     assert!(ok, "{stderr}");
     let (ok, _, stderr) = invoke(
         root,
@@ -143,29 +159,30 @@ fn cli_search_backfills_event_log_and_memory_commands_work()
             "workspace",
             "--json",
         ],
-    );
+    )?;
     assert!(ok, "{stderr}");
-    let (ok, stdout, stderr) = invoke(root, &["memory", "state", "--json"]);
+    let (ok, stdout, stderr) = invoke(root, &["memory", "state", "--json"])?;
     assert!(ok, "{stderr}");
     assert!(!stdout.contains("sk-cli-secret"));
     assert!(stdout.contains("[REDACTED]"));
 
-    let (ok, stdout, stderr) = invoke(root, &["memory", "retrieve", "release", "--json"]);
+    let (ok, stdout, stderr) = invoke(root, &["memory", "retrieve", "release", "--json"])?;
     assert!(ok, "{stderr}");
     let hits: serde_json::Value = serde_json::from_str(&stdout)?;
     assert!(
         hits.as_array()
             .is_some_and(|items| items.iter().any(|item| item["entry"]["id"] == "m1"))
     );
-    let (ok, stdout, stderr) = invoke(root, &["memory", "clear", "--scope", "workspace", "--json"]);
+    let (ok, stdout, stderr) =
+        invoke(root, &["memory", "clear", "--scope", "workspace", "--json"])?;
     assert!(ok, "{stderr}");
     let removed: serde_json::Value = serde_json::from_str(&stdout)?;
     assert_eq!(removed["removed"], 2);
-    let (ok, stdout, stderr) = invoke(root, &["memory", "retrieve", "release", "--json"]);
+    let (ok, stdout, stderr) = invoke(root, &["memory", "retrieve", "release", "--json"])?;
     assert!(ok, "{stderr}");
     let hits: serde_json::Value = serde_json::from_str(&stdout)?;
     assert_eq!(hits.as_array().map(Vec::len), Some(0));
-    let (ok, _, stderr) = invoke(root, &["memory", "disable", "--json"]);
+    let (ok, _, stderr) = invoke(root, &["memory", "disable", "--json"])?;
     assert!(ok, "{stderr}");
     Ok(())
 }

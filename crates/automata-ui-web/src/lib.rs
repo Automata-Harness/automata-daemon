@@ -4,82 +4,19 @@
 //! contract. It shares theme tokens with the native clients through
 //! `automata-ui` and connects to the Rust web backend over SSE and JSON.
 
-// Recovered TUI/web/gui/lsp clients predate strict clippy adoption; their
-// behaviour is covered by the TUI and web gate tests.
-#![allow(
-    clippy::assigning_clones,
-    clippy::bool_assert_comparison,
-    clippy::bool_to_int_with_if,
-    clippy::branches_sharing_code,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::collapsible_if,
-    clippy::collapsible_match,
-    dead_code,
-    clippy::assert_is_empty,
-    clippy::manual_assert_eq,
-    clippy::needless_borrow,
-    clippy::single_char_pattern,
-    clippy::derivable_impls,
-    clippy::doc_link_with_quotes,
-    clippy::doc_markdown,
-    clippy::double_must_use,
-    clippy::empty_line_after_doc_comments,
-    clippy::expect_used,
-    clippy::field_reassign_with_default,
-    clippy::format_collect,
-    clippy::format_push_string,
-    clippy::future_not_send,
-    clippy::if_not_else,
-    clippy::if_same_then_else,
-    clippy::items_after_statements,
-    clippy::manual_checked_ops,
-    clippy::manual_clamp,
-    clippy::manual_div_ceil,
-    clippy::manual_is_multiple_of,
-    clippy::manual_is_variant_and,
-    clippy::map_unwrap_or,
-    clippy::match_like_matches_macro,
-    clippy::match_same_arms,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc,
-    clippy::needless_continue,
-    clippy::needless_pass_by_ref_mut,
-    clippy::needless_pass_by_value,
-    clippy::nonminimal_bool,
-    clippy::option_if_let_else,
-    clippy::or_fun_call,
-    clippy::redundant_clone,
-    clippy::semicolon_if_nothing_returned,
-    clippy::significant_drop_in_scrutinee,
-    clippy::significant_drop_tightening,
-    clippy::single_match_else,
-    clippy::struct_excessive_bools,
-    clippy::struct_field_names,
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::uninlined_format_args,
-    clippy::unnested_or_patterns,
-    clippy::unnecessary_join,
-    clippy::unreadable_literal,
-    clippy::unused_async,
-    clippy::unused_async_trait_impl,
-    clippy::unwrap_used,
-    clippy::useless_format,
-    clippy::useless_let_if_seq
-)]
-
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
+#[cfg(test)]
+use automata_ui::SYNTAX_ROLE_NAMES;
 use automata_ui::custom_pane::{
     CustomPaneSpec, PanePrimitive, PaneRender, parse_custom_pane, sandbox_html_document,
 };
 use automata_ui::document::{
     ActionId, Intrinsic, ResolvedItem, ResolvedNode, Scalar, SurfaceFeatures, UiDocument, UiSurface,
 };
-use automata_ui::{SYNTAX_ROLE_NAMES, Theme, ThemeCatalog};
+use automata_ui::{Theme, ThemeCatalog};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -88,6 +25,206 @@ use web_sys::{
     Document, Element, Event, EventSource, FileReader, HtmlElement, HtmlInputElement,
     HtmlSelectElement, HtmlTextAreaElement, KeyboardEvent, MessageEvent, Window,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellDefault {
+    Open,
+    Closed,
+}
+
+impl CellDefault {
+    const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
+impl From<bool> for CellDefault {
+    fn from(open: bool) -> Self {
+        if open { Self::Open } else { Self::Closed }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisclosureState {
+    Expanded,
+    Collapsed,
+}
+
+impl DisclosureState {
+    const fn is_expanded(self) -> bool {
+        matches!(self, Self::Expanded)
+    }
+}
+
+impl From<bool> for DisclosureState {
+    fn from(expanded: bool) -> Self {
+        if expanded {
+            Self::Expanded
+        } else {
+            Self::Collapsed
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    ReadOnly,
+    Writable,
+}
+
+impl AccessMode {
+    const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+impl From<bool> for AccessMode {
+    fn from(read_only: bool) -> Self {
+        if read_only {
+            Self::ReadOnly
+        } else {
+            Self::Writable
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerMode {
+    Observer,
+    Interactive,
+}
+
+impl ViewerMode {
+    const fn is_observer(self) -> bool {
+        matches!(self, Self::Observer)
+    }
+}
+
+impl From<bool> for ViewerMode {
+    fn from(observer: bool) -> Self {
+        if observer {
+            Self::Observer
+        } else {
+            Self::Interactive
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionState {
+    Connected,
+    Offline,
+}
+
+impl ConnectionState {
+    const fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+impl From<bool> for ConnectionState {
+    fn from(connected: bool) -> Self {
+        if connected {
+            Self::Connected
+        } else {
+            Self::Offline
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinState {
+    Pinned,
+    Unpinned,
+}
+
+impl PinState {
+    const fn is_pinned(self) -> bool {
+        matches!(self, Self::Pinned)
+    }
+}
+
+impl From<bool> for PinState {
+    fn from(is_pinned: bool) -> Self {
+        if is_pinned {
+            Self::Pinned
+        } else {
+            Self::Unpinned
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTerminalsView {
+    Terminals,
+    Other,
+}
+
+impl SidebarTerminalsView {
+    const fn is_terminals_view(self) -> bool {
+        matches!(self, Self::Terminals)
+    }
+}
+
+impl From<bool> for SidebarTerminalsView {
+    fn from(terminals_view: bool) -> Self {
+        if terminals_view {
+            Self::Terminals
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiItemLayout {
+    Tabs,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueMode {
+    NextRound,
+    NextTurn,
+}
+
+impl QueueMode {
+    const fn is_next_round(self) -> bool {
+        matches!(self, Self::NextRound)
+    }
+}
+
+impl From<bool> for QueueMode {
+    fn from(next_round: bool) -> Self {
+        if next_round {
+            Self::NextRound
+        } else {
+            Self::NextTurn
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyModifiers {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
+
+impl KeyModifiers {
+    fn from_event(event: &KeyboardEvent) -> Self {
+        Self {
+            ctrl: event.ctrl_key() || event.meta_key(),
+            alt: event.alt_key(),
+            shift: event.shift_key(),
+        }
+    }
+}
+
+struct ReplayGeneration {
+    label: String,
+    changed: bool,
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct Snapshot {
@@ -120,10 +257,6 @@ struct Snapshot {
     #[serde(default)]
     terminals: Vec<Value>,
     #[serde(default)]
-    terminal_snapshot: Value,
-    #[serde(default)]
-    terminal_deltas: Vec<Value>,
-    #[serde(default)]
     read_only: bool,
     #[serde(default)]
     observer: bool,
@@ -149,8 +282,6 @@ struct Snapshot {
     symbols: Vec<Value>,
     #[serde(default)]
     subagents: Vec<Value>,
-    #[serde(default)]
-    attachments: Vec<AttachmentInfo>,
     #[serde(default)]
     plugins: Vec<PluginInfo>,
     #[serde(default)]
@@ -185,8 +316,6 @@ struct QueueItem {
     mode: String,
     #[serde(default)]
     attachments: Vec<String>,
-    #[serde(default)]
-    created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -214,7 +343,6 @@ struct RewindDialog {
     index: usize,
     expected_revision: String,
     preview: String,
-    fork: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -344,15 +472,7 @@ struct Block {
     #[serde(default)]
     winning_rule: String,
     #[serde(default)]
-    considered_rules: Vec<String>,
-    #[serde(default)]
     default: String,
-    #[serde(default)]
-    decision: String,
-    #[serde(default)]
-    timeout_ms: Option<u64>,
-    #[serde(default)]
-    expires_in_ms: Option<u64>,
     #[serde(default)]
     suggestions: Vec<String>,
     #[serde(default)]
@@ -467,28 +587,42 @@ struct PluginInfo {
     description: String,
 }
 
+struct PanelVisibility {
+    sidebar_open: bool,
+    inspector_open: bool,
+    palette_open: bool,
+}
+
+struct OverlayState {
+    help_open: bool,
+    search_open: bool,
+    attachments_open: bool,
+}
+
+struct SessionFlags {
+    slash_dismissed: bool,
+    mobile_init: bool,
+    connected: bool,
+}
+
 struct AppState {
     snapshot: Option<Snapshot>,
     expanded_thoughts: HashSet<String>,
     expanded_cells: HashSet<String>,
     collapsed_cells: HashSet<String>,
     inspector_tab: String,
-    sidebar_open: bool,
-    inspector_open: bool,
-    palette_open: bool,
+    panels: PanelVisibility,
     palette_query: String,
     palette_index: usize,
-    help_open: bool,
+    overlays: OverlayState,
     artifact: Option<(String, String, String, String)>,
     density_compact: bool,
     draft: String,
     slash_index: usize,
-    slash_dismissed: bool,
+    flags: SessionFlags,
     error: Option<String>,
     notice: Option<String>,
     failed_action: Option<Value>,
-    mobile_init: bool,
-    connected: bool,
     renaming: Option<(String, String)>,
     deleting: Option<(String, String)>,
     rewind: Option<RewindDialog>,
@@ -497,12 +631,10 @@ struct AppState {
     goal_tokens: String,
     goal_turns: String,
     graph_filter: String,
-    search_open: bool,
     search_query: String,
     search_index: usize,
     attachments: Vec<AttachmentInfo>,
     attachment_preview: Option<(AttachmentInfo, String)>,
-    attachments_open: bool,
     queue_next_round: bool,
     background_diff: Option<Value>,
     replay_review: Option<(String, String)>,
@@ -515,6 +647,7 @@ struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     fn clear_cell_state(&mut self) {
         self.expanded_cells.clear();
         self.collapsed_cells.clear();
@@ -529,22 +662,30 @@ impl Default for AppState {
             expanded_cells: HashSet::new(),
             collapsed_cells: HashSet::new(),
             inspector_tab: String::from("context"),
-            sidebar_open: true,
-            inspector_open: true,
-            palette_open: false,
+            panels: PanelVisibility {
+                sidebar_open: true,
+                inspector_open: true,
+                palette_open: false,
+            },
             palette_query: String::new(),
             palette_index: 0,
-            help_open: false,
+            overlays: OverlayState {
+                help_open: false,
+                search_open: false,
+                attachments_open: false,
+            },
             artifact: None,
             density_compact: false,
             draft: String::new(),
             slash_index: 0,
-            slash_dismissed: false,
+            flags: SessionFlags {
+                slash_dismissed: false,
+                mobile_init: false,
+                connected: false,
+            },
             error: None,
             notice: None,
             failed_action: None,
-            mobile_init: false,
-            connected: false,
             renaming: None,
             deleting: None,
             rewind: None,
@@ -553,12 +694,10 @@ impl Default for AppState {
             goal_tokens: String::new(),
             goal_turns: String::new(),
             graph_filter: String::new(),
-            search_open: false,
             search_query: String::new(),
             search_index: 0,
             attachments: Vec::new(),
             attachment_preview: None,
-            attachments_open: false,
             queue_next_round: true,
             background_diff: None,
             replay_review: None,
@@ -581,10 +720,10 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
 }
 
 fn block_cell_key(block: &Block) -> String {
-    if !block.id.is_empty() {
-        format!("id:{}", block.id)
-    } else {
+    if block.id.is_empty() {
         format!("cell:{}", block.n)
+    } else {
+        format!("id:{}", block.id)
     }
 }
 
@@ -592,21 +731,21 @@ fn run_cell_key(terminal_id: &str, run_id: &str) -> String {
     format!("run:{terminal_id}:{run_id}")
 }
 
-fn cell_is_expanded_in_app(app: &AppState, key: &str, default_open: bool) -> bool {
+fn cell_is_expanded_in_app(app: &AppState, key: &str, default_open: CellDefault) -> bool {
     if app.expanded_cells.contains(key) {
         true
     } else if app.collapsed_cells.contains(key) {
         false
     } else {
-        default_open
+        default_open.is_open()
     }
 }
 
-fn cell_is_expanded(key: &str, default_open: bool) -> bool {
+fn cell_is_expanded(key: &str, default_open: CellDefault) -> bool {
     with_app(|app| cell_is_expanded_in_app(app, key, default_open))
 }
 
-fn toggle_cell_in_app(app: &mut AppState, key: &str, default_open: bool) {
+fn toggle_cell_in_app(app: &mut AppState, key: &str, default_open: CellDefault) {
     if cell_is_expanded_in_app(app, key, default_open) {
         app.expanded_cells.remove(key);
         app.collapsed_cells.insert(key.to_owned());
@@ -686,9 +825,9 @@ fn toggle_all_cells_in_app(app: &mut AppState, snapshot: &Snapshot) {
     if states.is_empty() {
         return;
     }
-    let all_open = states
-        .iter()
-        .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open));
+    let all_open = states.iter().all(|(key, default_open)| {
+        cell_is_expanded_in_app(app, key, CellDefault::from(*default_open))
+    });
     for (key, _) in states {
         if all_open {
             app.expanded_cells.remove(&key);
@@ -725,7 +864,7 @@ fn accept_snapshot(snapshot: Snapshot) -> bool {
                 if snapshot.presence == current.presence {
                     return None;
                 }
-                let presence = snapshot.presence.clone();
+                let presence = snapshot.presence;
                 if let Some(snapshot) = app.snapshot.as_mut() {
                     snapshot.presence = presence.clone();
                 }
@@ -742,7 +881,7 @@ fn accept_snapshot(snapshot: Snapshot) -> bool {
             app.expanded_cells.clear();
             app.collapsed_cells.clear();
         }
-        app.connected = true;
+        app.flags.connected = true;
         Some(Value::Null)
     });
     match presence_update {
@@ -778,7 +917,7 @@ fn read_pinned_sessions() -> HashSet<String> {
         .and_then(|window| window.local_storage().ok())
         .flatten()
         .and_then(|storage| storage.get_item("automata.pinned").ok().flatten())
-        .map(|value| {
+        .map_or_default(|value| {
             value
                 .split(',')
                 .map(str::trim)
@@ -786,7 +925,6 @@ fn read_pinned_sessions() -> HashSet<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn save_pinned_sessions(pins: &HashSet<String>) {
@@ -800,6 +938,12 @@ fn save_pinned_sessions(pins: &HashSet<String>) {
     }
 }
 
+/// Start the WASM application.
+///
+/// # Errors
+///
+/// Returns a JavaScript error when the browser window or document is missing
+/// or when the DOM listeners cannot be installed.
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
@@ -809,63 +953,62 @@ pub fn start() -> Result<(), JsValue> {
     install_listeners(&window, &document)?;
     with_app(|app| app.pinned_sessions = read_pinned_sessions());
     render_loading(&document);
-    let window_clone = window.clone();
+    let window_clone = window;
     spawn_local(async move {
-        if let Ok(value) = fetch_json(&window_clone, "/api/state", None).await {
-            if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
-                with_app(|app| {
-                    if !app.mobile_init {
-                        let width = window_clone
-                            .inner_width()
-                            .ok()
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(1280.0);
-                        if width <= 1000.0 {
-                            app.sidebar_open = false;
-                        }
-                        if width <= 1220.0 {
-                            app.inspector_open = false;
-                        }
-                        app.mobile_init = true;
+        if let Ok(value) = fetch_json(&window_clone, "/api/state", None).await
+            && let Ok(snapshot) = serde_json::from_value::<Snapshot>(value)
+        {
+            with_app(|app| {
+                if !app.flags.mobile_init {
+                    let width = window_clone
+                        .inner_width()
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1280.0);
+                    if width <= 1000.0 {
+                        app.panels.sidebar_open = false;
                     }
-                });
-                let has_session = |session: &str| {
-                    snapshot.sessions.iter().any(|item| item.id == session)
-                        || snapshot.open_sessions.iter().any(|item| item.id == session)
-                };
-                let requested_session = window_clone
-                    .location()
-                    .search()
-                    .ok()
-                    .and_then(|search| {
-                        search
-                            .trim_start_matches('?')
-                            .split('&')
-                            .find_map(|pair| pair.strip_prefix("session="))
-                            .filter(|id| !id.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .filter(|session| has_session(session));
-                let saved_style = read_style_preference();
-                let style_known = saved_style.as_deref().is_some_and(|style| {
-                    style_options(&snapshot)
-                        .iter()
-                        .any(|(name, _, _)| name == style)
-                });
-                let current_style = snapshot.style.clone();
-                if accept_snapshot(snapshot) {
-                    draw(&window_clone, &document);
-                }
-                if let Some(session) = requested_session {
-                    post_action(json!({"type": "select_session", "session": session}));
-                }
-                if style_known {
-                    if let Some(style) = saved_style
-                        && style != current_style
-                    {
-                        post_action(json!({"type": "set_style", "style": style}));
+                    if width <= 1220.0 {
+                        app.panels.inspector_open = false;
                     }
+                    app.flags.mobile_init = true;
                 }
+            });
+            let has_session = |session: &str| {
+                snapshot.sessions.iter().any(|item| item.id == session)
+                    || snapshot.open_sessions.iter().any(|item| item.id == session)
+            };
+            let requested_session = window_clone
+                .location()
+                .search()
+                .ok()
+                .and_then(|search| {
+                    search
+                        .trim_start_matches('?')
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("session="))
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .filter(|session| has_session(session));
+            let saved_style = read_style_preference();
+            let style_known = saved_style.as_deref().is_some_and(|style| {
+                style_options(&snapshot)
+                    .iter()
+                    .any(|(name, _, _)| name == style)
+            });
+            let current_style = snapshot.style.clone();
+            if accept_snapshot(snapshot) {
+                draw(&window_clone, &document);
+            }
+            if let Some(session) = requested_session {
+                post_action(json!({"type": "select_session", "session": session}));
+            }
+            if style_known
+                && let Some(style) = saved_style
+                && style != current_style
+            {
+                post_action(json!({"type": "set_style", "style": style}));
             }
         }
         connect_stream(window_clone);
@@ -877,8 +1020,7 @@ fn observer_query_enabled(window: &Window) -> bool {
     window
         .location()
         .search()
-        .map(|search| search.contains("observer=1") || search.contains("observer=true"))
-        .unwrap_or(false)
+        .is_ok_and(|search| search.contains("observer=1") || search.contains("observer=true"))
 }
 
 fn with_observer_query(window: &Window, path: &str) -> String {
@@ -899,14 +1041,12 @@ fn connect_stream(window: Window) {
     };
     let window_for_message = window.clone();
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-        if let Some(data) = event.data().as_string() {
-            if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&data) {
-                if accept_snapshot(snapshot) {
-                    if let Some(document) = window_for_message.document() {
-                        draw(&window_for_message, &document);
-                    }
-                }
-            }
+        if let Some(data) = event.data().as_string()
+            && let Ok(snapshot) = serde_json::from_str::<Snapshot>(&data)
+            && accept_snapshot(snapshot)
+            && let Some(document) = window_for_message.document()
+        {
+            draw(&window_for_message, &document);
         }
     });
     source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -914,8 +1054,8 @@ fn connect_stream(window: Window) {
     let window_for_open = window.clone();
     let on_open = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
         let changed = with_app(|app| {
-            let was = app.connected;
-            app.connected = true;
+            let was = app.flags.connected;
+            app.flags.connected = true;
             !was
         });
         if let Some(document) = window_for_open.document() {
@@ -929,11 +1069,11 @@ fn connect_stream(window: Window) {
     });
     source.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     on_open.forget();
-    let window_for_error = window.clone();
+    let window_for_error = window;
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
         let changed = with_app(|app| {
-            let was = app.connected;
-            app.connected = false;
+            let was = app.flags.connected;
+            app.flags.connected = false;
             was
         });
         if let Some(document) = window_for_error.document() {
@@ -950,40 +1090,50 @@ fn connect_stream(window: Window) {
     std::mem::forget(source);
 }
 
-async fn fetch_json(window: &Window, path: &str, body: Option<Value>) -> Result<Value, JsValue> {
-    let path = if path == "/api/state" || path == "/api/action" {
-        with_observer_query(window, path)
-    } else {
-        path.to_owned()
-    };
-    let path = path.as_str();
-    let (method, init) = match (&body, path) {
-        (Some(payload), _) => {
-            let opts = web_sys::RequestInit::new();
-            opts.set_method("POST");
-            opts.set_body(&JsValue::from_str(&payload.to_string()));
-            let headers = web_sys::Headers::new()?;
-            headers.set("Content-Type", "application/json")?;
-            headers.set("X-Automata-UI", "1")?;
-            opts.set_headers(&headers);
-            ("POST", opts)
-        }
-        (None, _) => ("GET", web_sys::RequestInit::new()),
-    };
-    let request = web_sys::Request::new_with_str_and_init(path, &init)?;
-    request.headers().set("Accept", "application/json")?;
-    let _ = method;
-    let promise = window.fetch_with_request(&request);
-    let response = wasm_bindgen_futures::JsFuture::from(promise).await?;
-    let response: web_sys::Response = response.dyn_into()?;
-    let text = wasm_bindgen_futures::JsFuture::from(response.text()?).await?;
-    let text = text.as_string().unwrap_or_default();
-    serde_json::from_str(&text).map_err(|error| JsValue::from_str(&error.to_string()))
+fn fetch_json<'a>(
+    window: &'a Window,
+    path: &'a str,
+    body: Option<Value>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, JsValue>> + 'a>> {
+    Box::pin(async move {
+        let path = if path == "/api/state" || path == "/api/action" {
+            with_observer_query(window, path)
+        } else {
+            path.to_owned()
+        };
+        let path = path.as_str();
+        let (method, init) = match (&body, path) {
+            (Some(payload), _) => {
+                let opts = web_sys::RequestInit::new();
+                opts.set_method("POST");
+                opts.set_body(&JsValue::from_str(&payload.to_string()));
+                let headers = web_sys::Headers::new()?;
+                headers.set("Content-Type", "application/json")?;
+                headers.set("X-Automata-UI", "1")?;
+                opts.set_headers(&headers);
+                ("POST", opts)
+            }
+            (None, _) => ("GET", web_sys::RequestInit::new()),
+        };
+        let request = web_sys::Request::new_with_str_and_init(path, &init)?;
+        request.headers().set("Accept", "application/json")?;
+        let _ = method;
+        let promise = window.fetch_with_request(&request);
+        let response = wasm_bindgen_futures::JsFuture::from(promise).await?;
+        let response: web_sys::Response = response.dyn_into()?;
+        let text = wasm_bindgen_futures::JsFuture::from(response.text()?).await?;
+        let text = text.as_string().unwrap_or_default();
+        serde_json::from_str(&text).map_err(|error| JsValue::from_str(&error.to_string()))
+    })
 }
 
 fn post_action(action: Value) {
-    let window = web_sys::window().expect("window");
-    let document = window.document().expect("document");
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(document) = window.document() else {
+        return;
+    };
     let action_type = action
         .get("type")
         .and_then(Value::as_str)
@@ -1019,10 +1169,11 @@ fn post_action(action: Value) {
                             app.error = None;
                             app.failed_action = None;
                             app.notice = None;
-                            if action_type == "submit" || action_type == "plugin_command" {
-                                if action_type == "submit" || app.draft.trim().starts_with('/') {
-                                    app.draft.clear();
-                                }
+                            if action_type == "submit"
+                                || (action_type == "plugin_command"
+                                    && app.draft.trim().starts_with('/'))
+                            {
+                                app.draft.clear();
                             }
                             apply_plugin_effects(app, &effects);
                         });
@@ -1036,7 +1187,7 @@ fn post_action(action: Value) {
                 with_app(|app| {
                     app.error = Some(message);
                     app.failed_action = Some(retry.clone());
-                    app.connected = false;
+                    app.flags.connected = false;
                 });
             }
         }
@@ -1112,8 +1263,8 @@ fn attachment_preview_text(data: &str) -> String {
     let bytes = base64_decode(data);
     let preview_len = bytes.len().min(65536);
     let slice = &bytes[..preview_len];
+    let mut out = String::new();
     if let Ok(text) = std::str::from_utf8(slice) {
-        let mut out = String::new();
         for (index, line) in text.lines().take(200).enumerate() {
             if index > 0 {
                 out.push('\n');
@@ -1123,9 +1274,7 @@ fn attachment_preview_text(data: &str) -> String {
         if text.lines().count() > 200 || bytes.len() > preview_len {
             out.push_str("\n... preview truncated");
         }
-        out
     } else {
-        let mut out = String::new();
         for (index, chunk) in bytes
             .iter()
             .take(512)
@@ -1137,14 +1286,14 @@ fn attachment_preview_text(data: &str) -> String {
                 out.push('\n');
             }
             for byte in chunk {
-                out.push_str(&format!("{byte:02x} "));
+                let _ = write!(out, "{byte:02x} ");
             }
         }
         if bytes.len() > 512 {
             out.push_str("\n... binary preview truncated");
         }
-        out
     }
+    out
 }
 
 fn block_preview(block: &Block) -> String {
@@ -1169,8 +1318,7 @@ fn open_rewind(window: Window, index: usize) {
         app.snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.transcript.get(index))
-            .map(block_preview)
-            .unwrap_or_default()
+            .map_or_default(block_preview)
     });
     spawn_local(async move {
         match fetch_json(
@@ -1187,7 +1335,6 @@ fn open_rewind(window: Window, index: usize) {
                             index,
                             expected_revision: revision.to_owned(),
                             preview: preview.clone(),
-                            fork: false,
                         });
                         app.error = None;
                     });
@@ -1219,10 +1366,10 @@ fn take_queued_prompt(window: Window) {
                     .and_then(|taken| taken.get("text"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if value.get("epoch").is_some() {
-                    if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
-                        accept_snapshot(snapshot);
-                    }
+                if value.get("epoch").is_some()
+                    && let Ok(snapshot) = serde_json::from_value::<Snapshot>(value)
+                {
+                    accept_snapshot(snapshot);
                 }
                 if let Some(text) = taken {
                     with_app(|app| {
@@ -1246,7 +1393,7 @@ fn take_queued_prompt(window: Window) {
     });
 }
 
-fn load_attachments(window: Window, open_list: bool) {
+fn load_attachments(window: Window) {
     spawn_local(async move {
         match fetch_json(
             &window,
@@ -1263,9 +1410,7 @@ fn load_attachments(window: Window, open_list: bool) {
                     .unwrap_or_default();
                 with_app(|app| {
                     app.attachments = items;
-                    if open_list {
-                        app.attachments_open = true;
-                    }
+                    app.overlays.attachments_open = true;
                     app.error = None;
                 });
             }
@@ -1363,7 +1508,7 @@ fn reconnect_now(window: Window) {
                 if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
                     accept_snapshot(snapshot);
                     with_app(|app| {
-                        app.connected = true;
+                        app.flags.connected = true;
                         // A failed action stays retryable after reconnecting:
                         // only clear the connection error when no action failed.
                         if app.failed_action.is_none() {
@@ -1377,7 +1522,7 @@ fn reconnect_now(window: Window) {
                     .as_string()
                     .unwrap_or_else(|| String::from("still offline"));
                 with_app(|app| {
-                    app.connected = false;
+                    app.flags.connected = false;
                     app.error = Some(message);
                 });
             }
@@ -1392,10 +1537,9 @@ fn remove_attachment_mention(draft: &str, id: &str) -> String {
         return draft.to_owned();
     };
     let rest = &draft[start + marker.len()..];
-    let end = rest
-        .find(')')
-        .map(|offset| start + marker.len() + offset + 1)
-        .unwrap_or(start + marker.len());
+    let end = rest.find(')').map_or(start + marker.len(), |offset| {
+        start + marker.len() + offset + 1
+    });
     let mut next = format!("{}{}", &draft[..start], &draft[end..]);
     next = next.trim_end().to_owned();
     if !next.is_empty() {
@@ -1417,7 +1561,7 @@ fn apply_plugin_effects(app: &mut AppState, effects: &[Value]) {
                     effect.get("style").and_then(Value::as_str),
                     app.snapshot.as_mut(),
                 ) {
-                    snapshot.style = name.to_owned();
+                    name.clone_into(&mut snapshot.style);
                 }
             }
             "apply_theme" => {
@@ -1425,7 +1569,7 @@ fn apply_plugin_effects(app: &mut AppState, effects: &[Value]) {
                     effect.get("theme").and_then(Value::as_str),
                     app.snapshot.as_mut(),
                 ) {
-                    snapshot.theme = name.to_owned();
+                    name.clone_into(&mut snapshot.theme);
                 }
             }
             _ => {}
@@ -1434,215 +1578,232 @@ fn apply_plugin_effects(app: &mut AppState, effects: &[Value]) {
 }
 
 fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue> {
+    install_click_listener(window, document)?;
+    install_input_listener(window, document)?;
+    install_change_listener(window, document)?;
+    install_connection_listeners(window)?;
+    install_key_resize_listeners(window, document)?;
+    Ok(())
+}
+
+fn install_click_listener(window: &Window, document: &Document) -> Result<(), JsValue> {
     let click_window = window.clone();
     let on_click = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-        let Some(target) = event
-            .target()
-            .and_then(|target| target.dyn_into::<Element>().ok())
-        else {
+        let Some(action) = click_action(&event) else {
             return;
         };
-        let mut current = Some(target);
-        let mut action: Option<String> = None;
-        while let Some(element) = current {
-            if let Some(value) = element.get_attribute("data-act") {
-                action = Some(value);
-                break;
-            }
-            current = element.parent_element();
-        }
-        let Some(action) = action else { return };
         handle_click(&click_window, &action);
     });
     document.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref())?;
     on_click.forget();
+    Ok(())
+}
 
+fn click_action(event: &Event) -> Option<String> {
+    let target = event.target()?.dyn_into::<Element>().ok()?;
+    let mut current = Some(target);
+    while let Some(element) = current {
+        if let Some(value) = element.get_attribute("data-act") {
+            return Some(value);
+        }
+        current = element.parent_element();
+    }
+    None
+}
+
+fn install_input_listener(window: &Window, document: &Document) -> Result<(), JsValue> {
     let input_window = window.clone();
     let on_input = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-        let Some(target) = event
-            .target()
-            .and_then(|target| target.dyn_into::<Element>().ok())
-        else {
-            return;
-        };
-        let testid = target.get_attribute("data-testid").unwrap_or_default();
-        match testid.as_str() {
-            "composer-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlTextAreaElement>() {
-                    let value = input.value();
-                    with_app(|app| {
-                        let was_empty = app.draft.is_empty();
-                        app.draft = value;
-                        app.slash_index = 0;
-                        if was_empty || app.draft.is_empty() {
-                            app.slash_dismissed = false;
-                        }
-                    });
-                    refresh_slash_menu(&input_window);
-                }
-            }
-            "palette-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    let value = input.value();
-                    with_app(|app| {
-                        app.palette_query = value;
-                        app.palette_index = 0;
-                    });
-                    if let Some(document) = input_window.document() {
-                        draw(&input_window, &document);
-                    }
-                }
-            }
-            "search-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    let value = input.value();
-                    with_app(|app| {
-                        app.search_query = value;
-                        app.search_index = 0;
-                    });
-                    if let Some(document) = input_window.document() {
-                        draw(&input_window, &document);
-                    }
-                }
-            }
-            "graph-filter" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    let value = input.value();
-                    with_app(|app| app.graph_filter = value);
-                    if let Some(document) = input_window.document() {
-                        draw(&input_window, &document);
-                    }
-                }
-            }
-            "session-filter" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    let value = input.value();
-                    with_app(|app| app.session_filter = value);
-                    if let Some(document) = input_window.document() {
-                        draw(&input_window, &document);
-                    }
-                }
-            }
-            "subagent-filter" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    let value = input.value();
-                    with_app(|app| app.subagent_filter = value);
-                    if let Some(document) = input_window.document() {
-                        draw(&input_window, &document);
-                    }
-                }
-            }
-            "goal-objective-input"
-            | "goal-tokens-input"
-            | "goal-turns-input"
-            | "goal-evidence-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    let value = input.value();
-                    with_app(|app| match testid.as_str() {
-                        "goal-objective-input" => app.goal_objective = value,
-                        "goal-tokens-input" => app.goal_tokens = value,
-                        "goal-turns-input" => app.goal_turns = value,
-                        "goal-evidence-input" => app.goal_evidence = value,
-                        _ => {}
-                    });
-                }
-            }
-            _ => {}
-        }
+        handle_input_event(&input_window, &event);
     });
     document.add_event_listener_with_callback("input", on_input.as_ref().unchecked_ref())?;
     on_input.forget();
+    Ok(())
+}
 
+fn redraw_document(window: &Window) {
+    if let Some(document) = window.document() {
+        draw(window, &document);
+    }
+}
+
+fn handle_input_event(window: &Window, event: &Event) {
+    let Some(target) = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+    else {
+        return;
+    };
+    let testid = target.get_attribute("data-testid").unwrap_or_default();
+    match testid.as_str() {
+        "composer-input" => {
+            if let Ok(input) = target.dyn_into::<HtmlTextAreaElement>() {
+                let value = input.value();
+                with_app(|app| {
+                    let was_empty = app.draft.is_empty();
+                    app.draft = value;
+                    app.slash_index = 0;
+                    if was_empty || app.draft.is_empty() {
+                        app.flags.slash_dismissed = false;
+                    }
+                });
+                refresh_slash_menu(window);
+            }
+        }
+        "palette-input" => {
+            if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                let value = input.value();
+                with_app(|app| {
+                    app.palette_query = value;
+                    app.palette_index = 0;
+                });
+                redraw_document(window);
+            }
+        }
+        "search-input" => {
+            if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                let value = input.value();
+                with_app(|app| {
+                    app.search_query = value;
+                    app.search_index = 0;
+                });
+                redraw_document(window);
+            }
+        }
+        "graph-filter" => {
+            if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                let value = input.value();
+                with_app(|app| app.graph_filter = value);
+                redraw_document(window);
+            }
+        }
+        "session-filter" => {
+            if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                let value = input.value();
+                with_app(|app| app.session_filter = value);
+                redraw_document(window);
+            }
+        }
+        "subagent-filter" => {
+            if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                let value = input.value();
+                with_app(|app| app.subagent_filter = value);
+                redraw_document(window);
+            }
+        }
+        "goal-objective-input"
+        | "goal-tokens-input"
+        | "goal-turns-input"
+        | "goal-evidence-input" => {
+            if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
+                let value = input.value();
+                with_app(|app| match testid.as_str() {
+                    "goal-objective-input" => app.goal_objective = value,
+                    "goal-tokens-input" => app.goal_tokens = value,
+                    "goal-turns-input" => app.goal_turns = value,
+                    "goal-evidence-input" => app.goal_evidence = value,
+                    _ => {}
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn install_change_listener(window: &Window, document: &Document) -> Result<(), JsValue> {
     let change_window = window.clone();
     let on_change = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-        let Some(target) = event
-            .target()
-            .and_then(|target| target.dyn_into::<Element>().ok())
-        else {
-            return;
-        };
-        let testid = target.get_attribute("data-testid").unwrap_or_default();
-        match testid.as_str() {
-            "style-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
-                    let style = select.value();
-                    save_style_preference(&style);
-                    post_action(json!({"type": "set_style", "style": style}));
-                }
-            }
-            "theme-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
-                    post_action(json!({"type": "set_theme", "theme": select.value()}));
-                }
-            }
-            "effort-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
-                    post_action(json!({"type": "set_effort", "level": select.value()}));
-                }
-            }
-            "agent-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
-                    with_app(|app| {
-                        if let Some(snapshot) = app.snapshot.as_mut() {
-                            let _ = snapshot;
-                        }
-                    });
-                    let _ = change_window;
-                    let _ = select;
-                }
-            }
-            "attachment-file" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
-                    if let Some(files) = input.files() {
-                        for index in 0..files.length() {
-                            let Some(file) = files.get(index) else {
-                                continue;
-                            };
-                            if file.size() > 25.0 * 1024.0 * 1024.0 {
-                                with_app(|app| {
-                                    app.error =
-                                        Some(String::from("attachment exceeds the 25 MiB limit"));
-                                });
-                                continue;
-                            }
-                            let name = file.name();
-                            let Ok(reader) = FileReader::new() else {
-                                continue;
-                            };
-                            let reader_for_load = reader.clone();
-                            let load_window = change_window.clone();
-                            let onload = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-                                if let Ok(result) = reader_for_load.result()
-                                    && let Some(text) = result.as_string()
-                                    && let Some((_, data)) = text.split_once(',')
-                                {
-                                    upload_attachment_bytes(
-                                        load_window.clone(),
-                                        name.clone(),
-                                        data.to_owned(),
-                                    );
-                                }
-                            });
-                            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-                            onload.forget();
-                            let _ = reader.read_as_data_url(&file);
-                        }
-                        input.set_value("");
-                    }
-                }
-            }
-            _ => {}
-        }
+        handle_change_event(&change_window, &event);
     });
     document.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())?;
     on_change.forget();
+    Ok(())
+}
 
+fn handle_change_event(window: &Window, event: &Event) {
+    let Some(target) = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+    else {
+        return;
+    };
+    let testid = target.get_attribute("data-testid").unwrap_or_default();
+    match testid.as_str() {
+        "style-select" => {
+            if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
+                let style = select.value();
+                save_style_preference(&style);
+                post_action(json!({"type": "set_style", "style": style}));
+            }
+        }
+        "theme-select" => {
+            if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
+                post_action(json!({"type": "set_theme", "theme": select.value()}));
+            }
+        }
+        "effort-select" => {
+            if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
+                post_action(json!({"type": "set_effort", "level": select.value()}));
+            }
+        }
+        "agent-select" => {
+            if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| {
+                    if let Some(snapshot) = app.snapshot.as_mut() {
+                        let _ = snapshot;
+                    }
+                });
+                let _ = select;
+            }
+        }
+        "attachment-file" => handle_attachment_file_event(window, &target),
+        _ => {}
+    }
+}
+
+fn handle_attachment_file_event(window: &Window, target: &Element) {
+    let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() else {
+        return;
+    };
+    let Some(files) = input.files() else {
+        return;
+    };
+    for index in 0..files.length() {
+        let Some(file) = files.get(index) else {
+            continue;
+        };
+        if file.size() > 25.0 * 1024.0 * 1024.0 {
+            with_app(|app| {
+                app.error = Some(String::from("attachment exceeds the 25 MiB limit"));
+            });
+            continue;
+        }
+        let name = file.name();
+        let Ok(reader) = FileReader::new() else {
+            continue;
+        };
+        let reader_for_load = reader.clone();
+        let load_window = window.clone();
+        let onload = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            if let Ok(result) = reader_for_load.result()
+                && let Some(text) = result.as_string()
+                && let Some((_, data)) = text.split_once(',')
+            {
+                upload_attachment_bytes(load_window.clone(), name.clone(), data.to_owned());
+            }
+        });
+        reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+        onload.forget();
+        let _ = reader.read_as_data_url(&file);
+    }
+    input.set_value("");
+}
+
+fn install_connection_listeners(window: &Window) -> Result<(), JsValue> {
     let offline_window = window.clone();
     let on_offline = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-        with_app(|app| app.connected = false);
-        if let Some(document) = offline_window.document() {
-            draw(&offline_window, &document);
-        }
+        with_app(|app| app.flags.connected = false);
+        redraw_document(&offline_window);
     });
     window.add_event_listener_with_callback("offline", on_offline.as_ref().unchecked_ref())?;
     on_offline.forget();
@@ -1652,19 +1813,19 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
     });
     window.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref())?;
     on_online.forget();
+    Ok(())
+}
 
+fn install_key_resize_listeners(window: &Window, document: &Document) -> Result<(), JsValue> {
     let key_window = window.clone();
     let on_keydown = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
         handle_keydown(&key_window, &event);
     });
     document.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref())?;
     on_keydown.forget();
-
     let resize_window = window.clone();
     let on_resize = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
-        if let Some(document) = resize_window.document() {
-            draw(&resize_window, &document);
-        }
+        redraw_document(&resize_window);
     });
     window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref())?;
     on_resize.forget();
@@ -1702,15 +1863,30 @@ fn load_background_diff(window: Window, id: String) {
 }
 
 fn handle_click(window: &Window, action: &str) {
+    let _ = handle_background_click(window, action)
+        || handle_notification_click(action)
+        || handle_ui_cell_click(window, action)
+        || handle_ask_terminal_click(window, action)
+        || handle_replay_thought_click(window, action)
+        || handle_artifact_view_click(window, action)
+        || handle_palette_click(window, action)
+        || handle_dialog_click(window, action)
+        || handle_goal_attachment_click(window, action)
+        || handle_shell_click(window, action)
+        || handle_session_click(window, action)
+        || handle_queue_search_click(window, action);
+}
+
+fn handle_background_click(window: &Window, action: &str) -> bool {
     if let Some(index) = action.strip_prefix("slash-pick:") {
         if let Ok(index) = index.parse::<usize>() {
             handle_slash_pick(window, index);
         }
-        return;
+        return true;
     }
     if action == "background-refresh" {
         post_action(json!({"type": "background_list"}));
-        return;
+        return true;
     }
     if action == "background-start-demo" {
         post_action(json!({
@@ -1719,32 +1895,36 @@ fn handle_click(window: &Window, action: &str) {
             "program": "/bin/sh",
             "args": ["-c", "printf 'background demo from web\\n' > background-demo.txt"]
         }));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("background-pause:") {
         post_action(json!({"type": "background_pause", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("background-resume:") {
         post_action(json!({"type": "background_resume", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("background-cancel:") {
         post_action(json!({"type": "background_cancel", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("background-fork:") {
         post_action(json!({"type": "background_fork", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("background-cleanup:") {
         post_action(json!({"type": "background_cleanup", "id": id, "force": true}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("background-diff:") {
         load_background_diff(window.clone(), id.to_owned());
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_notification_click(action: &str) -> bool {
     if action == "notify-toggle" {
         let enabled = with_app(|app| {
             app.snapshot
@@ -1754,7 +1934,7 @@ fn handle_click(window: &Window, action: &str) {
                 .unwrap_or(false)
         });
         post_action(json!({"type": "notification_settings", "enabled": !enabled}));
-        return;
+        return true;
     }
     if action == "notify-test" {
         post_action(json!({
@@ -1763,15 +1943,15 @@ fn handle_click(window: &Window, action: &str) {
             "title": "Automata test notification",
             "summary": "synthetic test requested from the web inspector"
         }));
-        return;
+        return true;
     }
     if action == "notify-clear-quiet" {
         post_action(json!({"type": "notification_quiet", "clear": true}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("plugin-command:") {
         post_action(json!({"type": "plugin_command", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("automation-toggle:") {
         let enabled = with_app(|app| {
@@ -1793,28 +1973,32 @@ fn handle_click(window: &Window, action: &str) {
             "automation_enable"
         };
         post_action(json!({"type": action_type, "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("automation-run:") {
         post_action(json!({"type": "automation_run_now", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("automation-approve:") {
         post_action(json!({"type": "automation_approve", "occurrence": id, "approve": true}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("automation-deny:") {
         post_action(json!({"type": "automation_approve", "occurrence": id, "approve": false}));
-        return;
+        return true;
     }
     if action == "automation-pause" {
         post_action(json!({"type": "automation_pause"}));
-        return;
+        return true;
     }
     if action == "automation-resume" {
         post_action(json!({"type": "automation_resume"}));
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_ui_cell_click(window: &Window, action: &str) -> bool {
     if let Some(action) = action.strip_prefix("ui-action:") {
         match action {
             "new_session" => post_action(json!({"type": "new_session"})),
@@ -1826,7 +2010,7 @@ fn handle_click(window: &Window, action: &str) {
                 }
             }
             "toggle" => {
-                with_app(|app| app.inspector_open = !app.inspector_open);
+                with_app(|app| app.panels.inspector_open = !app.panels.inspector_open);
                 redraw(window);
             }
             "dismiss" => {
@@ -1835,12 +2019,12 @@ fn handle_click(window: &Window, action: &str) {
             }
             _ => {}
         }
-        return;
+        return true;
     }
     if let Some(style) = action.strip_prefix("style:") {
         save_style_preference(style);
         post_action(json!({"type": "set_style", "style": style}));
-        return;
+        return true;
     }
     if action == "cell:toggle_all" {
         let snapshot = with_app(|app| app.snapshot.clone());
@@ -1848,7 +2032,7 @@ fn handle_click(window: &Window, action: &str) {
             with_app(|app| toggle_all_cells_in_app(app, &snapshot));
         }
         redraw(window);
-        return;
+        return true;
     }
     if let Some(key) = action.strip_prefix("cell:toggle:") {
         let default_open = with_app(|app| {
@@ -1857,9 +2041,9 @@ fn handle_click(window: &Window, action: &str) {
                 .and_then(|snapshot| snapshot_cell_default(key, snapshot))
                 .unwrap_or(false)
         });
-        with_app(|app| toggle_cell_in_app(app, key, default_open));
+        with_app(|app| toggle_cell_in_app(app, key, CellDefault::from(default_open)));
         redraw(window);
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("session-pin:") {
         with_app(|app| {
@@ -1869,12 +2053,12 @@ fn handle_click(window: &Window, action: &str) {
             save_pinned_sessions(&app.pinned_sessions);
         });
         redraw(window);
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("subagent-select:") {
         with_app(|app| app.subagent_selected = Some(id.to_owned()));
         redraw(window);
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("session:") {
         with_app(|app| {
@@ -1882,15 +2066,19 @@ fn handle_click(window: &Window, action: &str) {
             app.collapsed_cells.clear();
         });
         post_action(json!({"type": "select_session", "session": id}));
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_ask_terminal_click(window: &Window, action: &str) -> bool {
     if let Some(rest) = action.strip_prefix("permission:") {
         if let Some((decision, id)) = rest.split_once(':') {
             post_action(
                 json!({"type": "permission_answer", "permission": id, "decision": decision}),
             );
         }
-        return;
+        return true;
     }
     if let Some(rest) = action.strip_prefix("askindex:") {
         if let Some((id, index)) = rest.rsplit_once(':')
@@ -1898,37 +2086,35 @@ fn handle_click(window: &Window, action: &str) {
         {
             post_action(json!({"type": "ask_answer", "question": id, "index": index}));
         }
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("askdecline:") {
         post_action(json!({"type": "ask_answer", "question": id, "decline": true}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("asktext:") {
         let text = window
             .document()
             .and_then(|document| document.get_element_by_id(&format!("question-input-{id}")))
             .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
-            .map(|input| input.value())
-            .unwrap_or_default();
+            .map_or_default(|input| input.value());
         if !text.trim().is_empty() {
             post_action(json!({"type": "ask_answer", "question": id, "text": text.trim()}));
         }
-        return;
+        return true;
     }
     if let Some(index) = action.strip_prefix("rerun:") {
         if let Ok(index) = index.parse::<usize>() {
             post_action(json!({"type": "rerun", "cell": index}));
         }
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("terminal-run:") {
         let code = window
             .document()
             .and_then(|document| document.get_element_by_id(&format!("terminal-input-{id}")))
             .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
-            .map(|input| input.value())
-            .unwrap_or_default();
+            .map_or_default(|input| input.value());
         if !code.trim().is_empty() {
             post_action(json!({
                 "type": "terminal_run",
@@ -1936,16 +2122,20 @@ fn handle_click(window: &Window, action: &str) {
                 "code": code,
             }));
         }
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("terminal-interrupt:") {
         post_action(json!({"type": "terminal_interrupt", "terminal_id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("terminal-terminate:") {
         post_action(json!({"type": "terminal_terminate", "terminal_id": id}));
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_replay_thought_click(window: &Window, action: &str) -> bool {
     if let Some(rest) = action.strip_prefix("replay-review:") {
         if let Some((terminal_id, run_id)) = rest.split_once(':') {
             with_app(|app| {
@@ -1958,13 +2148,13 @@ fn handle_click(window: &Window, action: &str) {
             });
             redraw(window);
         }
-        return;
+        return true;
     }
     if let Some(index) = action.strip_prefix("replay-fork:") {
         if let Ok(index) = index.parse::<usize>() {
             open_rewind(window.clone(), index);
         }
-        return;
+        return true;
     }
     if let Some(rest) = action.strip_prefix("thought:") {
         with_app(|app| {
@@ -1973,31 +2163,35 @@ fn handle_click(window: &Window, action: &str) {
             }
         });
         redraw(window);
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_artifact_view_click(window: &Window, action: &str) -> bool {
     if let Some(rest) = action.strip_prefix("artifact:") {
-        if let Some((block_id, index)) = rest.rsplit_once(':') {
-            if let Ok(index) = index.parse::<usize>() {
-                with_app(|app| {
-                    let artifact = app.snapshot.as_ref().and_then(|snapshot| {
-                        let block = snapshot
-                            .transcript
-                            .iter()
-                            .find(|block| block.id == block_id)?;
-                        let item = block.artifacts.get(index)?;
-                        Some((
-                            item.title.clone(),
-                            item.filename.clone(),
-                            item.summary.clone(),
-                            item.content.clone(),
-                        ))
-                    });
-                    app.artifact = artifact;
+        if let Some((block_id, index)) = rest.rsplit_once(':')
+            && let Ok(index) = index.parse::<usize>()
+        {
+            with_app(|app| {
+                let artifact = app.snapshot.as_ref().and_then(|snapshot| {
+                    let block = snapshot
+                        .transcript
+                        .iter()
+                        .find(|block| block.id == block_id)?;
+                    let item = block.artifacts.get(index)?;
+                    Some((
+                        item.title.clone(),
+                        item.filename.clone(),
+                        item.summary.clone(),
+                        item.content.clone(),
+                    ))
                 });
-                redraw(window);
-            }
+                app.artifact = artifact;
+            });
+            redraw(window);
         }
-        return;
+        return true;
     }
     if let Some(view) = action.strip_prefix("view:") {
         if matches!(
@@ -2010,10 +2204,10 @@ fn handle_click(window: &Window, action: &str) {
                 | "subagents"
                 | "debug"
         ) {
-            with_app(|app| app.workspace_view = view.to_owned());
+            with_app(|app| view.clone_into(&mut app.workspace_view));
             redraw(window);
         }
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("terminal-select:") {
         with_app(|app| {
@@ -2021,16 +2215,20 @@ fn handle_click(window: &Window, action: &str) {
             app.terminal_selected = Some(id.to_owned());
         });
         redraw(window);
-        return;
+        return true;
     }
     if let Some(tab) = action.strip_prefix("tab:") {
-        with_app(|app| app.inspector_tab = tab.to_owned());
+        with_app(|app| tab.clone_into(&mut app.inspector_tab));
         redraw(window);
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_palette_click(window: &Window, action: &str) -> bool {
     if let Some(command) = action.strip_prefix("palette-cmd:") {
         with_app(|app| {
-            app.palette_open = false;
+            app.panels.palette_open = false;
             app.palette_query.clear();
         });
         match command {
@@ -2041,7 +2239,7 @@ fn handle_click(window: &Window, action: &str) {
             }
             "new-session" => post_action(json!({"type": "new_session"})),
             "toggle-inspector" => {
-                with_app(|app| app.inspector_open = !app.inspector_open);
+                with_app(|app| app.panels.inspector_open = !app.panels.inspector_open);
                 redraw(window);
             }
             cmd if cmd.starts_with("style:") => {
@@ -2054,26 +2252,26 @@ fn handle_click(window: &Window, action: &str) {
                 redraw(window);
             }
             "help" => {
-                with_app(|app| app.help_open = true);
+                with_app(|app| app.overlays.help_open = true);
                 redraw(window);
             }
             "stop" => post_action(json!({"type": "cancel"})),
             "search" => {
-                with_app(|app| app.search_open = true);
+                with_app(|app| app.overlays.search_open = true);
                 redraw(window);
             }
-            "attachments" => load_attachments(window.clone(), true),
+            "attachments" => load_attachments(window.clone()),
             "goal" => {
                 with_app(|app| {
                     app.inspector_tab = String::from("goal");
-                    app.inspector_open = true;
+                    app.panels.inspector_open = true;
                 });
                 redraw(window);
             }
             "graph" => {
                 with_app(|app| {
                     app.inspector_tab = String::from("graph");
-                    app.inspector_open = true;
+                    app.panels.inspector_open = true;
                 });
                 redraw(window);
             }
@@ -2092,11 +2290,15 @@ fn handle_click(window: &Window, action: &str) {
             "reconnect" => reconnect_now(window.clone()),
             _ => {}
         }
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_dialog_click(window: &Window, action: &str) -> bool {
     if let Some(id) = action.strip_prefix("close-tab:") {
         post_action(json!({"type": "close_session_tab", "session": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("rename-open:") {
         let current = with_app(|app| {
@@ -2110,7 +2312,7 @@ fn handle_click(window: &Window, action: &str) {
         });
         with_app(|app| app.renaming = current.map(|title| (id.to_owned(), title)));
         redraw(window);
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("delete-open:") {
         let current = with_app(|app| {
@@ -2124,17 +2326,17 @@ fn handle_click(window: &Window, action: &str) {
         });
         with_app(|app| app.deleting = current.map(|title| (id.to_owned(), title)));
         redraw(window);
-        return;
+        return true;
     }
     if let Some(rest) = action.strip_prefix("rewind-open:") {
         if let Ok(index) = rest.parse::<usize>() {
             open_rewind(window.clone(), index);
         }
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("queue-cancel:") {
         post_action(json!({"type": "queue_cancel", "id": id}));
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("queue-edit:") {
         let text = with_app(|app| {
@@ -2150,19 +2352,23 @@ fn handle_click(window: &Window, action: &str) {
             with_app(|app| app.draft = text);
             post_action(json!({"type": "queue_cancel", "id": id}));
         }
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("attachment-remove:") {
         with_app(|app| {
             app.draft = remove_attachment_mention(&app.draft, id);
         });
         redraw(window);
-        return;
+        return true;
     }
     if let Some(id) = action.strip_prefix("attachment-preview:") {
         preview_attachment(window.clone(), id.to_owned());
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_goal_attachment_click(window: &Window, action: &str) -> bool {
     if action == "goal-set" {
         let (objective, evidence, tokens, turns) = with_app(|app| {
             (
@@ -2176,7 +2382,7 @@ fn handle_click(window: &Window, action: &str) {
         if objective.is_empty() {
             with_app(|app| app.error = Some(String::from("a goal objective is required")));
             redraw(window);
-            return;
+            return true;
         }
         let mut request = json!({"type": "goal_action", "action": "set", "objective": objective});
         if let Ok(tokens) = tokens.parse::<u64>() {
@@ -2190,7 +2396,7 @@ fn handle_click(window: &Window, action: &str) {
             app.error = None;
         });
         post_action(request);
-        return;
+        return true;
     }
     if action == "goal-complete" {
         let (evidence, objective) = with_app(|app| {
@@ -2205,13 +2411,13 @@ fn handle_click(window: &Window, action: &str) {
                 app.error = Some(String::from("evidence is required to complete a goal"));
             });
             redraw(window);
-            return;
+            return true;
         }
         with_app(|app| app.goal_evidence.clear());
         post_action(json!({
             "type": "goal_action", "action": "complete", "evidence": evidence
         }));
-        return;
+        return true;
     }
     if action == "goal-pause" || action == "goal-resume" || action == "goal-clear" {
         let goal_action = match action {
@@ -2220,67 +2426,78 @@ fn handle_click(window: &Window, action: &str) {
             _ => "clear",
         };
         post_action(json!({"type": "goal_action", "action": goal_action}));
-        return;
+        return true;
     }
     if action == "attachment-preview-close" {
         with_app(|app| app.attachment_preview = None);
         redraw(window);
-        return;
+        return true;
     }
     if action == "attachments-open" {
-        load_attachments(window.clone(), true);
-        return;
+        load_attachments(window.clone());
+        return true;
     }
     if action == "attachments-close" {
-        with_app(|app| app.attachments_open = false);
+        with_app(|app| app.overlays.attachments_open = false);
         redraw(window);
-        return;
+        return true;
     }
+    false
+}
+
+fn handle_shell_click(window: &Window, action: &str) -> bool {
     match action {
         "new-session" => post_action(json!({"type": "new_session"})),
         "submit" => submit_composer_draft(window),
         "cancel" => post_action(json!({"type": "cancel"})),
         "refresh" => post_action(json!({"type": "refresh"})),
         "toggle-sidebar" => {
-            with_app(|app| app.sidebar_open = !app.sidebar_open);
+            with_app(|app| app.panels.sidebar_open = !app.panels.sidebar_open);
             redraw(window);
         }
         "close-sidebar" => {
-            with_app(|app| app.sidebar_open = false);
+            with_app(|app| app.panels.sidebar_open = false);
             redraw(window);
         }
         "toggle-inspector" => {
-            with_app(|app| app.inspector_open = !app.inspector_open);
+            with_app(|app| app.panels.inspector_open = !app.panels.inspector_open);
             redraw(window);
         }
         "close-inspector" => {
-            with_app(|app| app.inspector_open = false);
+            with_app(|app| app.panels.inspector_open = false);
             redraw(window);
         }
         "open-palette" => {
             with_app(|app| {
-                app.palette_open = true;
+                app.panels.palette_open = true;
                 app.palette_query.clear();
                 app.palette_index = 0;
             });
             redraw(window);
         }
         "close-palette" => {
-            with_app(|app| app.palette_open = false);
+            with_app(|app| app.panels.palette_open = false);
             redraw(window);
         }
         "open-help" => {
-            with_app(|app| app.help_open = true);
+            with_app(|app| app.overlays.help_open = true);
             redraw(window);
         }
         "close-help" => {
-            with_app(|app| app.help_open = false);
+            with_app(|app| app.overlays.help_open = false);
             redraw(window);
         }
         "close-artifact" => {
             with_app(|app| app.artifact = None);
             redraw(window);
         }
+        _ => return false,
+    }
+    true
+}
+
+fn handle_session_click(window: &Window, action: &str) -> bool {
+    match action {
         "rename-cancel" => {
             with_app(|app| app.renaming = None);
             redraw(window);
@@ -2292,11 +2509,10 @@ fn handle_click(window: &Window, action: &str) {
                     .document()
                     .and_then(|document| document.get_element_by_id("rename-input"))
                     .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
-                    .map(|input| input.value().trim().to_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|input| input.value().trim().to_owned());
                 if title.is_empty() {
                     with_app(|app| {
-                        app.error = Some(String::from("a session title must not be empty"))
+                        app.error = Some(String::from("a session title must not be empty"));
                     });
                 } else {
                     with_app(|app| {
@@ -2353,6 +2569,13 @@ fn handle_click(window: &Window, action: &str) {
             redraw(window);
         }
         "rewind-undo" => post_action(json!({"type": "rewind_undo"})),
+        _ => return false,
+    }
+    true
+}
+
+fn handle_queue_search_click(window: &Window, action: &str) -> bool {
+    match action {
         "queue-take-next" => take_queued_prompt(window.clone()),
         "queue-clear" => post_action(json!({"type": "queue_clear"})),
         "queue-resume" => post_action(json!({"type": "queue_resume"})),
@@ -2371,12 +2594,12 @@ fn handle_click(window: &Window, action: &str) {
             }));
         }
         "search-open" => {
-            with_app(|app| app.search_open = true);
+            with_app(|app| app.overlays.search_open = true);
             redraw(window);
         }
         "search-close" => {
             with_app(|app| {
-                app.search_open = false;
+                app.overlays.search_open = false;
                 app.search_query.clear();
                 app.search_index = 0;
             });
@@ -2384,11 +2607,9 @@ fn handle_click(window: &Window, action: &str) {
         }
         "search-next" | "search-prev" => {
             with_app(|app| {
-                let count = app
-                    .snapshot
-                    .as_ref()
-                    .map(|snapshot| search_match_count(snapshot, &app.search_query))
-                    .unwrap_or(0);
+                let count = app.snapshot.as_ref().map_or(0, |snapshot| {
+                    search_match_count(snapshot, &app.search_query)
+                });
                 if count > 0 {
                     if action == "search-next" {
                         app.search_index = (app.search_index + 1) % count;
@@ -2418,10 +2639,10 @@ fn handle_click(window: &Window, action: &str) {
             });
             redraw(window);
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
-
 fn submit_composer_draft(window: &Window) {
     let draft = with_app(|app| app.draft.trim().to_owned());
     if draft.is_empty() {
@@ -2430,12 +2651,11 @@ fn submit_composer_draft(window: &Window) {
     if let Some((token, args)) = automata_ui::slash::split_input(&draft) {
         if let Some(command) =
             automata_ui::slash::find_builtin(automata_ui::slash::SlashSurface::Web, token)
+            && execute_web_slash(window, command.action, args)
         {
-            if execute_web_slash(window, command.action, args) {
-                set_web_composer_draft(window, String::new());
-                refresh_slash_menu(window);
-                return;
-            }
+            set_web_composer_draft(window, "");
+            refresh_slash_menu(window);
+            return;
         }
         let plugin = with_app(|app| {
             app.snapshot.as_ref().and_then(|snapshot| {
@@ -2456,7 +2676,7 @@ fn submit_composer_draft(window: &Window) {
                 json!({"args": args})
             };
             post_action(json!({"type": "plugin_command", "id": id, "context": context}));
-            set_web_composer_draft(window, String::new());
+            set_web_composer_draft(window, "");
             refresh_slash_menu(window);
             return;
         }
@@ -2494,7 +2714,7 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
     if ctrl && key.eq_ignore_ascii_case("k") {
         event.prevent_default();
         with_app(|app| {
-            app.palette_open = !app.palette_open;
+            app.panels.palette_open = !app.panels.palette_open;
             app.palette_query.clear();
             app.palette_index = 0;
         });
@@ -2503,7 +2723,7 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
     }
     if ctrl && key.eq_ignore_ascii_case("f") {
         event.prevent_default();
-        with_app(|app| app.search_open = true);
+        with_app(|app| app.overlays.search_open = true);
         redraw(window);
         return;
     }
@@ -2518,60 +2738,32 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
         return;
     }
     if key == "Escape" {
-        with_app(|app| {
-            if app.attachment_preview.is_some() {
-                app.attachment_preview = None;
-            } else if app.attachments_open {
-                app.attachments_open = false;
-            } else if app.rewind.is_some() {
-                app.rewind = None;
-            } else if app.renaming.is_some() {
-                app.renaming = None;
-            } else if app.deleting.is_some() {
-                app.deleting = None;
-            } else if app.palette_open {
-                app.palette_open = false;
-            } else if app.help_open {
-                app.help_open = false;
-            } else if app.artifact.is_some() {
-                app.artifact = None;
-            } else if app.search_open {
-                app.search_open = false;
-                app.search_query.clear();
-                app.search_index = 0;
-            } else if app.inspector_open {
-                app.inspector_open = false;
-            } else if app.sidebar_open {
-                app.sidebar_open = false;
-            }
-        });
+        close_topmost_overlay();
         redraw(window);
         return;
     }
     let target_tag = event
         .target()
         .and_then(|target| target.dyn_into::<Element>().ok())
-        .map(|element| element.tag_name())
-        .unwrap_or_default();
+        .map_or_default(|element| element.tag_name());
     let typing = target_tag == "INPUT" || target_tag == "TEXTAREA" || target_tag == "SELECT";
     if key == "F1" || (!typing && key == "?") {
         event.prevent_default();
-        with_app(|app| app.help_open = true);
+        with_app(|app| app.overlays.help_open = true);
         redraw(window);
         return;
     }
     let textarea = event
         .target()
         .and_then(|target| target.dyn_into::<HtmlTextAreaElement>().ok());
-    if let Some(textarea) = textarea {
-        if textarea.get_attribute("data-testid").as_deref() == Some("composer-input")
-            && key == "Enter"
-            && !event.shift_key()
-        {
-            event.prevent_default();
-            submit_composer_draft(window);
-            return;
-        }
+    if let Some(textarea) = textarea
+        && textarea.get_attribute("data-testid").as_deref() == Some("composer-input")
+        && key == "Enter"
+        && !event.shift_key()
+    {
+        event.prevent_default();
+        submit_composer_draft(window);
+        return;
     }
     let search_input = event
         .target()
@@ -2579,22 +2771,7 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
         .filter(|input| input.get_attribute("data-testid").as_deref() == Some("search-input"));
     if search_input.is_some() && (key == "Enter" || key == "ArrowDown" || key == "ArrowUp") {
         event.prevent_default();
-        with_app(|app| {
-            let count = app
-                .snapshot
-                .as_ref()
-                .map(|snapshot| search_match_count(snapshot, &app.search_query))
-                .unwrap_or(0);
-            if count > 0 {
-                let forward = key != "ArrowUp";
-                if forward {
-                    app.search_index = (app.search_index + 1) % count;
-                } else {
-                    app.search_index = (app.search_index + count - 1) % count;
-                }
-            }
-        });
-        redraw(window);
+        advance_search_selection(window, &key);
         return;
     }
     let palette_input = event
@@ -2603,35 +2780,7 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
         .filter(|input| input.get_attribute("data-testid").as_deref() == Some("palette-input"));
     if palette_input.is_some() && (key == "ArrowDown" || key == "ArrowUp" || key == "Enter") {
         event.prevent_default();
-        let commands = filtered_commands();
-        let mut chosen: Option<String> = None;
-        with_app(|app| match key.as_str() {
-            "ArrowDown" => {
-                if !commands.is_empty() {
-                    app.palette_index = (app.palette_index + 1) % commands.len();
-                }
-            }
-            "ArrowUp" => {
-                if !commands.is_empty() {
-                    app.palette_index = (app.palette_index + commands.len() - 1) % commands.len();
-                }
-            }
-            "Enter" => {
-                if let Some(command) =
-                    commands.get(app.palette_index.min(commands.len().saturating_sub(1)))
-                {
-                    chosen = Some(command.action.clone());
-                    app.palette_open = false;
-                    app.palette_query.clear();
-                }
-            }
-            _ => {}
-        });
-        if let Some(command) = chosen {
-            handle_click(window, &command);
-            return;
-        }
-        redraw(window);
+        handle_palette_input_key(window, &key);
         return;
     }
     if let Some(command_id) = plugin_command_for_key(event, &key) {
@@ -2640,14 +2789,93 @@ fn handle_keydown(window: &Window, event: &KeyboardEvent) {
     }
 }
 
-fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+fn close_topmost_overlay() {
+    with_app(|app| {
+        if app.attachment_preview.is_some() {
+            app.attachment_preview = None;
+        } else if app.overlays.attachments_open {
+            app.overlays.attachments_open = false;
+        } else if app.rewind.is_some() {
+            app.rewind = None;
+        } else if app.renaming.is_some() {
+            app.renaming = None;
+        } else if app.deleting.is_some() {
+            app.deleting = None;
+        } else if app.panels.palette_open {
+            app.panels.palette_open = false;
+        } else if app.overlays.help_open {
+            app.overlays.help_open = false;
+        } else if app.artifact.is_some() {
+            app.artifact = None;
+        } else if app.overlays.search_open {
+            app.overlays.search_open = false;
+            app.search_query.clear();
+            app.search_index = 0;
+        } else if app.panels.inspector_open {
+            app.panels.inspector_open = false;
+        } else if app.panels.sidebar_open {
+            app.panels.sidebar_open = false;
+        }
+    });
+}
+
+fn advance_search_selection(window: &Window, key: &str) {
+    with_app(|app| {
+        let count = app.snapshot.as_ref().map_or(0, |snapshot| {
+            search_match_count(snapshot, &app.search_query)
+        });
+        if count > 0 {
+            let forward = key != "ArrowUp";
+            if forward {
+                app.search_index = (app.search_index + 1) % count;
+            } else {
+                app.search_index = (app.search_index + count - 1) % count;
+            }
+        }
+    });
+    redraw(window);
+}
+
+fn handle_palette_input_key(window: &Window, key: &str) {
+    let commands = filtered_commands();
+    let mut chosen: Option<String> = None;
+    with_app(|app| match key {
+        "ArrowDown" => {
+            if !commands.is_empty() {
+                app.palette_index = (app.palette_index + 1) % commands.len();
+            }
+        }
+        "ArrowUp" => {
+            if !commands.is_empty() {
+                app.palette_index = (app.palette_index + commands.len() - 1) % commands.len();
+            }
+        }
+        "Enter" => {
+            if let Some(command) =
+                commands.get(app.palette_index.min(commands.len().saturating_sub(1)))
+            {
+                chosen = Some(command.action.clone());
+                app.panels.palette_open = false;
+                app.palette_query.clear();
+            }
+        }
+        _ => {}
+    });
+    if let Some(command) = chosen {
+        handle_click(window, &command);
+    } else {
+        redraw(window);
+    }
+}
+
+fn key_spec_matches(spec: &str, key: &str, modifiers: KeyModifiers) -> bool {
     let lower = spec.to_lowercase();
     let parts: Vec<&str> = lower.split('+').collect();
-    let Some((last, modifiers)) = parts.split_last() else {
+    let Some((last, spec_modifiers)) = parts.split_last() else {
         return false;
     };
     let (mut spec_ctrl, mut spec_alt, mut spec_shift) = (false, false, false);
-    for modifier in modifiers {
+    for modifier in spec_modifiers {
         match *modifier {
             "ctrl" | "control" => spec_ctrl = true,
             "alt" | "meta" => spec_alt = true,
@@ -2655,10 +2883,10 @@ fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -
             _ => return false,
         }
     }
-    if spec_ctrl != ctrl || spec_alt != alt {
+    if spec_ctrl != modifiers.ctrl || spec_alt != modifiers.alt {
         return false;
     }
-    if last.len() > 1 && spec_shift != shift {
+    if last.len() > 1 && spec_shift != modifiers.shift {
         return false;
     }
     let key_lower = key.to_lowercase();
@@ -2673,9 +2901,7 @@ fn key_spec_matches(spec: &str, key: &str, ctrl: bool, alt: bool, shift: bool) -
 }
 
 fn plugin_command_for_key(event: &KeyboardEvent, key: &str) -> Option<String> {
-    let ctrl = event.ctrl_key() || event.meta_key();
-    let alt = event.alt_key();
-    let shift = event.shift_key();
+    let modifiers = KeyModifiers::from_event(event);
     with_app(|app| {
         app.snapshot
             .as_ref()?
@@ -2692,7 +2918,7 @@ fn plugin_command_for_key(event: &KeyboardEvent, key: &str) -> Option<String> {
                 command
                     .keys
                     .iter()
-                    .any(|spec| key_spec_matches(spec, key, ctrl, alt, shift))
+                    .any(|spec| key_spec_matches(spec, key, modifiers))
                     .then(|| command.id.clone())
             })
     })
@@ -2706,102 +2932,103 @@ struct PaletteCommand {
     description: String,
 }
 
+const BUILTIN_PALETTE_COMMANDS: &[(&str, &str, &str)] = &[
+    ("new-session", "New session", "Create a fresh session"),
+    (
+        "toggle-inspector",
+        "Toggle inspector",
+        "Show or hide the inspector",
+    ),
+    (
+        "view:conversation",
+        "View: Conversation",
+        "Transcript and live conversation",
+    ),
+    (
+        "view:terminals",
+        "View: Terminals",
+        "Inspect each terminal the agent created",
+    ),
+    (
+        "view:context",
+        "View: Context",
+        "Token budget, sections and captured rounds",
+    ),
+    (
+        "view:instructions",
+        "View: Instructions",
+        "Injected prompt fragments",
+    ),
+    (
+        "view:symbols",
+        "View: Symbols",
+        "Annotated symbols kept across compaction",
+    ),
+    (
+        "view:subagents",
+        "View: Subagents",
+        "Delegated runs and traces",
+    ),
+    ("view:debug", "View: Debug raw", "Raw session snapshot"),
+    (
+        "density",
+        "Toggle density",
+        "Compact or comfortable transcript",
+    ),
+    ("stop", "Stop current run", "Cancel the active turn"),
+    (
+        "search",
+        "Search transcript",
+        "Find text in the session transcript",
+    ),
+    (
+        "attachments",
+        "Manage attachments",
+        "Preview session attachment files",
+    ),
+    (
+        "goal",
+        "Goal panel",
+        "Set, pause, complete or clear the session goal",
+    ),
+    (
+        "graph",
+        "Graph inspector",
+        "Inspect workspace symbols and edges",
+    ),
+    (
+        "pause-harness",
+        "Pause or resume harness",
+        "Queue follow-up prompts at the next boundary",
+    ),
+    (
+        "undo-rewind",
+        "Undo last rewind",
+        "Restore the hidden conversation suffix",
+    ),
+    (
+        "queue-clear",
+        "Clear queued prompts",
+        "Remove every waiting follow-up prompt",
+    ),
+    (
+        "reconnect",
+        "Reconnect",
+        "Reload state after a dropped connection",
+    ),
+    ("help", "Keyboard shortcuts", "Open help"),
+];
+
 fn filtered_commands() -> Vec<PaletteCommand> {
     let query = with_app(|app| app.palette_query.to_lowercase());
     let plugin_commands = with_app(|app| {
         app.snapshot
             .as_ref()
-            .map(|snapshot| snapshot.plugin_commands.clone())
-            .unwrap_or_default()
+            .map_or_default(|snapshot| snapshot.plugin_commands.clone())
     });
-    let builtins = [
-        ("new-session", "New session", "Create a fresh session"),
-        (
-            "toggle-inspector",
-            "Toggle inspector",
-            "Show or hide the inspector",
-        ),
-        (
-            "view:conversation",
-            "View: Conversation",
-            "Transcript and live conversation",
-        ),
-        (
-            "view:terminals",
-            "View: Terminals",
-            "Inspect each terminal the agent created",
-        ),
-        (
-            "view:context",
-            "View: Context",
-            "Token budget, sections and captured rounds",
-        ),
-        (
-            "view:instructions",
-            "View: Instructions",
-            "Injected prompt fragments",
-        ),
-        (
-            "view:symbols",
-            "View: Symbols",
-            "Annotated symbols kept across compaction",
-        ),
-        (
-            "view:subagents",
-            "View: Subagents",
-            "Delegated runs and traces",
-        ),
-        ("view:debug", "View: Debug raw", "Raw session snapshot"),
-        (
-            "density",
-            "Toggle density",
-            "Compact or comfortable transcript",
-        ),
-        ("stop", "Stop current run", "Cancel the active turn"),
-        (
-            "search",
-            "Search transcript",
-            "Find text in the session transcript",
-        ),
-        (
-            "attachments",
-            "Manage attachments",
-            "Preview session attachment files",
-        ),
-        (
-            "goal",
-            "Goal panel",
-            "Set, pause, complete or clear the session goal",
-        ),
-        (
-            "graph",
-            "Graph inspector",
-            "Inspect workspace symbols and edges",
-        ),
-        (
-            "pause-harness",
-            "Pause or resume harness",
-            "Queue follow-up prompts at the next boundary",
-        ),
-        (
-            "undo-rewind",
-            "Undo last rewind",
-            "Restore the hidden conversation suffix",
-        ),
-        (
-            "queue-clear",
-            "Clear queued prompts",
-            "Remove every waiting follow-up prompt",
-        ),
-        (
-            "reconnect",
-            "Reconnect",
-            "Reload state after a dropped connection",
-        ),
-        ("help", "Keyboard shortcuts", "Open help"),
-    ];
-    let mut commands: Vec<PaletteCommand> = builtins
-        .into_iter()
+    let mut commands: Vec<PaletteCommand> = BUILTIN_PALETTE_COMMANDS
+        .iter()
+        .copied()
         .map(|(id, label, description)| PaletteCommand {
             action: format!("palette-cmd:{id}"),
             testid: format!("palette-item-{id}"),
@@ -2828,13 +3055,13 @@ fn filtered_commands() -> Vec<PaletteCommand> {
             if !description.is_empty() {
                 description.push(' ');
             }
-            description.push_str(&format!("({slash})"));
+            let _ = write!(description, "({slash})");
         }
         if !command.keys.is_empty() {
             if !description.is_empty() {
                 description.push(' ');
             }
-            description.push_str(&format!("[{}]", command.keys.join(", ")));
+            let _ = write!(description, "[{}]", command.keys.join(", "));
         }
         commands.push(PaletteCommand {
             action: format!("plugin-command:{}", command.id),
@@ -2863,73 +3090,80 @@ fn render_loading(document: &Document) {
     }
 }
 
-fn draw(window: &Window, document: &Document) {
-    let Some(root) = document.get_element_by_id("app") else {
-        return;
-    };
-    let (
-        snapshot,
-        sidebar_open,
-        inspector_open,
-        inspector_tab,
-        palette_open,
-        palette_query,
-        palette_index,
-        help_open,
-        artifact,
-        density,
-        draft,
-        error,
-        notice,
-        connected,
-        renaming,
-        deleting,
-        rewind,
-        attachments,
-        attachment_preview,
-        attachments_open,
-        search_open,
-        search_query,
-        search_index,
-        queue_next_round,
-        failed_action,
-        workspace_view,
-        terminal_selected,
-    ) = with_app(|app| {
-        (
-            app.snapshot.clone(),
-            app.sidebar_open,
-            app.inspector_open,
-            app.inspector_tab.clone(),
-            app.palette_open,
-            app.palette_query.clone(),
-            app.palette_index,
-            app.help_open,
-            app.artifact.clone(),
-            app.density_compact,
-            app.draft.clone(),
-            app.error.clone(),
-            app.notice.clone(),
-            app.connected,
-            app.renaming.clone(),
-            app.deleting.clone(),
-            app.rewind.clone(),
-            app.attachments.clone(),
-            app.attachment_preview.clone(),
-            app.attachments_open,
-            app.search_open,
-            app.search_query.clone(),
-            app.search_index,
-            app.queue_next_round,
-            app.failed_action.is_some(),
-            app.workspace_view.clone(),
-            app.terminal_selected.clone(),
-        )
-    });
-    let Some(snapshot) = snapshot else {
-        render_loading(document);
-        return;
-    };
+struct DrawFlags {
+    connected: bool,
+    queue_next_round: bool,
+    failed_action: bool,
+}
+
+struct DrawState {
+    snapshot: Option<Snapshot>,
+    panels: PanelVisibility,
+    overlays: OverlayState,
+    inspector_tab: String,
+    palette_query: String,
+    palette_index: usize,
+    artifact: Option<(String, String, String, String)>,
+    density: bool,
+    draft: String,
+    error: Option<String>,
+    notice: Option<String>,
+    flags: DrawFlags,
+    renaming: Option<(String, String)>,
+    deleting: Option<(String, String)>,
+    rewind: Option<RewindDialog>,
+    attachments: Vec<AttachmentInfo>,
+    attachment_preview: Option<(AttachmentInfo, String)>,
+    search_query: String,
+    search_index: usize,
+    workspace_view: String,
+    terminal_selected: Option<String>,
+}
+
+fn current_draw_state() -> DrawState {
+    with_app(|app| DrawState {
+        snapshot: app.snapshot.clone(),
+        panels: PanelVisibility {
+            sidebar_open: app.panels.sidebar_open,
+            inspector_open: app.panels.inspector_open,
+            palette_open: app.panels.palette_open,
+        },
+        overlays: OverlayState {
+            help_open: app.overlays.help_open,
+            search_open: app.overlays.search_open,
+            attachments_open: app.overlays.attachments_open,
+        },
+        inspector_tab: app.inspector_tab.clone(),
+        palette_query: app.palette_query.clone(),
+        palette_index: app.palette_index,
+        artifact: app.artifact.clone(),
+        density: app.density_compact,
+        draft: app.draft.clone(),
+        error: app.error.clone(),
+        notice: app.notice.clone(),
+        flags: DrawFlags {
+            connected: app.flags.connected,
+            queue_next_round: app.queue_next_round,
+            failed_action: app.failed_action.is_some(),
+        },
+        renaming: app.renaming.clone(),
+        deleting: app.deleting.clone(),
+        rewind: app.rewind.clone(),
+        attachments: app.attachments.clone(),
+        attachment_preview: app.attachment_preview.clone(),
+        search_query: app.search_query.clone(),
+        search_index: app.search_index,
+        workspace_view: app.workspace_view.clone(),
+        terminal_selected: app.terminal_selected.clone(),
+    })
+}
+
+fn apply_draw_document(
+    window: &Window,
+    document: &Document,
+    snapshot: &Snapshot,
+    state: &DrawState,
+) {
     let style = if snapshot.style.is_empty() {
         "pulse"
     } else {
@@ -2940,30 +3174,51 @@ fn draw(window: &Window, document: &Document) {
     } else {
         &snapshot.theme
     };
-    let html = document.document_element().expect("html");
+    let Some(html) = document.document_element() else {
+        return;
+    };
     html.set_attribute("data-style", style).ok();
     html.set_attribute(
         "data-density",
-        if density { "compact" } else { "comfortable" },
+        if state.density {
+            "compact"
+        } else {
+            "comfortable"
+        },
     )
     .ok();
     html.set_attribute(
         "data-connected",
-        if connected { "online" } else { "offline" },
+        if state.flags.connected {
+            "online"
+        } else {
+            "offline"
+        },
     )
     .ok();
-    let locale = js_sys::Reflect::get(&window, &JsValue::from_str("__automataLocale"))
+    let locale = js_sys::Reflect::get(window, &JsValue::from_str("__automataLocale"))
         .ok()
         .and_then(|value| value.as_string())
         .or_else(|| html.get_attribute("lang"))
         .unwrap_or_else(|| String::from("en"));
     html.set_attribute("lang", &locale).ok();
     if let Some(body) = document.body() {
-        body.set_attribute("data-sidebar", if sidebar_open { "open" } else { "closed" })
-            .ok();
+        body.set_attribute(
+            "data-sidebar",
+            if state.panels.sidebar_open {
+                "open"
+            } else {
+                "closed"
+            },
+        )
+        .ok();
         body.set_attribute(
             "data-inspector",
-            if inspector_open { "open" } else { "closed" },
+            if state.panels.inspector_open {
+                "open"
+            } else {
+                "closed"
+            },
         )
         .ok();
     }
@@ -2977,217 +3232,286 @@ fn draw(window: &Window, document: &Document) {
                 .unwrap_or_else(|_| unreachable!())
         });
     apply_theme_document(document, &resolved_theme);
+}
+
+fn render_transcript_toolbar(snapshot: &Snapshot, cell_states: &[(String, bool)]) -> String {
+    if snapshot.hidden_transcript.is_empty() && cell_states.is_empty() {
+        return String::new();
+    }
+    let all_cells_open = with_app(|app| {
+        cell_states.iter().all(|(key, default_open)| {
+            cell_is_expanded_in_app(app, key, CellDefault::from(*default_open))
+        })
+    });
+    let mut html = String::from("<div class=\"transcript-toolbar\">");
+    if !snapshot.hidden_transcript.is_empty() {
+        let _ = write!(
+            html,
+            r#"<span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button>"#,
+            snapshot.hidden_transcript.len()
+        );
+    }
+    if !cell_states.is_empty() {
+        let label = if all_cells_open {
+            "Collapse all cells"
+        } else {
+            "Expand all cells"
+        };
+        let _ = write!(
+            html,
+            r#"<button class="mini-button cell-toggle-all" type="button" data-act="cell:toggle_all" data-testid="cells-toggle-all" aria-expanded="{all_cells_open}">{label}</button>"#
+        );
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn render_transcript_feed(snapshot: &Snapshot, search_query: &str, search_index: usize) -> String {
     let mut body_html = String::new();
-    body_html.push_str("<div class=\"app-shell\">");
-    body_html.push_str(&render_topbar(&snapshot, connected));
-    if !connected {
-        body_html.push_str(&format!(
-            r#"<div class="connection-banner" role="alert" data-testid="connection-banner"><span>Connection lost. Cached session is shown while reconnecting.</span><button class="mini-button" data-act="reconnect" data-testid="reconnect">{}</button></div>"#,
-            escape_html(&tr("reconnect"))
+    body_html.push_str("<div class=\"transcript-wrap\">");
+    let cell_states = snapshot_cell_states(snapshot);
+    body_html.push_str(&render_transcript_toolbar(snapshot, &cell_states));
+    body_html.push_str("<div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\" aria-busy=\"");
+    body_html.push_str(if snapshot.status == "streaming" {
+        "true"
+    } else {
+        "false"
+    });
+    body_html.push_str("\">");
+    let query = search_query.trim().to_lowercase();
+    if snapshot.transcript.is_empty() && query.is_empty() {
+        body_html.push_str(&render_pulse_welcome(snapshot));
+    }
+    let has_terminals = !snapshot.terminals.is_empty();
+    let matches: Vec<usize> = snapshot
+        .transcript
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            (query.is_empty() || block_matches_search(block, &query))
+                && !(has_terminals && block.kind == "cell")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let selected_match = if matches.is_empty() {
+        usize::MAX
+    } else {
+        matches[search_index.min(matches.len().saturating_sub(1))]
+    };
+    if has_terminals {
+        body_html.push_str(&render_terminal_summary(snapshot));
+    }
+    if matches.is_empty() && !query.is_empty() {
+        body_html.push_str("<div class=\"empty-state\" role=\"status\" data-testid=\"search-empty\">No transcript matches.</div>");
+    }
+    for index in &matches {
+        let block = &snapshot.transcript[*index];
+        let selected = *index == selected_match && !query.is_empty();
+        let _ = write!(
+            body_html,
+            "<div class=\"transcript-item{}\" data-transcript-index=\"{index}\">",
+            if selected { " search-selected" } else { "" }
+        );
+        body_html.push_str(&render_block(block, *index));
+        body_html.push_str("</div>");
+    }
+    body_html.push_str("</div></div></div>");
+    body_html
+}
+
+fn render_conversation_view(state: &DrawState, snapshot: &Snapshot) -> String {
+    let mut html = String::new();
+    html.push_str(&render_ui_document(snapshot));
+    if state.overlays.search_open {
+        html.push_str(&render_search_bar(
+            snapshot,
+            &state.search_query,
+            state.search_index,
         ));
     }
-    body_html.push_str("<div class=\"workspace\">");
-    body_html.push_str(&render_sidebar(&snapshot));
-    body_html.push_str("<div class=\"side-backdrop\" data-act=\"close-sidebar\"></div>");
-    body_html.push_str("<main class=\"main\" role=\"main\">");
-    body_html.push_str(&render_workspace_tabs(&snapshot));
-    let active_view = match workspace_view.as_str() {
+    html.push_str(&render_transcript_feed(
+        snapshot,
+        &state.search_query,
+        state.search_index,
+    ));
+    html
+}
+
+fn render_workspace_view_content(
+    snapshot: &Snapshot,
+    active_view: &str,
+    terminal_selected: Option<&str>,
+) -> String {
+    let mut html = String::from("<div class=\"view-wrap\" data-testid=\"workspace-view\">");
+    match active_view {
+        "terminals" => html.push_str(&render_terminals_view(snapshot, terminal_selected)),
+        "context" => html.push_str(&render_context_view(snapshot)),
+        "instructions" => html.push_str(&render_instructions_view(snapshot)),
+        "symbols" => html.push_str(&render_symbols_view(snapshot)),
+        "subagents" => html.push_str(&render_subagents_view(snapshot)),
+        "debug" => html.push_str(&render_debug_view(snapshot)),
+        _ => {}
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn render_main_view(state: &DrawState, snapshot: &Snapshot) -> String {
+    let active_view = match state.workspace_view.as_str() {
         "terminals" | "context" | "instructions" | "symbols" | "subagents" | "debug" => {
-            workspace_view.as_str()
+            state.workspace_view.as_str()
         }
         _ => "conversation",
     };
-    if active_view == "conversation" {
-        body_html.push_str(&render_ui_document(&snapshot));
-        if search_open {
-            body_html.push_str(&render_search_bar(&snapshot, &search_query, search_index));
-        }
-        body_html.push_str("<div class=\"transcript-wrap\">");
-        let cell_states = snapshot_cell_states(&snapshot);
-        if !snapshot.hidden_transcript.is_empty() || !cell_states.is_empty() {
-            let all_cells_open = with_app(|app| {
-                cell_states
-                    .iter()
-                    .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open))
-            });
-            body_html.push_str("<div class=\"transcript-toolbar\">");
-            if !snapshot.hidden_transcript.is_empty() {
-                body_html.push_str(&format!(
-                    r#"<span>{} hidden message(s) behind the last rewind</span><button class="mini-button" data-act="rewind-undo" data-testid="rewind-undo">Undo rewind</button>"#,
-                    snapshot.hidden_transcript.len()
-                ));
-            }
-            if !cell_states.is_empty() {
-                let label = if all_cells_open {
-                    "Collapse all cells"
-                } else {
-                    "Expand all cells"
-                };
-                body_html.push_str(&format!(
-                    r#"<button class="mini-button cell-toggle-all" type="button" data-act="cell:toggle_all" data-testid="cells-toggle-all" aria-expanded="{all_cells_open}">{label}</button>"#
-                ));
-            }
-            body_html.push_str("</div>");
-        }
-        body_html.push_str("<div class=\"transcript-scroll\" id=\"transcript-scroll\" data-testid=\"transcript-scroll\"><div class=\"transcript\" role=\"feed\" aria-label=\"Session transcript\" aria-busy=\"");
-        body_html.push_str(if snapshot.status == "streaming" {
-            "true"
-        } else {
-            "false"
-        });
-        body_html.push_str("\">");
-        let query = search_query.trim().to_lowercase();
-        if snapshot.transcript.is_empty() && query.is_empty() {
-            body_html.push_str(&render_pulse_welcome(&snapshot));
-        }
-        let has_terminals = !snapshot.terminals.is_empty();
-        let matches: Vec<usize> = snapshot
-            .transcript
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| {
-                (query.is_empty() || block_matches_search(block, &query))
-                    && !(has_terminals && block.kind == "cell")
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let selected_match = if matches.is_empty() {
-            usize::MAX
-        } else {
-            matches[search_index.min(matches.len().saturating_sub(1))]
-        };
-        if has_terminals {
-            body_html.push_str(&render_terminal_summary(&snapshot));
-        }
-        if matches.is_empty() && !query.is_empty() {
-            body_html.push_str("<div class=\"empty-state\" role=\"status\" data-testid=\"search-empty\">No transcript matches.</div>");
-        }
-        for index in &matches {
-            let block = &snapshot.transcript[*index];
-            let selected = *index == selected_match && !query.is_empty();
-            body_html.push_str(&format!(
-                "<div class=\"transcript-item{}\" data-transcript-index=\"{index}\">",
-                if selected { " search-selected" } else { "" }
-            ));
-            body_html.push_str(&render_block(block, *index));
-            body_html.push_str("</div>");
-        }
-        body_html.push_str("</div></div></div>");
-        if !snapshot.queue.is_empty()
+    let mut html = if active_view == "conversation" {
+        render_conversation_view(state, snapshot)
+    } else {
+        render_workspace_view_content(snapshot, active_view, state.terminal_selected.as_deref())
+    };
+    if active_view == "conversation"
+        && (!snapshot.queue.is_empty()
             || snapshot.queue_paused.is_some()
             || snapshot.paused
             || snapshot.status == "streaming"
-            || snapshot.status == "permission"
-        {
-            body_html.push_str(&render_queue(&snapshot, queue_next_round));
-        }
-    } else {
-        body_html.push_str("<div class=\"view-wrap\" data-testid=\"workspace-view\">");
-        match active_view {
-            "terminals" => body_html.push_str(&render_terminals_view(
-                &snapshot,
-                terminal_selected.as_deref(),
-            )),
-            "context" => body_html.push_str(&render_context_view(&snapshot)),
-            "instructions" => body_html.push_str(&render_instructions_view(&snapshot)),
-            "symbols" => body_html.push_str(&render_symbols_view(&snapshot)),
-            "subagents" => body_html.push_str(&render_subagents_view(&snapshot)),
-            "debug" => body_html.push_str(&render_debug_view(&snapshot)),
-            _ => {}
-        }
-        body_html.push_str("</div>");
+            || snapshot.status == "permission")
+    {
+        html.push_str(&render_queue(
+            snapshot,
+            QueueMode::from(state.flags.queue_next_round),
+        ));
     }
-    body_html.push_str(&render_composer(&snapshot, &draft));
-    body_html.push_str("</main>");
-    body_html.push_str(&render_inspector(&snapshot, &inspector_tab));
-    body_html.push_str("<div class=\"inspector-backdrop\" data-act=\"close-inspector\"></div>");
-    body_html.push_str("</div>");
-    if let Some(error) = error.as_ref().or(snapshot.error.as_ref()) {
-        let retry = if failed_action {
+    html
+}
+
+fn render_overlay_layer(state: &DrawState, snapshot: &Snapshot) -> String {
+    let mut html = String::new();
+    if let Some(error) = state.error.as_ref().or(snapshot.error.as_ref()) {
+        let retry = if state.flags.failed_action {
             "<button class=\"mini-button\" data-act=\"retry-action\" data-testid=\"error-retry\">Retry</button>"
         } else {
             ""
         };
-        body_html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="error-banner" role="alert" data-testid="error-banner"><span>{}</span>{}<button class="icon-button" data-act="dismiss-error" data-testid="error-dismiss" aria-label="Dismiss error">&times;</button></div>"#,
             escape_html(error),
             retry
-        ));
+        );
     }
-    if let Some(notice) = notice.as_ref() {
-        body_html.push_str(&format!(
+    if let Some(notice) = state.notice.as_ref() {
+        let _ = write!(
+            html,
             "<div class=\"status-toast\" role=\"status\" data-testid=\"notice-toast\">{}</div>",
             escape_html(notice)
-        ));
+        );
     }
     if snapshot.status == "permission" {
-        body_html.push_str("<div class=\"status-toast\">Waiting for permission</div>");
+        html.push_str("<div class=\"status-toast\">Waiting for permission</div>");
     }
-    if palette_open {
-        body_html.push_str(&render_palette(&palette_query, palette_index));
+    if state.panels.palette_open {
+        html.push_str(&render_palette(&state.palette_query, state.palette_index));
     }
-    if help_open {
-        body_html.push_str(&render_help());
+    if state.overlays.help_open {
+        html.push_str(&render_help());
     }
-    if let Some((title, filename, summary, content)) = artifact {
-        body_html.push_str(&render_artifact(&title, &filename, &summary, &content));
+    if let Some((title, filename, summary, content)) = state.artifact.as_ref() {
+        html.push_str(&render_artifact(title, filename, summary, content));
     }
-    if let Some((id, title)) = renaming {
-        body_html.push_str(&render_rename_dialog(&id, &title));
+    if let Some((id, title)) = state.renaming.as_ref() {
+        html.push_str(&render_rename_dialog(id, title));
     }
-    if let Some((_, title)) = deleting {
-        body_html.push_str(&render_delete_dialog(&title));
+    if let Some((_, title)) = state.deleting.as_ref() {
+        html.push_str(&render_delete_dialog(title));
     }
-    if let Some(dialog) = rewind {
-        body_html.push_str(&render_rewind_dialog(&dialog));
+    if let Some(dialog) = state.rewind.as_ref() {
+        html.push_str(&render_rewind_dialog(dialog));
     }
-    if let Some((meta, preview)) = attachment_preview {
-        body_html.push_str(&render_attachment_preview(&meta, &preview));
+    if let Some((meta, preview)) = state.attachment_preview.as_ref() {
+        html.push_str(&render_attachment_preview(meta, preview));
     }
-    if attachments_open {
-        body_html.push_str(&render_attachments_dialog(&attachments));
+    if state.overlays.attachments_open {
+        html.push_str(&render_attachments_dialog(&state.attachments));
     }
+    html
+}
+
+fn render_app_body(state: &DrawState, snapshot: &Snapshot) -> String {
+    let mut body_html = String::new();
+    body_html.push_str("<div class=\"app-shell\">");
+    body_html.push_str(&render_topbar(
+        snapshot,
+        ConnectionState::from(state.flags.connected),
+    ));
+    if !state.flags.connected {
+        let _ = write!(
+            body_html,
+            r#"<div class="connection-banner" role="alert" data-testid="connection-banner"><span>Connection lost. Cached session is shown while reconnecting.</span><button class="mini-button" data-act="reconnect" data-testid="reconnect">{}</button></div>"#,
+            escape_html(&tr("reconnect"))
+        );
+    }
+    body_html.push_str("<div class=\"workspace\">");
+    body_html.push_str(&render_sidebar(snapshot));
+    body_html.push_str("<div class=\"side-backdrop\" data-act=\"close-sidebar\"></div>");
+    body_html.push_str("<main class=\"main\" role=\"main\">");
+    body_html.push_str(&render_workspace_tabs(snapshot));
+    body_html.push_str(&render_main_view(state, snapshot));
+    body_html.push_str(&render_composer(snapshot, &state.draft));
+    body_html.push_str("</main>");
+    body_html.push_str(&render_inspector(snapshot, &state.inspector_tab));
+    body_html.push_str("<div class=\"inspector-backdrop\" data-act=\"close-inspector\"></div>");
     body_html.push_str("</div>");
-    let active_testid = document
-        .active_element()
-        .and_then(|element| element.get_attribute("data-testid"))
-        .unwrap_or_default();
-    root.set_inner_html(&body_html);
-    let announcement = live_announcement_text(&snapshot);
+    body_html.push_str(&render_overlay_layer(state, snapshot));
+    body_html.push_str("</div>");
+    body_html
+}
+
+fn update_live_announcer(document: &Document, snapshot: &Snapshot) {
+    let announcement = live_announcement_text(snapshot);
     if let Some(region) = document.get_element_by_id("live-announcer") {
         let current = region.text_content().unwrap_or_default();
         if current != announcement {
             region.set_text_content(Some(&announcement));
         }
     }
+}
+
+fn apply_theme_style(document: &Document, snapshot: &Snapshot) {
+    let style = if snapshot.style.is_empty() {
+        "pulse"
+    } else {
+        &snapshot.style
+    };
     if let Some(style_el) = document
         .query_selector("[data-testid='theme-style']")
         .ok()
         .flatten()
+        && let Some(el) = style_el.dyn_ref::<HtmlElement>()
     {
-        if let Some(el) = style_el.dyn_ref::<HtmlElement>() {
-            let _ = el.set_attribute("data-style", style);
-        }
+        let _ = el.set_attribute("data-style", style);
     }
+}
+
+fn apply_draw_initial_focus(document: &Document, state: &DrawState) {
     if let Some(input) = document
         .query_selector("[data-testid='rename-input']")
         .ok()
         .flatten()
+        && let Some(input) = input.dyn_ref::<HtmlInputElement>()
     {
-        if let Some(input) = input.dyn_ref::<HtmlInputElement>() {
-            let _ = input.focus();
-        }
+        let _ = input.focus();
     }
     if let Some(input) = document
         .query_selector("[data-testid='search-input']")
         .ok()
         .flatten()
-        && search_open
+        && state.overlays.search_open
+        && let Some(input) = input.dyn_ref::<HtmlInputElement>()
     {
-        if let Some(input) = input.dyn_ref::<HtmlInputElement>() {
-            let _ = input.focus();
-        }
+        let _ = input.focus();
     }
+}
+
+fn apply_draw_scroll(document: &Document, snapshot: &Snapshot, search_query: &str) {
     if search_query.trim().is_empty() {
         if let Some(scroll) = document.get_element_by_id("transcript-scroll") {
             let keep_welcome_top = snapshot.style == "pulse" && snapshot.transcript.is_empty();
@@ -3208,42 +3532,61 @@ fn draw(window: &Window, document: &Document) {
         let target = (hit.offset_top() - 80).max(0);
         scroll.set_scroll_top(target);
     }
-    if active_testid == "session-filter" || active_testid == "subagent-filter" {
-        if let Some(input) = document
+}
+
+fn apply_draw_focus_after_scroll(document: &Document, state: &DrawState, active_testid: &str) {
+    if (active_testid == "session-filter" || active_testid == "subagent-filter")
+        && let Some(input) = document
             .query_selector(&format!("[data-testid='{active_testid}']"))
             .ok()
             .flatten()
             .and_then(|input| input.dyn_into::<HtmlInputElement>().ok())
-        {
-            let _ = input.focus();
-            let end = input.value().chars().count() as u32;
-            let _ = input.set_selection_range(end, end);
-        }
+    {
+        let _ = input.focus();
+        let end = u32::try_from(input.value().chars().count()).unwrap_or(u32::MAX);
+        let _ = input.set_selection_range(end, end);
     }
-    if palette_open {
-        if let Some(input) = document
+    if state.panels.palette_open
+        && let Some(input) = document
             .query_selector("[data-testid='palette-input']")
             .ok()
             .flatten()
-        {
-            if let Some(input) = input.dyn_ref::<HtmlInputElement>() {
-                let _ = input.focus();
-            }
-        }
+        && let Some(input) = input.dyn_ref::<HtmlInputElement>()
+    {
+        let _ = input.focus();
     }
     if let Some(input) = document
         .query_selector("[data-testid='composer-input']")
         .ok()
         .flatten()
+        && let Some(input) = input.dyn_ref::<HtmlTextAreaElement>()
+        && input.value() != state.draft
     {
-        if let Some(input) = input.dyn_ref::<HtmlTextAreaElement>() {
-            if input.value() != draft {
-                input.set_value(&draft);
-            }
-        }
+        input.set_value(&state.draft);
     }
-    let _ = window;
-    let _ = style;
+}
+
+fn draw(window: &Window, document: &Document) {
+    let Some(root) = document.get_element_by_id("app") else {
+        return;
+    };
+    let state = current_draw_state();
+    let Some(snapshot) = state.snapshot.as_ref() else {
+        render_loading(document);
+        return;
+    };
+    apply_draw_document(window, document, snapshot, &state);
+    let body_html = render_app_body(&state, snapshot);
+    let active_testid = document
+        .active_element()
+        .and_then(|element| element.get_attribute("data-testid"))
+        .unwrap_or_default();
+    root.set_inner_html(&body_html);
+    update_live_announcer(document, snapshot);
+    apply_theme_style(document, snapshot);
+    apply_draw_initial_focus(document, &state);
+    apply_draw_scroll(document, snapshot, &state.search_query);
+    apply_draw_focus_after_scroll(document, &state, &active_testid);
 }
 
 fn style_options(snapshot: &Snapshot) -> Vec<(String, String, String)> {
@@ -3275,7 +3618,7 @@ fn style_options(snapshot: &Snapshot) -> Vec<(String, String, String)> {
                 .unwrap_or("")
                 .to_owned();
             if let Some(existing) = options.iter_mut().find(|(item, _, _)| item == name) {
-                existing.1 = label.to_owned();
+                label.clone_into(&mut existing.1);
                 if !description.is_empty() {
                     existing.2 = description;
                 }
@@ -3312,7 +3655,7 @@ fn theme_options(snapshot: &Snapshot) -> Vec<(String, String)> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or(name);
             if let Some(existing) = themes.iter_mut().find(|(item, _)| item == name) {
-                existing.1 = label.to_owned();
+                label.clone_into(&mut existing.1);
             } else {
                 themes.push((name.to_owned(), label.to_owned()));
             }
@@ -3321,7 +3664,7 @@ fn theme_options(snapshot: &Snapshot) -> Vec<(String, String)> {
     themes
 }
 
-fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
+fn render_topbar(snapshot: &Snapshot, connected: ConnectionState) -> String {
     let style = if snapshot.style.is_empty() {
         "pulse"
     } else {
@@ -3344,39 +3687,13 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
             _ => ("Complete", "complete"),
         }
     };
-    let options = style_options(snapshot)
-        .into_iter()
-        .map(|(name, label, _)| {
-            let selected = if name == style { " selected" } else { "" };
-            format!(
-                "<option value=\"{}\"{}>{}</option>",
-                escape_html(&name),
-                selected,
-                escape_html(&label)
-            )
-        })
-        .collect::<String>();
+    let options = render_style_select_options(snapshot, style);
     let current_theme = if snapshot.theme.is_empty() {
         "signal"
     } else {
         snapshot.theme.as_str()
     };
-    let theme_options = theme_options(snapshot)
-        .into_iter()
-        .map(|(name, label)| {
-            let selected = if name == current_theme {
-                " selected"
-            } else {
-                ""
-            };
-            format!(
-                "<option value=\"{}\"{}>{}</option>",
-                escape_html(&name),
-                selected,
-                escape_html(&label)
-            )
-        })
-        .collect::<String>();
+    let theme_options = render_theme_select_options(snapshot, current_theme);
     let busy = status == "streaming" || status == "permission";
     format!(
         r#"<header class="topbar" role="banner">
@@ -3405,9 +3722,17 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
         } else {
             &snapshot.session.branch
         }),
-        conn = if connected { "online" } else { "offline" },
-        conn_label = if connected { "Connected" } else { "Offline" },
-        inspector_pressed = with_app(|app| app.inspector_open),
+        conn = if connected.is_connected() {
+            "online"
+        } else {
+            "offline"
+        },
+        conn_label = if connected.is_connected() {
+            "Connected"
+        } else {
+            "Offline"
+        },
+        inspector_pressed = with_app(|app| app.panels.inspector_open),
         paused = snapshot.paused,
         pause_label = escape_html(&tr(if snapshot.paused { "resume" } else { "pause" })),
         style_label = escape_html(&tr("settings")),
@@ -3421,6 +3746,42 @@ fn render_topbar(snapshot: &Snapshot, connected: bool) -> String {
             ""
         },
     )
+}
+
+fn render_style_select_options(snapshot: &Snapshot, style: &str) -> String {
+    style_options(snapshot)
+        .into_iter()
+        .fold(String::new(), |mut options, (name, label, _)| {
+            let selected = if name == style { " selected" } else { "" };
+            let _ = write!(
+                options,
+                "<option value=\"{}\"{}>{}</option>",
+                escape_html(&name),
+                selected,
+                escape_html(&label)
+            );
+            options
+        })
+}
+
+fn render_theme_select_options(snapshot: &Snapshot, current_theme: &str) -> String {
+    theme_options(snapshot)
+        .into_iter()
+        .fold(String::new(), |mut options, (name, label)| {
+            let selected = if name == current_theme {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(
+                options,
+                "<option value=\"{}\"{}>{}</option>",
+                escape_html(&name),
+                selected,
+                escape_html(&label)
+            );
+            options
+        })
 }
 
 fn render_workspace_tabs(snapshot: &Snapshot) -> String {
@@ -3479,13 +3840,14 @@ fn render_workspace_tabs(snapshot: &Snapshot) -> String {
                 escape_html(&value)
             )
         });
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<button class="workspace-tab{active}" role="tab" aria-selected="{selected}" data-act="view:{id}" data-testid="view-tab-{id}"><span class="workspace-tab-label">{label}</span>{count_html}</button>"#,
             active = if selected { " active" } else { "" },
             selected = selected,
             id = id,
             label = label,
-        ));
+        );
     }
     html.push_str("</nav>");
     html
@@ -3513,19 +3875,20 @@ fn render_terminal_summary(snapshot: &Snapshot) -> String {
         .sum();
     let ids = terminals
         .iter()
-        .map(|terminal| {
+        .fold(String::new(), |mut ids, terminal| {
             let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
             let state = terminal
                 .get("state")
                 .and_then(Value::as_str)
                 .unwrap_or("idle");
-            format!(
+            let _ = write!(
+                ids,
                 "<span class=\"terminal-summary-pill terminal-{state}\"><span class=\"terminal-dot\"></span>{id} <span class=\"terminal-summary-state\">{state}</span></span>",
                 state = escape_html(state),
                 id = escape_html(id),
-            )
-        })
-        .collect::<String>();
+            );
+            ids
+        });
     let observer = snapshot.read_only || snapshot.observer;
     format!(
         r#"<button class="terminal-summary-card" type="button" data-act="view:terminals" data-testid="terminal-summary-card"><span class="terminal-summary-mark" aria-hidden="true">&#9656;</span><span class="terminal-summary-body"><span class="terminal-summary-title">{count} terminal(s) &middot; {running} running &middot; {unread} unread</span><span class="terminal-summary-ids">{ids}</span></span><span class="terminal-summary-action">Open Terminals{observer}</span></button>"#,
@@ -3533,7 +3896,8 @@ fn render_terminal_summary(snapshot: &Snapshot) -> String {
     )
 }
 
-fn render_session_row(session: &SessionSummary, is_pinned: bool) -> String {
+fn render_session_row(session: &SessionSummary, pinned: PinState) -> String {
+    let is_pinned = pinned.is_pinned();
     let active = if session.active { " active" } else { "" };
     let pinned_class = if is_pinned { " pinned" } else { "" };
     let current = if session.active { "page" } else { "false" };
@@ -3576,80 +3940,59 @@ fn render_session_row(session: &SessionSummary, is_pinned: bool) -> String {
     )
 }
 
-fn render_sidebar(snapshot: &Snapshot) -> String {
-    let mut html = String::from(
-        r#"<aside class="sidebar" role="complementary" aria-label="Sessions" data-testid="session-sidebar">"#,
-    );
-    html.push_str("<div class=\"brand-row\"><span class=\"brand-word\"><span class=\"brand-sigil\" aria-hidden=\"true\">&#955;</span>automata</span><span class=\"brand-sub\">harness</span></div>");
-    let workspace_name = if snapshot.workspace.name.is_empty() {
-        "automata-workspace"
-    } else {
-        &snapshot.workspace.name
-    };
-    html.push_str(&format!(
-        "<div class=\"workspace-meta\"><div class=\"workspace-name\">{}</div><div class=\"workspace-branch\">&#9098; {}</div></div>",
-        escape_html(workspace_name),
-        escape_html(if snapshot.session.branch.is_empty() {
-            "main"
-        } else {
-            &snapshot.session.branch
-        })
-    ));
-    html.push_str(&format!(
-        "<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">{}</button>",
-        escape_html(&tr("new_session"))
-    ));
-    let session_filter = with_app(|app| app.session_filter.clone());
-    let pinned = with_app(|app| app.pinned_sessions.clone());
-    html.push_str(&format!(
-        r#"<div class="session-filter-wrap"><label class="sr-only" for="session-filter">Filter sessions</label><input id="session-filter" class="session-filter" data-testid="session-filter" type="search" placeholder="Filter sessions" autocomplete="off" value="{}" /><span class="session-filter-key" aria-hidden="true">/</span></div>"#,
-        escape_html(&session_filter)
-    ));
-    let selected_terminal = with_app(|app| app.terminal_selected.clone());
-    let terminals_view = with_app(|app| app.workspace_view == "terminals");
-    if !snapshot.terminals.is_empty() {
-        html.push_str(
-            "<nav class=\"sidebar-terminals\" role=\"navigation\" aria-label=\"Terminals\"><p class=\"section-label\">Terminals</p>",
-        );
-        for (index, terminal) in ordered_terminals(&snapshot).into_iter().enumerate() {
-            let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
-            let state = terminal
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("idle");
-            let purpose = terminal
-                .get("purpose")
-                .and_then(Value::as_str)
-                .unwrap_or("python terminal");
-            let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-            let active = terminals_view
-                && (selected_terminal.as_deref() == Some(id)
-                    || (selected_terminal.is_none() && index == 0));
-            html.push_str(&format!(
-                r#"<button class="sidebar-terminal terminal-{state}{active}" data-act="terminal-select:{id}" data-testid="sidebar-terminal-{id}" aria-current="{current}" title="{purpose}"><span class="terminal-dot"></span><span class="sidebar-terminal-text"><span class="sidebar-terminal-id">{id}</span><span class="sidebar-terminal-purpose">{purpose}</span></span><span class="sidebar-terminal-meta">{state}{unread}</span></button>"#,
-                active = if active { " active" } else { "" },
-                current = if active { "true" } else { "false" },
-                id = escape_html(id),
-                purpose = escape_html(purpose),
-                state = escape_html(state),
-                unread = if unread > 0 {
-                    format!(" &middot; {unread}")
-                } else {
-                    String::new()
-                },
-            ));
-        }
-        html.push_str("</nav>");
+fn render_sidebar_terminals(
+    snapshot: &Snapshot,
+    terminals_view: SidebarTerminalsView,
+    selected_terminal: Option<&str>,
+) -> String {
+    let mut html = String::new();
+    if snapshot.terminals.is_empty() {
+        return html;
     }
-    let needle = session_filter.trim().to_lowercase();
+    html.push_str(
+        "<nav class=\"sidebar-terminals\" role=\"navigation\" aria-label=\"Terminals\"><p class=\"section-label\">Terminals</p>",
+    );
+    for (index, terminal) in ordered_terminals(snapshot).into_iter().enumerate() {
+        let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
+        let state = terminal
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("idle");
+        let purpose = terminal
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("python terminal");
+        let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
+        let active = terminals_view.is_terminals_view()
+            && (selected_terminal == Some(id) || (selected_terminal.is_none() && index == 0));
+        let _ = write!(
+            html,
+            r#"<button class="sidebar-terminal terminal-{state}{active}" data-act="terminal-select:{id}" data-testid="sidebar-terminal-{id}" aria-current="{current}" title="{purpose}"><span class="terminal-dot"></span><span class="sidebar-terminal-text"><span class="sidebar-terminal-id">{id}</span><span class="sidebar-terminal-purpose">{purpose}</span></span><span class="sidebar-terminal-meta">{state}{unread}</span></button>"#,
+            active = if active { " active" } else { "" },
+            current = if active { "true" } else { "false" },
+            id = escape_html(id),
+            purpose = escape_html(purpose),
+            state = escape_html(state),
+            unread = if unread > 0 {
+                format!(" &middot; {unread}")
+            } else {
+                String::new()
+            },
+        );
+    }
+    html.push_str("</nav>");
+    html
+}
+
+fn render_sidebar_sessions(snapshot: &Snapshot, pinned: &HashSet<String>, needle: &str) -> String {
     let visible: Vec<&SessionSummary> = snapshot
         .sessions
         .iter()
         .filter(|session| {
             needle.is_empty()
-                || session.title.to_lowercase().contains(&needle)
-                || session.id.to_lowercase().contains(&needle)
-                || session.branch.to_lowercase().contains(&needle)
+                || session.title.to_lowercase().contains(needle)
+                || session.id.to_lowercase().contains(needle)
+                || session.branch.to_lowercase().contains(needle)
         })
         .collect();
     let pinned_items: Vec<&SessionSummary> = visible
@@ -3662,14 +4005,17 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
         .copied()
         .filter(|session| !pinned.contains(&session.id))
         .collect();
-    html.push_str("<nav class=\"session-list\" role=\"navigation\" aria-label=\"Session list\">");
+    let mut html = String::from(
+        "<nav class=\"session-list\" role=\"navigation\" aria-label=\"Session list\">",
+    );
     if !pinned_items.is_empty() {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<p class=\"section-label session-section-label\" data-testid=\"pinned-heading\"><span>Pinned</span><span class=\"session-section-count\">{}</span></p>",
             pinned_items.len()
-        ));
+        );
         for session in &pinned_items {
-            html.push_str(&render_session_row(session, true));
+            html.push_str(&render_session_row(session, PinState::Pinned));
         }
     }
     if !other_items.is_empty() || pinned_items.is_empty() {
@@ -3679,25 +4025,73 @@ fn render_sidebar(snapshot: &Snapshot) -> String {
         } else {
             format!("Sessions {}/{}", other_items.len(), total)
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<p class=\"section-label session-section-label\" data-testid=\"sessions-heading\"><span>{}</span></p>",
             escape_html(&label)
-        ));
+        );
         for session in other_items {
-            html.push_str(&render_session_row(session, false));
+            html.push_str(&render_session_row(session, PinState::Unpinned));
         }
     }
     if visible.is_empty() {
         html.push_str("<p class=\"empty-state session-filter-empty\" data-testid=\"session-filter-empty\">No sessions match.</p>");
     }
+    html.push_str("</nav>");
+    html
+}
+
+fn render_sidebar(snapshot: &Snapshot) -> String {
+    let mut html = String::from(
+        r#"<aside class="sidebar" role="complementary" aria-label="Sessions" data-testid="session-sidebar">"#,
+    );
+    html.push_str("<div class=\"brand-row\"><span class=\"brand-word\"><span class=\"brand-sigil\" aria-hidden=\"true\">&#955;</span>automata</span><span class=\"brand-sub\">harness</span></div>");
+    let workspace_name = if snapshot.workspace.name.is_empty() {
+        "automata-workspace"
+    } else {
+        &snapshot.workspace.name
+    };
+    let _ = write!(
+        html,
+        "<div class=\"workspace-meta\"><div class=\"workspace-name\">{}</div><div class=\"workspace-branch\">&#9098; {}</div></div>",
+        escape_html(workspace_name),
+        escape_html(if snapshot.session.branch.is_empty() {
+            "main"
+        } else {
+            &snapshot.session.branch
+        })
+    );
+    let _ = write!(
+        html,
+        "<button class=\"new-session-button\" data-act=\"new-session\" data-testid=\"new-session\">{}</button>",
+        escape_html(&tr("new_session"))
+    );
+    let session_filter = with_app(|app| app.session_filter.clone());
+    let pinned = with_app(|app| app.pinned_sessions.clone());
+    let _ = write!(
+        html,
+        r#"<div class="session-filter-wrap"><label class="sr-only" for="session-filter">Filter sessions</label><input id="session-filter" class="session-filter" data-testid="session-filter" type="search" placeholder="Filter sessions" autocomplete="off" value="{}" /><span class="session-filter-key" aria-hidden="true">/</span></div>"#,
+        escape_html(&session_filter)
+    );
+    let selected_terminal = with_app(|app| app.terminal_selected.clone());
+    let terminals_view =
+        SidebarTerminalsView::from(with_app(|app| app.workspace_view == "terminals"));
+    html.push_str(&render_sidebar_terminals(
+        snapshot,
+        terminals_view,
+        selected_terminal.as_deref(),
+    ));
+    let needle = session_filter.trim().to_lowercase();
+    html.push_str(&render_sidebar_sessions(snapshot, &pinned, &needle));
     let clients = snapshot
         .presence
         .get("count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "</nav><div class=\"sidebar-footer\"><span class=\"connection-dot online\"></span> Rust web backend <span data-testid=\"presence-count\"> | {clients} connected</span></div></aside>"
-    ));
+    );
     html
 }
 
@@ -3758,7 +4152,7 @@ fn prop_text(props: &std::collections::BTreeMap<String, Scalar>, key: &str) -> O
     props.get(key).map(Scalar::as_text)
 }
 
-fn default_role(kind: Intrinsic) -> Option<&'static str> {
+const fn default_role(kind: Intrinsic) -> Option<&'static str> {
     match kind {
         Intrinsic::Button => Some("button"),
         Intrinsic::TabStrip => Some("tablist"),
@@ -3775,32 +4169,34 @@ fn default_role(kind: Intrinsic) -> Option<&'static str> {
     }
 }
 
-fn render_ui_items(items: &[ResolvedItem], in_tabs: bool) -> String {
-    if in_tabs {
+fn render_ui_items(items: &[ResolvedItem], layout: UiItemLayout) -> String {
+    if matches!(layout, UiItemLayout::Tabs) {
         items
             .iter()
-            .map(|item| {
+            .fold(String::new(), |mut html, item| {
                 let active = if item.active { " active" } else { "" };
-                format!(
+                let _ = write!(
+                    html,
                     r#"<span class="ui-tab-wrap"><button type="button" role="tab" class="ui-tab{active}" aria-selected="{selected}" data-act="session:{id}" data-ui-item="{id}" data-testid="ui-tab-{id}">{text}</button><button type="button" class="ui-tab-close" data-act="close-tab:{id}" data-testid="ui-tab-close-{id}" aria-label="Close session tab {text}">&times;</button></span>"#,
                     selected = item.active,
                     id = escape_html(&item.id),
                     text = escape_html(&item.text),
-                )
+                );
+                html
             })
-            .collect()
     } else {
         items
             .iter()
-            .map(|item| {
+            .fold(String::new(), |mut html, item| {
                 let active = if item.active { " active" } else { "" };
-                format!(
+                let _ = write!(
+                    html,
                     r#"<li class="ui-list-item{active}" data-ui-item="{id}" data-testid="ui-item-{id}">{text}</li>"#,
                     id = escape_html(&item.id),
                     text = escape_html(&item.text),
-                )
+                );
+                html
             })
-            .collect()
     }
 }
 
@@ -3827,31 +4223,38 @@ fn render_resolved_node(node: &ResolvedNode) -> String {
         }
         return String::new();
     };
-    render_rendered_node(
+    render_rendered_node(&RenderedNodeInput {
         id,
-        *kind,
-        text.as_deref(),
-        title.as_deref(),
-        *action,
+        kind: *kind,
+        text: text.as_deref(),
+        title: title.as_deref(),
+        action: *action,
         hints,
         props,
         children,
         items,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_rendered_node(
+struct RenderNodeAttrs {
+    role_attr: String,
+    aria_attr: String,
+    text_html: String,
+    title_html: String,
+    children_html: String,
+    action_attr: String,
+    testid: String,
+}
+
+fn render_node_attrs(
     id: &str,
     kind: Intrinsic,
     text: Option<&str>,
     title: Option<&str>,
     action: Option<ActionId>,
     hints: &std::collections::BTreeMap<String, String>,
-    props: &std::collections::BTreeMap<String, Scalar>,
     children: &[ResolvedNode],
-    items: &[ResolvedItem],
-) -> String {
+) -> RenderNodeAttrs {
     let node_id = escape_html(id);
     let role = hints
         .get("web.role")
@@ -3885,6 +4288,56 @@ fn render_rendered_node(
         r#" data-ui-node="{node_id}" data-ui-kind="{kind}" data-testid="ui-node-{node_id}""#,
         kind = escape_html(kind.as_str()),
     );
+    RenderNodeAttrs {
+        role_attr,
+        aria_attr,
+        text_html,
+        title_html,
+        children_html,
+        action_attr,
+        testid,
+    }
+}
+
+struct RenderedNodeInput<'a> {
+    id: &'a str,
+    kind: Intrinsic,
+    text: Option<&'a str>,
+    title: Option<&'a str>,
+    action: Option<ActionId>,
+    hints: &'a std::collections::BTreeMap<String, String>,
+    props: &'a std::collections::BTreeMap<String, Scalar>,
+    children: &'a [ResolvedNode],
+    items: &'a [ResolvedItem],
+}
+
+fn render_rendered_node(input: &RenderedNodeInput<'_>) -> String {
+    let attrs = render_node_attrs(
+        input.id,
+        input.kind,
+        input.text,
+        input.title,
+        input.action,
+        input.hints,
+        input.children,
+    );
+    render_intrinsic_node(input.kind, input.text, input.props, input.items, &attrs)
+}
+
+fn render_intrinsic_node(
+    kind: Intrinsic,
+    text: Option<&str>,
+    props: &std::collections::BTreeMap<String, Scalar>,
+    items: &[ResolvedItem],
+    attrs: &RenderNodeAttrs,
+) -> String {
+    let role_attr = &attrs.role_attr;
+    let aria_attr = &attrs.aria_attr;
+    let text_html = &attrs.text_html;
+    let title_html = &attrs.title_html;
+    let children_html = &attrs.children_html;
+    let action_attr = &attrs.action_attr;
+    let testid = &attrs.testid;
     match kind {
         Intrinsic::Stack
         | Intrinsic::Row
@@ -3933,13 +4386,13 @@ fn render_rendered_node(
             )
         }
         Intrinsic::List => {
-            let items_html = render_ui_items(items, false);
+            let items_html = render_ui_items(items, UiItemLayout::List);
             format!(
                 r#"<div class="ui-node ui-list-wrap"{testid}{role_attr}{aria_attr}>{title_html}<ul class="ui-list">{items_html}</ul>{children_html}</div>"#
             )
         }
         Intrinsic::TabStrip => {
-            let tabs_html = render_ui_items(items, true);
+            let tabs_html = render_ui_items(items, UiItemLayout::Tabs);
             format!(
                 r#"<div class="ui-node ui-tab-strip"{testid}{role_attr}{aria_attr}>{title_html}<div class="ui-tabs">{tabs_html}{children_html}</div></div>"#
             )
@@ -3953,6 +4406,24 @@ fn render_rendered_node(
         Intrinsic::Button => format!(
             r#"<button type="button" class="ui-node ui-button"{testid}{role_attr}{aria_attr}{action_attr}>{title_html}{text_html}</button>"#
         ),
+        other => render_control_intrinsic(other, props, items, attrs),
+    }
+}
+
+fn render_control_intrinsic(
+    kind: Intrinsic,
+    props: &std::collections::BTreeMap<String, Scalar>,
+    items: &[ResolvedItem],
+    attrs: &RenderNodeAttrs,
+) -> String {
+    let role_attr = &attrs.role_attr;
+    let aria_attr = &attrs.aria_attr;
+    let text_html = &attrs.text_html;
+    let title_html = &attrs.title_html;
+    let children_html = &attrs.children_html;
+    let action_attr = &attrs.action_attr;
+    let testid = &attrs.testid;
+    match kind {
         Intrinsic::Input => {
             let input_type = prop_text(props, "type").unwrap_or_else(|| String::from("text"));
             let placeholder = prop_text(props, "placeholder").unwrap_or_default();
@@ -3985,7 +4456,7 @@ fn render_rendered_node(
             r#"<div class="ui-node ui-table"{testid}{role_attr}{aria_attr}>{title_html}{text_html}{children_html}</div>"#
         ),
         Intrinsic::Tree => {
-            let items_html = render_ui_items(items, false);
+            let items_html = render_ui_items(items, UiItemLayout::List);
             format!(
                 r#"<div class="ui-node ui-tree"{testid}{role_attr}{aria_attr}>{title_html}<ul class="ui-list">{items_html}</ul>{text_html}{children_html}</div>"#
             )
@@ -3993,6 +4464,7 @@ fn render_rendered_node(
         Intrinsic::SceneRef => format!(
             r#"<div class="ui-node ui-fallback"{testid}{role_attr}{aria_attr}>{text_html}</div>"#
         ),
+        _ => String::new(),
     }
 }
 
@@ -4071,7 +4543,8 @@ fn render_search_bar(snapshot: &Snapshot, query: &str, index: usize) -> String {
     )
 }
 
-fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
+fn render_queue(snapshot: &Snapshot, queue_mode: QueueMode) -> String {
+    let next_round = queue_mode.is_next_round();
     let mut html = String::from(
         r#"<section class="queue-strip" aria-label="Queued prompts and harness controls" data-testid="queue-strip">"#,
     );
@@ -4081,17 +4554,22 @@ fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
     } else {
         snapshot.queue_paused.as_deref().unwrap_or("running")
     };
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class=\"queue-head\"><strong>Queue</strong><span class=\"queue-summary\" data-testid=\"queue-summary\">{} queued &middot; {}</span><span class=\"queue-spacer\"></span><button class=\"mini-button\" data-act=\"harness-toggle\" data-testid=\"queue-pause\" aria-pressed=\"{}\">{}</button><button class=\"mini-button\" data-act=\"queue-mode-toggle\" data-testid=\"queue-mode-toggle\" aria-pressed=\"{}\">{}</button><button class=\"mini-button\" data-act=\"queue-take-next\" data-testid=\"queue-take\"{}>Take next</button><button class=\"mini-button\" data-act=\"queue-clear\" data-testid=\"queue-clear\"{}>Clear</button>",
         count,
         escape_html(paused_label),
         snapshot.paused,
         escape_html(&tr(if snapshot.paused { "resume" } else { "pause" })),
         next_round,
-        escape_html(&tr(if next_round { "queue_next_round" } else { "queue_next_turn" })),
+        escape_html(&tr(if next_round {
+            "queue_next_round"
+        } else {
+            "queue_next_turn"
+        })),
         if count == 0 { " disabled" } else { "" },
         if count == 0 { " disabled" } else { "" },
-    ));
+    );
     if snapshot.queue_paused.is_some() {
         html.push_str(
             "<button class=\"mini-button\" data-act=\"queue-resume\" data-testid=\"queue-resume\">Resume queue</button>",
@@ -4113,10 +4591,11 @@ fn render_queue(snapshot: &Snapshot, next_round: bool) -> String {
         } else {
             format!(" &middot; {} attachment(s)", item.attachments.len())
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="queue-item" data-testid="queue-item-{id}"><span class="queue-mode">{mode}</span><span class="queue-text">{text}</span>{attachments}<span class="queue-spacer"></span><button class="mini-button" data-act="queue-edit:{id}" data-testid="queue-edit-{id}" aria-label="Edit queued prompt">Edit</button><button class="mini-button" data-act="queue-cancel:{id}" data-testid="queue-cancel-{id}" aria-label="Cancel queued prompt">Cancel</button></div>"#,
             text = escape_html(&item.text),
-        ));
+        );
     }
     html.push_str("</section>");
     html
@@ -4164,7 +4643,8 @@ fn render_pulse_welcome(snapshot: &Snapshot) -> String {
     };
     let mut recent = String::new();
     for session in snapshot.sessions.iter().filter(|item| !item.active).take(4) {
-        recent.push_str(&format!(
+        let _ = write!(
+            recent,
             r#"<button type="button" class="welcome-session" data-act="session:{id}" data-testid="welcome-session-{id}"><span class="welcome-session-title">{title}</span><span class="welcome-session-meta">{cells} cells &middot; {branch}</span></button>"#,
             id = escape_html(&session.id),
             title = escape_html(&session.title),
@@ -4174,7 +4654,7 @@ fn render_pulse_welcome(snapshot: &Snapshot) -> String {
             } else {
                 session.branch.as_str()
             }),
-        ));
+        );
     }
     if recent.is_empty() {
         recent.push_str("<p class=\"welcome-empty\">No other sessions yet.</p>");
@@ -4299,26 +4779,27 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
             .effort
             .offered
             .iter()
-            .map(|level| {
+            .fold(String::new(), |mut options, level| {
                 let selected = if level == &snapshot.effort.level {
                     " selected"
                 } else {
                     ""
                 };
-                format!(
+                let _ = write!(
+                    options,
                     "<option value=\"{}\"{}>{}</option>",
                     escape_html(level),
                     selected,
                     escape_html(level)
-                )
-            })
-            .collect::<String>();
+                );
+                options
+            });
         format!(
             "<label class=\"effort-label\">Effort <select data-testid=\"effort-select\" aria-label=\"Reasoning effort\">{options}</select></label>"
         )
     };
     let slash_html = with_app(|app| {
-        if app.slash_dismissed {
+        if app.flags.slash_dismissed {
             return String::new();
         }
         let Some(query) = automata_ui::slash::menu_query(draft) else {
@@ -4350,10 +4831,11 @@ fn render_composer(snapshot: &Snapshot, draft: &str) -> String {
         tray.push_str("<div class=\"attachment-tray\" aria-label=\"Draft attachments\">");
         for item in &attachments {
             let id = escape_html(&item.id);
-            tray.push_str(&format!(
+            let _ = write!(
+                tray,
                 r#"<span class="attachment-chip" data-testid="draft-attachment-{id}"><span class="attachment-name">{name}</span><button class="mini-button" data-act="attachment-preview:{id}" data-testid="attachment-preview-{id}" aria-label="Preview attachment {name}">Preview</button><button class="mini-button" data-act="attachment-remove:{id}" data-testid="attachment-remove-{id}" aria-label="Remove attachment {name}">Remove</button></span>"#,
                 name = escape_html(&item.name),
-            ));
+            );
         }
         tray.push_str("</div>");
     }
@@ -4444,15 +4926,17 @@ fn slash_menu_html(entries: &[automata_ui::slash::SlashEntry], selected: usize) 
             escape_html(&entry.description)
         );
         if let Some(arguments) = &entry.arguments {
-            label.push_str(&format!(
+            let _ = write!(
+                label,
                 "<span class=\"slash-arguments\">{}</span>",
                 escape_html(arguments)
-            ));
+            );
         }
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<button type="button" role="option" aria-selected="{selected}" class="slash-item{active}" data-act="slash-pick:{index}" data-testid="slash-item-{index}">{label}</button>"#,
             selected = if index == selected { "true" } else { "false" },
-        ));
+        );
     }
     html.push_str("</div>");
     html
@@ -4460,7 +4944,7 @@ fn slash_menu_html(entries: &[automata_ui::slash::SlashEntry], selected: usize) 
 
 fn active_web_slash_entries() -> Vec<automata_ui::slash::SlashEntry> {
     with_app(|app| {
-        if app.slash_dismissed {
+        if app.flags.slash_dismissed {
             return Vec::new();
         }
         let Some(query) = automata_ui::slash::menu_query(&app.draft) else {
@@ -4472,7 +4956,7 @@ fn active_web_slash_entries() -> Vec<automata_ui::slash::SlashEntry> {
 
 fn refresh_slash_menu(window: &Window) {
     let html = with_app(|app| {
-        if app.slash_dismissed {
+        if app.flags.slash_dismissed {
             return String::new();
         }
         let Some(query) = automata_ui::slash::menu_query(&app.draft) else {
@@ -4492,16 +4976,16 @@ fn refresh_slash_menu(window: &Window) {
     }
 }
 
-fn set_web_composer_draft(window: &Window, draft: String) {
+fn set_web_composer_draft(window: &Window, draft: &str) {
     with_app(|app| {
-        app.draft = draft.clone();
+        draft.clone_into(&mut app.draft);
         app.slash_index = 0;
     });
     if let Some(document) = window.document()
         && let Ok(Some(input)) = document.query_selector("[data-testid='composer-input']")
         && let Some(input) = input.dyn_ref::<HtmlTextAreaElement>()
     {
-        input.set_value(&draft);
+        input.set_value(draft);
         let _ = input.focus();
     }
 }
@@ -4561,10 +5045,10 @@ fn execute_web_goal(args: &str) {
         }
     };
     if request.get("action").and_then(Value::as_str) == Some("complete")
-        && !request
+        && request
             .get("evidence")
             .and_then(Value::as_str)
-            .is_some_and(|evidence| !evidence.trim().is_empty())
+            .is_none_or(|evidence| evidence.trim().is_empty())
     {
         with_app(|app| app.notice = Some(String::from("goal complete needs evidence")));
         return;
@@ -4580,12 +5064,12 @@ fn execute_web_slash(window: &Window, action: &str, args: &str) -> bool {
             true
         }
         "search" => {
-            with_app(|app| app.search_open = true);
+            with_app(|app| app.overlays.search_open = true);
             redraw(window);
             true
         }
         "help" => {
-            with_app(|app| app.help_open = true);
+            with_app(|app| app.overlays.help_open = true);
             redraw(window);
             true
         }
@@ -4629,13 +5113,13 @@ fn run_web_slash_entry(
             json!({"args": args})
         };
         post_action(json!({"type": "plugin_command", "id": id, "context": context}));
-        set_web_composer_draft(window, String::new());
+        set_web_composer_draft(window, "");
         return true;
     }
     if let Some(action) = entry.action
         && execute_web_slash(window, action, args)
     {
-        set_web_composer_draft(window, String::new());
+        set_web_composer_draft(window, "");
         return true;
     }
     false
@@ -4647,8 +5131,8 @@ fn handle_slash_pick(window: &Window, index: usize) {
         return;
     };
     if entry.arguments.is_some() {
-        set_web_composer_draft(window, format!("{} ", entry.name));
-        with_app(|app| app.slash_dismissed = true);
+        set_web_composer_draft(window, &format!("{} ", entry.name));
+        with_app(|app| app.flags.slash_dismissed = true);
         refresh_slash_menu(window);
         return;
     }
@@ -4662,7 +5146,7 @@ fn handle_web_slash_key(window: &Window, event: &KeyboardEvent) -> bool {
         if event.key() == "Escape"
             && automata_ui::slash::menu_query(&with_app(|app| app.draft.clone())).is_some()
         {
-            with_app(|app| app.slash_dismissed = true);
+            with_app(|app| app.flags.slash_dismissed = true);
             refresh_slash_menu(window);
             return true;
         }
@@ -4685,7 +5169,7 @@ fn handle_web_slash_key(window: &Window, event: &KeyboardEvent) -> bool {
             true
         }
         "Escape" => {
-            with_app(|app| app.slash_dismissed = true);
+            with_app(|app| app.flags.slash_dismissed = true);
             refresh_slash_menu(window);
             true
         }
@@ -4694,8 +5178,8 @@ fn handle_web_slash_key(window: &Window, event: &KeyboardEvent) -> bool {
                 .get(with_app(|app| app.slash_index).min(entries.len() - 1))
                 .cloned();
             if let Some(entry) = entry {
-                set_web_composer_draft(window, format!("{} ", entry.name));
-                with_app(|app| app.slash_dismissed = true);
+                set_web_composer_draft(window, &format!("{} ", entry.name));
+                with_app(|app| app.flags.slash_dismissed = true);
                 refresh_slash_menu(window);
             }
             true
@@ -4708,8 +5192,8 @@ fn handle_web_slash_key(window: &Window, event: &KeyboardEvent) -> bool {
                 return false;
             };
             if entry.arguments.is_some() {
-                set_web_composer_draft(window, format!("{} ", entry.name));
-                with_app(|app| app.slash_dismissed = true);
+                set_web_composer_draft(window, &format!("{} ", entry.name));
+                with_app(|app| app.flags.slash_dismissed = true);
             } else {
                 let _ = run_web_slash_entry(window, &entry, "");
             }
@@ -4773,13 +5257,14 @@ fn render_attachments_dialog(attachments: &[AttachmentInfo]) -> String {
             (Some(width), Some(height)) => format!("{width}x{height}"),
             _ => String::from("-"),
         };
-        items.push_str(&format!(
+        let _ = write!(
+            items,
             r#"<div class="attachment-row" data-testid="attachment-item-{id}"><div><strong>{name}</strong><div class="event-detail">{kind} &middot; {mime} &middot; {bytes} bytes &middot; {geometry}</div></div><div class="automation-actions"><button class="mini-button" data-act="attachment-preview:{id}" data-testid="attachment-row-preview-{id}" aria-label="Preview attachment {name}">Preview</button></div></div>"#,
             name = escape_html(&item.name),
             kind = escape_html(&item.kind),
             mime = escape_html(&item.mime),
             bytes = item.bytes,
-        ));
+        );
     }
     format!(
         r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="attachments-close"></div><div class="modal-card" role="dialog" aria-modal="true" aria-label="Session attachments" data-testid="attachments-dialog"><div class="modal-head"><h2>Session attachments</h2><button class="icon-button" data-act="attachments-close" data-testid="attachments-close" aria-label="Close attachments">&times;</button></div><div class="attachment-list">{items}</div><p class="help-note">Uploads are stored by the daemon's session attachment store (max 25 MiB). Mentions use @attachment:&lt;id&gt; in the prompt.</p></div></div>"#
@@ -4862,9 +5347,10 @@ fn render_block(block: &Block, index: usize) -> String {
         ),
     };
     if matches!(kind, "user" | "say" | "closing" | "thought") && !block.id.is_empty() {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="block-actions"><button class="mini-button block-rewind" data-act="rewind-open:{index}" data-testid="rewind-{index}" aria-label="Rewind conversation to this message">Rewind</button></div>"#
-        ));
+        );
     }
     html
 }
@@ -4901,21 +5387,23 @@ fn render_show_diff(value: &Value) -> (String, String) {
                 .collect();
             removed_total += removed.len();
             added_total += added.len();
-            body.push_str(&format!(
-                "<div class=\"show-diff-hunk\"><div class=\"show-diff-hunk-head\">@@ {} @@</div>",
-                line_no
-            ));
+            let _ = write!(
+                body,
+                "<div class=\"show-diff-hunk\"><div class=\"show-diff-hunk-head\">@@ {line_no} @@</div>"
+            );
             for line in removed {
-                body.push_str(&format!(
+                let _ = write!(
+                    body,
                     "<div class=\"show-diff-line remove\"><span class=\"show-diff-sign\">-</span><code>{}</code></div>",
                     escape_html(line)
-                ));
+                );
             }
             for line in added {
-                body.push_str(&format!(
+                let _ = write!(
+                    body,
                     "<div class=\"show-diff-line add\"><span class=\"show-diff-sign\">+</span><code>{}</code></div>",
                     escape_html(line)
-                ));
+                );
             }
             body.push_str("</div>");
         }
@@ -4945,19 +5433,18 @@ fn render_show_table(value: &Value) -> (String, String) {
     let headers: Vec<String> = value
         .get("headers")
         .and_then(Value::as_array)
-        .map(|items| items.iter().map(show_cell_text).collect())
-        .unwrap_or_default();
-    let rows: Vec<Vec<String>> = value
-        .get("rows")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_array)
-                .map(|cells| cells.iter().map(show_cell_text).collect())
-                .collect()
-        })
-        .unwrap_or_default();
+        .map_or_default(|items| items.iter().map(show_cell_text).collect());
+    let rows: Vec<Vec<String>> =
+        value
+            .get("rows")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_array)
+                    .map(|cells| cells.iter().map(show_cell_text).collect())
+                    .collect()
+            });
     let columns = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -4984,7 +5471,7 @@ fn render_show_table(value: &Value) -> (String, String) {
     if !headers.is_empty() {
         body.push_str("<thead><tr>");
         for header in &headers {
-            body.push_str(&format!("<th>{}</th>", escape_html(header)));
+            let _ = write!(body, "<th>{}</th>", escape_html(header));
         }
         body.push_str("</tr></thead>");
     }
@@ -4998,7 +5485,7 @@ fn render_show_table(value: &Value) -> (String, String) {
             } else {
                 ""
             };
-            body.push_str(&format!("<td{class}>{}</td>", escape_html(cell)));
+            let _ = write!(body, "<td{class}>{}</td>", escape_html(cell));
         }
         body.push_str("</tr>");
     }
@@ -5056,17 +5543,18 @@ fn render_show_tree_items(
     let removed = node.get("removed").and_then(Value::as_u64);
     let mut meta = String::new();
     if !status.is_empty() {
-        meta.push_str(&format!(
+        let _ = write!(
+            meta,
             "<span class=\"show-tree-status status-{}\">{}</span>",
             escape_html(status),
             escape_html(status)
-        ));
+        );
     }
     if let Some(added) = added {
-        meta.push_str(&format!("<span class=\"show-tree-add\">+{added}</span>"));
+        let _ = write!(meta, "<span class=\"show-tree-add\">+{added}</span>");
     }
     if let Some(removed) = removed {
-        meta.push_str(&format!("<span class=\"show-tree-del\">-{removed}</span>"));
+        let _ = write!(meta, "<span class=\"show-tree-del\">-{removed}</span>");
     }
     let kind_class = if dir { " dir" } else { "" };
     let mut html = format!(
@@ -5127,10 +5615,11 @@ fn render_show_tree(value: &Value) -> (String, String) {
     }
     let mut html = String::from("<div class=\"show-tree\">");
     if !root.is_empty() {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"show-tree-root\">{}</div>",
             escape_html(root)
-        ));
+        );
     }
     if !roots.is_empty() {
         html.push_str("<ul class=\"show-tree-list\">");
@@ -5166,7 +5655,8 @@ fn render_show_json_value(value: &Value, indent: usize) -> String {
             let len = map.len();
             for (position, (key, item)) in map.iter().enumerate() {
                 out.push_str(&pad);
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "<span class=\"json-key\">&quot;{}&quot;</span><span class=\"json-punct\">: </span>{}{}",
                     escape_html(key),
                     render_show_json_value(item, indent + 1),
@@ -5175,7 +5665,7 @@ fn render_show_json_value(value: &Value, indent: usize) -> String {
                     } else {
                         "<span class=\"json-punct\">,</span>"
                     }
-                ));
+                );
                 out.push('\n');
             }
             out.push_str(&close);
@@ -5220,7 +5710,7 @@ fn percent_encode_component(value: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -5251,7 +5741,7 @@ fn render_show_image(block: &Block) -> (String, String) {
             let mut size = String::new();
             if let (Some(width), Some(height)) = (image.width, image.height) {
                 size = format!(" width=\"{width}\" height=\"{height}\"");
-                detail.push_str(&format!(" | {width}x{height}"));
+                let _ = write!(detail, " | {width}x{height}");
             }
             let caption = if image.caption.is_empty() {
                 String::new()
@@ -5283,11 +5773,9 @@ fn render_show_video(block: &Block) -> (String, String) {
     match automata_ui::show_media::parse_video(&block.value) {
         Ok(video) => {
             let src = media_source_url(&video.source);
-            let poster = video
-                .poster
-                .as_ref()
-                .map(|source| format!(" poster=\"{}\"", escape_html(&media_source_url(source))))
-                .unwrap_or_default();
+            let poster = video.poster.as_ref().map_or_default(|source| {
+                format!(" poster=\"{}\"", escape_html(&media_source_url(source)))
+            });
             let poster_alt = if video.poster_alt.is_empty() {
                 String::new()
             } else {
@@ -5303,7 +5791,7 @@ fn render_show_video(block: &Block) -> (String, String) {
             };
             let mut detail = video.mime.clone();
             if let Some(duration) = video.duration_ms {
-                detail.push_str(&format!(" | {duration} ms"));
+                let _ = write!(detail, " | {duration} ms");
             }
             let body = format!(
                 "<figure class=\"show-media show-video\"><video controls preload=\"metadata\"{poster}><source src=\"{}\" type=\"{}\" />Video unavailable</video>{poster_alt}{caption}<div class=\"show-media-meta\">{}</div></figure>",
@@ -5324,38 +5812,8 @@ fn render_show_video(block: &Block) -> (String, String) {
     }
 }
 
-fn render_show(block: &Block) -> String {
-    let kind = if block.show_kind.is_empty() {
-        "plain"
-    } else {
-        block.show_kind.as_str()
-    };
-    let targets_context = block.targets.iter().any(|target| target == "context");
-    let label = block
-        .context
-        .get("label")
-        .and_then(Value::as_str)
-        .unwrap_or("show");
-    let keep = block
-        .context
-        .get("keep")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let chars = block.fallback.chars().count();
-    let context_html = if targets_context {
-        let suffix = if keep { " &middot; keep" } else { "" };
-        format!(
-            r#"<div class="show-context" data-testid="show-context-{id}"><span class="show-context-label">context</span> <span class="show-context-label-name">[{label}]</span> &middot; {kind} &middot; {chars} chars{suffix}</div>"#,
-            id = escape_html(&block.id),
-            label = escape_html(label),
-            kind = escape_html(kind),
-            chars = chars,
-            suffix = suffix,
-        )
-    } else {
-        String::new()
-    };
-    let (detail, body) = match kind {
+fn render_show_content(block: &Block, kind: &str) -> (String, String) {
+    match kind {
         "markdown" => {
             let source = block.value.as_str().unwrap_or(&block.fallback);
             let mut html = String::from("<div class=\"show-body show-markdown md\">");
@@ -5396,21 +5854,24 @@ fn render_show(block: &Block) -> String {
                 .value
                 .get("lines")
                 .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_else(|| block.fallback.lines().map(str::to_owned).collect());
+                .map_or_else(
+                    || block.fallback.lines().map(str::to_owned).collect(),
+                    |items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    },
+                );
             let mut html = String::from("<div class=\"show-log\">");
             for (index, line) in lines.iter().enumerate() {
-                html.push_str(&format!(
+                let _ = write!(
+                    html,
                     "<div class=\"show-log-line\"><span class=\"show-log-n\">{}</span><code>{}</code></div>",
                     index + 1,
                     escape_html(line)
-                ));
+                );
             }
             html.push_str("</div>");
             (format!("{} lines", lines.len()), html)
@@ -5433,22 +5894,57 @@ fn render_show(block: &Block) -> String {
                 escape_html(&block.fallback)
             ),
         ),
+    }
+}
+
+fn render_show_targets(targets: &[String]) -> String {
+    targets.iter().fold(String::new(), |mut html, target| {
+        let class = if target == "context" {
+            "context"
+        } else {
+            "user"
+        };
+        let _ = write!(
+            html,
+            "<span class=\"show-target show-target-{class}\">{}</span>",
+            escape_html(target)
+        );
+        html
+    })
+}
+fn render_show(block: &Block) -> String {
+    let kind = if block.show_kind.is_empty() {
+        "plain"
+    } else {
+        block.show_kind.as_str()
     };
-    let targets = block
-        .targets
-        .iter()
-        .map(|target| {
-            let class = if target == "context" {
-                "context"
-            } else {
-                "user"
-            };
-            format!(
-                "<span class=\"show-target show-target-{class}\">{}</span>",
-                escape_html(target)
-            )
-        })
-        .collect::<String>();
+    let targets_context = block.targets.iter().any(|target| target == "context");
+    let label = block
+        .context
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("show");
+    let keep = block
+        .context
+        .get("keep")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chars = block.fallback.chars().count();
+    let context_html = if targets_context {
+        let suffix = if keep { " &middot; keep" } else { "" };
+        format!(
+            r#"<div class="show-context" data-testid="show-context-{id}"><span class="show-context-label">context</span> <span class="show-context-label-name">[{label}]</span> &middot; {kind} &middot; {chars} chars{suffix}</div>"#,
+            id = escape_html(&block.id),
+            label = escape_html(label),
+            kind = escape_html(kind),
+            chars = chars,
+            suffix = suffix,
+        )
+    } else {
+        String::new()
+    };
+    let (detail, body) = render_show_content(block, kind);
+    let targets = render_show_targets(&block.targets);
     format!(
         r#"<section class="block show-block show-kind-{kind}" data-testid="show-{id}" data-show-kind="{kind}" aria-label="show {kind}">
 <header class="show-head"><span class="show-mark">show</span><span class="show-kind">{kind}</span><span class="show-detail">{detail}</span><span class="show-targets">{targets}</span></header>
@@ -5484,11 +5980,12 @@ fn render_closing(block: &Block) -> String {
         if items.is_empty() {
             continue;
         }
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="closing-list"><div class="say-title">{label}</div><ul>"#
-        ));
+        );
         for item in items {
-            html.push_str(&format!("<li>{}</li>", escape_html(item)));
+            let _ = write!(html, "<li>{}</li>", escape_html(item));
         }
         html.push_str("</ul></div>");
     }
@@ -5561,10 +6058,13 @@ fn render_artifacts(block: &Block) -> String {
     }
     let mut html = String::from("<div class=\"artifact-chips\">");
     for (index, artifact) in block.artifacts.iter().enumerate() {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<button class=\"artifact-chip\" data-act=\"artifact:{}:{index}\" data-testid=\"artifact-{index}\"><span class=\"artifact-icon\">▢</span><span class=\"artifact-chip-text\"><span class=\"artifact-chip-title\">{}</span><span class=\"artifact-chip-summary\">{}</span></span><span class=\"artifact-arrow\">›</span></button>",
-            escape_html(&block.id), escape_html(&artifact.title), escape_html(&artifact.summary)
-        ));
+            escape_html(&block.id),
+            escape_html(&artifact.title),
+            escape_html(&artifact.summary)
+        );
     }
     html.push_str("</div>");
     html
@@ -5607,20 +6107,22 @@ fn render_semantic_cell(payload: &Value) -> String {
                 r#"<div class="semantic-cell semantic-table" data-testid="terminal-table"><table><thead><tr>"#,
             );
             for column in columns.iter().take(32) {
-                html.push_str(&format!(
+                let _ = write!(
+                    html,
                     "<th>{}</th>",
                     escape_html(&sanitize_display_text(&column.to_string(), 128))
-                ));
+                );
             }
             html.push_str("</tr></thead><tbody>");
             for row in rows.iter().take(64) {
                 html.push_str("<tr>");
                 if let Some(cells) = row.as_array() {
                     for cell in cells.iter().take(32) {
-                        html.push_str(&format!(
+                        let _ = write!(
+                            html,
                             "<td>{}</td>",
                             escape_html(&sanitize_display_text(&cell.to_string(), 256))
-                        ));
+                        );
                     }
                 }
                 html.push_str("</tr>");
@@ -5687,21 +6189,22 @@ fn render_terminal_event(event: &Value) -> String {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(|value| sanitize_display_text(value, 4096));
-            let exception = if let Some(text) = exception_text {
-                if let Some(index) = cell_index {
-                    format!(
-                        r#"<pre class="terminal-exception" data-testid="traceback-{index}">{}</pre>"#,
-                        escape_html(&text)
-                    )
-                } else {
-                    format!(
-                        r#"<pre class="terminal-exception">{}</pre>"#,
-                        escape_html(&text)
-                    )
-                }
-            } else {
-                String::new()
-            };
+            let exception = exception_text.map_or_else(String::new, |text| {
+                cell_index.map_or_else(
+                    || {
+                        format!(
+                            r#"<pre class="terminal-exception">{}</pre>"#,
+                            escape_html(&text)
+                        )
+                    },
+                    |index| {
+                        format!(
+                            r#"<pre class="terminal-exception" data-testid="traceback-{index}">{}</pre>"#,
+                            escape_html(&text)
+                        )
+                    },
+                )
+            });
             format!(
                 r#"<div class="terminal-run-finished" data-state="{state}">run finished · {state}</div>{exception}"#
             )
@@ -5769,14 +6272,15 @@ fn terminal_tools_html(terminal: &Value, safe_id: &str) -> String {
             .join(", ")
     };
     if tools.len() > 16 {
-        text.push_str(&format!(" (+{} more)", tools.len().saturating_sub(16)));
+        let _ = write!(text, " (+{} more)", tools.len().saturating_sub(16));
     }
     format!(
         r#"<div class="terminal-tools" data-testid="terminal-tools-{safe_id}"><span class="terminal-tools-label">REPL-Tools</span><span class="terminal-tools-list">{text}</span></div>"#
     )
 }
 
-fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
+#[cfg(test)]
+fn terminal_tab_html(terminal: &Value, observer: ViewerMode) -> String {
     let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
     let safe_id = escape_html(id);
     let purpose = escape_html(
@@ -5792,14 +6296,14 @@ fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
             .unwrap_or("idle"),
     );
     let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-    let read_only = observer
+    let read_only = observer.is_observer()
         || terminal
             .get("read_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
     let mut label = format!("{id}: {purpose}, {state}");
     if unread > 0 {
-        label.push_str(&format!(", {unread} unread"));
+        let _ = write!(label, ", {unread} unread");
     }
     if read_only {
         label.push_str(", read-only");
@@ -5817,7 +6321,177 @@ fn terminal_tab_html(terminal: &Value, observer: bool) -> String {
     )
 }
 
-fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
+fn replay_run_state<'a>(run_events: &[&'a Value]) -> &'a str {
+    run_events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            (event.get("kind").and_then(Value::as_str) == Some("run_finished"))
+                .then(|| {
+                    event
+                        .get("payload")
+                        .and_then(|payload| payload.get("run_state"))
+                        .and_then(Value::as_str)
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            run_events.iter().find_map(|event| {
+                (event.get("kind").and_then(Value::as_str) == Some("run_started"))
+                    .then(|| {
+                        event
+                            .get("payload")
+                            .and_then(|payload| payload.get("state"))
+                            .and_then(Value::as_str)
+                    })
+                    .flatten()
+            })
+        })
+        .unwrap_or("running")
+}
+
+fn replay_run_generations(run_events: &[&Value]) -> Vec<String> {
+    let mut generations: Vec<String> = Vec::new();
+    for event in run_events {
+        let Some(generation) = event
+            .get("payload")
+            .and_then(|payload| payload.get("generation"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if !generations.iter().any(|known| known == generation) {
+            generations.push(generation.to_owned());
+        }
+    }
+    generations
+}
+
+fn replay_run_detail_html(
+    run_events: &[&Value],
+    safe_run_id: &str,
+    generation: Option<&ReplayGeneration>,
+) -> String {
+    let mut detail = String::new();
+    let omitted = run_events.len().saturating_sub(MAX_RENDERED_REPLAY_EVENTS);
+    let visible = &run_events[omitted..];
+    let generation_meta = generation.map_or_else(String::new, |generation| {
+        format!("generation {}; ", generation.label)
+    });
+    let changed = generation.is_some_and(|generation| generation.changed);
+    let _ = write!(
+        detail,
+        r#"<div class="replay-detail" data-testid="replay-detail-{safe_run_id}"><div class="replay-detail-meta">{generation_meta}{} event(s){}{}</div><ol class="replay-events">"#,
+        run_events.len(),
+        if changed {
+            " · changed generation components"
+        } else {
+            ""
+        },
+        if omitted > 0 {
+            format!(" · {omitted} earlier event(s) omitted")
+        } else {
+            String::new()
+        }
+    );
+    for event in visible {
+        let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let kind = escape_html(
+            event
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+        );
+        let cursor = escape_html(event.get("cursor").and_then(Value::as_str).unwrap_or("c0"));
+        let generation = event
+            .get("payload")
+            .and_then(|payload| payload.get("generation"))
+            .and_then(Value::as_str)
+            .map(escape_html);
+        let text = escape_html(&sanitize_display_text(&terminal_event_text(event), 512));
+        let generation_span = generation.map_or_else(String::new, |generation| {
+            format!(r#"<span class="replay-event-gen">{generation}</span>"#)
+        });
+        let _ = write!(
+            detail,
+            r#"<li data-testid="replay-event-{safe_run_id}-{seq}"><span class="replay-event-kind">{kind}</span><span class="replay-event-cursor">{cursor}</span>{generation_span}<span class="replay-event-text">{text}</span></li>"#
+        );
+    }
+    detail.push_str("</ol></div>");
+    detail
+}
+
+fn render_replay_run(
+    terminal_id: &str,
+    run_id: &str,
+    run_events: &[&Value],
+    observer: ViewerMode,
+) -> String {
+    let safe_run_id = escape_html(run_id);
+    let safe_terminal = escape_html(terminal_id);
+    let state = replay_run_state(run_events);
+    let safe_state = escape_html(state);
+    let cell_index = run_events.iter().find_map(|event| {
+        event
+            .get("payload")
+            .and_then(|payload| payload.get("cell_index"))
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+    });
+    let generations = replay_run_generations(run_events);
+    let generation = (!generations.is_empty()).then(|| ReplayGeneration {
+        label: escape_html(&generations.join(", ")),
+        changed: generations.len() > 1,
+    });
+    let safe_generation = generation
+        .as_ref()
+        .map_or_else(String::new, |generation| generation.label.clone());
+    let selected = with_app(|app| {
+        app.replay_review
+            .as_ref()
+            .is_some_and(|(terminal, run)| terminal == terminal_id && run == run_id)
+    });
+    let review_label = if selected { "Hide review" } else { "Review" };
+    let mut buttons = format!(
+        r#"<button class="mini-button" data-act="replay-review:{}:{}" data-testid="replay-review-{safe_run_id}" aria-expanded="{}">{review_label}</button>"#,
+        safe_terminal,
+        safe_run_id,
+        if selected { "true" } else { "false" }
+    );
+    if !observer.is_observer()
+        && let Some(index) = cell_index
+    {
+        let _ = write!(
+            buttons,
+            r#"<button class="mini-button" data-act="replay-fork:{index}" data-testid="replay-fork-{safe_run_id}">Fork from here</button>"#
+        );
+    }
+    let detail = if selected {
+        replay_run_detail_html(run_events, &safe_run_id, generation.as_ref())
+    } else {
+        String::new()
+    };
+    let generation_span = generation.as_ref().map_or_else(String::new, |generation| {
+        format!(
+            r#"<span class="replay-run-generation">generation {}{}</span>"#,
+            generation.label,
+            if generation.changed {
+                " (changed generation components)"
+            } else {
+                ""
+            }
+        )
+    });
+    let mut article = String::new();
+    let _ = write!(
+        article,
+        r#"<article class="replay-run" data-testid="replay-run-{safe_run_id}" data-run-id="{safe_run_id}" data-state="{safe_state}" data-generation="{safe_generation}"><div class="replay-run-head"><span class="replay-run-id">{safe_run_id}</span><span class="replay-run-terminal">{safe_terminal}</span><span class="replay-run-state">{safe_state}</span>{generation_span}<span class="replay-run-count">{} events</span>{buttons}</div>{detail}</article>"#,
+        run_events.len()
+    );
+    article
+}
+
+fn render_replay_journal(snapshot: &Snapshot, observer: ViewerMode) -> String {
     let mut entries = String::new();
     let mut total = 0usize;
     for terminal in &snapshot.terminals {
@@ -5839,148 +6513,21 @@ fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
         let omitted_runs = order.len().saturating_sub(MAX_RENDERED_REPLAY_RUNS);
         if omitted_runs > 0 {
             let safe_terminal = escape_html(terminal_id);
-            entries.push_str(&format!(
+            let _ = write!(
+                entries,
                 r#"<div class="replay-omitted" data-testid="replay-omitted-{safe_terminal}">{omitted_runs} earlier run(s) omitted; bounded replay journal rendering.</div>"#
-            ));
+            );
         }
         for run_id in order.into_iter().skip(omitted_runs) {
             let Some(run_events) = grouped.get(&run_id) else {
                 continue;
             };
             total += 1;
-            let safe_run_id = escape_html(&run_id);
-            let safe_terminal = escape_html(terminal_id);
-            let state = run_events
-                .iter()
-                .rev()
-                .find_map(|event| {
-                    (event.get("kind").and_then(Value::as_str) == Some("run_finished"))
-                        .then(|| {
-                            event
-                                .get("payload")
-                                .and_then(|payload| payload.get("run_state"))
-                                .and_then(Value::as_str)
-                        })
-                        .flatten()
-                })
-                .or_else(|| {
-                    run_events.iter().find_map(|event| {
-                        (event.get("kind").and_then(Value::as_str) == Some("run_started"))
-                            .then(|| {
-                                event
-                                    .get("payload")
-                                    .and_then(|payload| payload.get("state"))
-                                    .and_then(Value::as_str)
-                            })
-                            .flatten()
-                    })
-                })
-                .unwrap_or("running");
-            let safe_state = escape_html(state);
-            let cell_index = run_events.iter().find_map(|event| {
-                event
-                    .get("payload")
-                    .and_then(|payload| payload.get("cell_index"))
-                    .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok())
-            });
-            let mut generations: Vec<String> = Vec::new();
-            for event in run_events {
-                let Some(generation) = event
-                    .get("payload")
-                    .and_then(|payload| payload.get("generation"))
-                    .and_then(Value::as_str)
-                else {
-                    continue;
-                };
-                if !generations.iter().any(|known| known == generation) {
-                    generations.push(generation.to_owned());
-                }
-            }
-            let generation_label = generations.join(", ");
-            let changed = generations.len() > 1;
-            let has_generation = !generations.is_empty();
-            let safe_generation = escape_html(&generation_label);
-            let selected = with_app(|app| {
-                app.replay_review
-                    .as_ref()
-                    .is_some_and(|(terminal, run)| terminal == terminal_id && run == &run_id)
-            });
-            let review_label = if selected { "Hide review" } else { "Review" };
-            let mut buttons = format!(
-                r#"<button class="mini-button" data-act="replay-review:{}:{}" data-testid="replay-review-{safe_run_id}" aria-expanded="{}">{review_label}</button>"#,
-                safe_terminal,
-                safe_run_id,
-                if selected { "true" } else { "false" }
-            );
-            if !observer && let Some(index) = cell_index {
-                buttons.push_str(&format!(
-                    r#"<button class="mini-button" data-act="replay-fork:{index}" data-testid="replay-fork-{safe_run_id}">Fork from here</button>"#
-                ));
-            }
-            let mut detail = String::new();
-            if selected {
-                let omitted = run_events.len().saturating_sub(MAX_RENDERED_REPLAY_EVENTS);
-                let visible = &run_events[omitted..];
-                let generation_meta = if has_generation {
-                    format!("generation {safe_generation}; ")
-                } else {
-                    String::new()
-                };
-                detail.push_str(&format!(
-                    r#"<div class="replay-detail" data-testid="replay-detail-{safe_run_id}"><div class="replay-detail-meta">{generation_meta}{} event(s){}{}</div><ol class="replay-events">"#,
-                    run_events.len(),
-                    if changed { " · changed generation components" } else { "" },
-                    if omitted > 0 {
-                        format!(" · {omitted} earlier event(s) omitted")
-                    } else {
-                        String::new()
-                    }
-                ));
-                for event in visible {
-                    let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                    let kind = escape_html(
-                        event
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown"),
-                    );
-                    let cursor =
-                        escape_html(event.get("cursor").and_then(Value::as_str).unwrap_or("c0"));
-                    let generation = event
-                        .get("payload")
-                        .and_then(|payload| payload.get("generation"))
-                        .and_then(Value::as_str)
-                        .map(escape_html);
-                    let text =
-                        escape_html(&sanitize_display_text(&terminal_event_text(event), 512));
-                    let generation_span = match generation {
-                        Some(generation) => {
-                            format!(r#"<span class="replay-event-gen">{generation}</span>"#)
-                        }
-                        None => String::new(),
-                    };
-                    detail.push_str(&format!(
-                        r#"<li data-testid="replay-event-{safe_run_id}-{seq}"><span class="replay-event-kind">{kind}</span><span class="replay-event-cursor">{cursor}</span>{generation_span}<span class="replay-event-text">{text}</span></li>"#
-                    ));
-                }
-                detail.push_str("</ol></div>");
-            }
-            let generation_span = if has_generation {
-                format!(
-                    r#"<span class="replay-run-generation">generation {safe_generation}{}</span>"#,
-                    if changed {
-                        " (changed generation components)"
-                    } else {
-                        ""
-                    }
-                )
-            } else {
-                String::new()
-            };
-            entries.push_str(&format!(
-                r#"<article class="replay-run" data-testid="replay-run-{safe_run_id}" data-run-id="{safe_run_id}" data-state="{safe_state}" data-generation="{safe_generation}"><div class="replay-run-head"><span class="replay-run-id">{safe_run_id}</span><span class="replay-run-terminal">{safe_terminal}</span><span class="replay-run-state">{safe_state}</span>{generation_span}<span class="replay-run-count">{} events</span>{buttons}</div>{detail}</article>"#,
-                run_events.len()
+            entries.push_str(&render_replay_run(
+                terminal_id,
+                &run_id,
+                run_events,
+                observer,
             ));
         }
     }
@@ -5994,26 +6541,39 @@ fn render_replay_journal(snapshot: &Snapshot, observer: bool) -> String {
 
 fn close_terminal_run(
     html: &mut String,
-    expanded: bool,
+    expanded: DisclosureState,
     state: &str,
     safe_run_id: &str,
     tail: &[String],
 ) {
-    if expanded {
+    if expanded.is_expanded() {
         html.push_str("</div>");
     } else if state == "running" && !tail.is_empty() {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<pre class="terminal-live-tail" data-testid="terminal-tail-{safe_run_id}">{}</pre>"#,
             escape_html(&tail.join("\n"))
-        ));
+        );
     }
     html.push_str("</div>");
 }
 
-fn render_terminal_article(terminal: &Value, observer: bool) -> String {
-    let mut html = String::new();
-    let id = terminal.get("id").and_then(Value::as_str).unwrap_or("main");
-    let safe_id = escape_html(id);
+struct TerminalView {
+    id: String,
+    safe_id: String,
+    purpose: String,
+    state: String,
+    unread: u64,
+    read_only: bool,
+}
+
+fn terminal_view(terminal: &Value, observer: ViewerMode) -> TerminalView {
+    let id = terminal
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_owned();
+    let safe_id = escape_html(&id);
     let purpose = escape_html(
         terminal
             .get("purpose")
@@ -6027,48 +6587,242 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
             .unwrap_or("idle"),
     );
     let unread = terminal.get("unread").and_then(Value::as_u64).unwrap_or(0);
-    let read_only = observer
+    let read_only = observer.is_observer()
         || terminal
             .get("read_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    html.push_str(&format!(
-        r#"<article id="terminal-{safe_id}" class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}" aria-label="Terminal {safe_id}">"#
-    ));
-    html.push_str(&format!(
-        r#"<header class="terminal-head"><span class="terminal-id">{safe_id}</span><span class="terminal-purpose">{purpose}</span><span class="terminal-state" data-testid="terminal-state-{safe_id}">{state}</span>"#
-    ));
-    if unread > 0 {
-        html.push_str(&format!(
-            r#"<span class="terminal-unread" data-testid="terminal-unread-{safe_id}">{unread} unread</span>"#
-        ));
+    TerminalView {
+        id,
+        safe_id,
+        purpose,
+        state,
+        unread,
+        read_only,
     }
-    if read_only {
+}
+
+fn render_terminal_head(terminal: &Value, view: &TerminalView) -> String {
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        r#"<article id="terminal-{safe_id}" class="terminal-panel terminal-{state}" data-testid="terminal-{safe_id}" data-state="{state}" aria-label="Terminal {safe_id}">"#,
+        safe_id = view.safe_id,
+        state = view.state,
+    );
+    let _ = write!(
+        html,
+        r#"<header class="terminal-head"><span class="terminal-id">{safe_id}</span><span class="terminal-purpose">{purpose}</span><span class="terminal-state" data-testid="terminal-state-{safe_id}">{state}</span>"#,
+        safe_id = view.safe_id,
+        purpose = view.purpose,
+        state = view.state,
+    );
+    if view.unread > 0 {
+        let _ = write!(
+            html,
+            r#"<span class="terminal-unread" data-testid="terminal-unread-{safe_id}">{} unread</span>"#,
+            view.unread,
+            safe_id = view.safe_id,
+        );
+    }
+    if view.read_only {
         html.push_str(
             r#"<span class="terminal-readonly" data-testid="terminal-readonly">read-only</span>"#,
         );
     }
     html.push_str("</header>");
-    html.push_str(&terminal_tools_html(terminal, &safe_id));
+    html.push_str(&terminal_tools_html(terminal, &view.safe_id));
+    html
+}
+
+fn terminal_events_start(events: &[Value]) -> usize {
+    if events.len() > MAX_RENDERED_TERMINAL_EVENTS {
+        let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
+        events[cutoff..]
+            .iter()
+            .position(|event| event.get("kind").and_then(Value::as_str) == Some("run_started"))
+            .map_or(cutoff, |offset| cutoff + offset)
+    } else {
+        0
+    }
+}
+
+struct TerminalRunMetrics {
+    final_state: String,
+    summary_html: String,
+}
+
+fn terminal_run_metrics(
+    events: &[Value],
+    start: usize,
+    offset: usize,
+    payload: &Value,
+) -> TerminalRunMetrics {
+    let mut final_state = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("running")
+        .to_owned();
+    let mut output_lines = 0usize;
+    let mut semantic_count = 0usize;
+    let mut has_exception = false;
+    for next in &events[start + offset + 1..] {
+        let next_kind = next
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if next_kind == "run_started" {
+            break;
+        }
+        let next_payload = next.get("payload").unwrap_or(&Value::Null);
+        match next_kind {
+            "run_finished" => {
+                if let Some(state) = next_payload.get("run_state").and_then(Value::as_str) {
+                    state.clone_into(&mut final_state);
+                }
+                if next_payload
+                    .get("exception")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    has_exception = true;
+                }
+            }
+            "output_delta" => {
+                output_lines += next_payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map_or(0, |text| text.lines().count());
+            }
+            "semantic_cell" => semantic_count += 1,
+            _ => {}
+        }
+    }
+    let mut summary_parts = Vec::new();
+    if output_lines > 0 {
+        summary_parts.push(format!(
+            "{output_lines} stdout {}",
+            if output_lines == 1 { "line" } else { "lines" }
+        ));
+    }
+    if semantic_count > 0 {
+        summary_parts.push(format!("{semantic_count} semantic"));
+    }
+    if has_exception {
+        summary_parts.push(String::from("exception"));
+    }
+    let summary = summary_parts.join(" · ");
+    let summary_html = if summary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<span class="cell-summary">{}</span>"#,
+            escape_html(&summary)
+        )
+    };
+    TerminalRunMetrics {
+        final_state,
+        summary_html,
+    }
+}
+
+fn begin_terminal_run(
+    html: &mut String,
+    payload: &Value,
+    final_state: &str,
+    summary_html: &str,
+    id: &str,
+    read_only: AccessMode,
+) -> (String, DisclosureState) {
+    let raw_run_id = payload
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or("run")
+        .to_owned();
+    let safe_run_id = escape_html(&raw_run_id);
+    let key = run_cell_key(id, &raw_run_id);
+    let default_open = final_state == "error";
+    let expanded = cell_is_expanded(&key, CellDefault::from(default_open));
+    let marker = if expanded { "▾" } else { "▸" };
+    let safe_state = escape_html(final_state);
+    let cell_index = payload.get("cell_index").and_then(Value::as_u64);
+    let rerun_of = payload.get("rerun_of").and_then(Value::as_u64);
+    let testid = cell_index.map_or_else(
+        || format!("terminal-run-{safe_run_id}"),
+        |n| format!("terminal-run-{n}"),
+    );
+    let _ = write!(
+        html,
+        r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{safe_run_id}" data-cell-key="{key}" data-state="{safe_state}">"#,
+        key = escape_html(&key),
+    );
+    let _ = write!(
+        html,
+        r#"<div class="terminal-run-boundary" data-run-id="{safe_run_id}"><button class="cell-toggle terminal-run-toggle" type="button" data-act="cell:toggle:{key}" data-testid="run-toggle-{safe_run_id}" aria-expanded="{expanded}" aria-controls="run-body-{safe_run_id}"><span class="cell-chevron" aria-hidden="true">{marker}</span><span class="terminal-run-label">run {safe_run_id} · {safe_state}</span>{summary_html}</button>"#,
+        key = escape_html(&key),
+        safe_run_id = safe_run_id,
+        expanded = expanded,
+        marker = marker,
+        summary_html = summary_html,
+    );
+    if let Some(index) = cell_index {
+        let _ = write!(
+            html,
+            r#" <span class="terminal-run-cell">cell {index}</span>"#
+        );
+        if let Some(of) = rerun_of {
+            let _ = write!(
+                html,
+                r#" <span class="rerun-label">rerun of cell {of}</span>"#
+            );
+        }
+        if !read_only.is_read_only() {
+            let _ = write!(
+                html,
+                r#" <button class="mini-button" data-act="rerun:{index}" data-testid="terminal-rerun-{index}">Rerun</button>"#
+            );
+        }
+    }
+    html.push_str("</div>");
+    if expanded {
+        let _ = write!(
+            html,
+            r#"<div class="terminal-run-body" id="run-body-{safe_run_id}" data-testid="run-body-{safe_run_id}">"#
+        );
+        let code = escape_html(&sanitize_display_text(
+            payload.get("text").and_then(Value::as_str).unwrap_or(""),
+            MAX_DISPLAY_TEXT,
+        ));
+        let _ = write!(html, r#"<pre class="terminal-code">{code}</pre>"#);
+    }
+    (safe_run_id, DisclosureState::from(expanded))
+}
+
+fn terminal_controls_html(safe_id: &str) -> String {
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        r#"<div class="terminal-controls"><label class="sr-only" for="terminal-input-{safe_id}">Run code in {safe_id}</label><input id="terminal-input-{safe_id}" data-testid="terminal-input-{safe_id}" class="terminal-input" type="text" placeholder="Run Python in {safe_id}..." /><button class="mini-button" data-act="terminal-run:{safe_id}" data-testid="terminal-run-{safe_id}">Run</button><button class="mini-button" data-act="terminal-interrupt:{safe_id}" data-testid="terminal-interrupt-{safe_id}">Interrupt</button><button class="mini-button deny-button" data-act="terminal-terminate:{safe_id}" data-testid="terminal-terminate-{safe_id}">Terminate</button></div>"#
+    );
+    html
+}
+
+fn render_terminal_article(terminal: &Value, observer: ViewerMode) -> String {
+    let view = terminal_view(terminal, observer);
+    let mut html = render_terminal_head(terminal, &view);
     html.push_str(r#"<div class="terminal-transcript">"#);
     if let Some(events) = terminal.get("events").and_then(Value::as_array) {
-        let start = if events.len() > MAX_RENDERED_TERMINAL_EVENTS {
-            let cutoff = events.len() - MAX_RENDERED_TERMINAL_EVENTS;
-            events[cutoff..]
-                .iter()
-                .position(|event| event.get("kind").and_then(Value::as_str) == Some("run_started"))
-                .map_or(cutoff, |offset| cutoff + offset)
-        } else {
-            0
-        };
+        let start = terminal_events_start(events);
         if start > 0 {
-            html.push_str(&format!(
-                r#"<div class="terminal-omitted" data-testid="terminal-omitted-{safe_id}">{start} earlier event(s) omitted; bounded transcript rendering.</div>"#
-            ));
+            let _ = write!(
+                html,
+                r#"<div class="terminal-omitted" data-testid="terminal-omitted-{safe_id}">{start} earlier event(s) omitted; bounded transcript rendering.</div>"#,
+                safe_id = view.safe_id,
+            );
         }
         let mut open_run = false;
         let mut open_run_id = String::new();
-        let mut open_run_expanded = false;
+        let mut open_run_expanded = DisclosureState::Collapsed;
         let mut open_run_state = String::new();
         let mut open_run_tail: Vec<String> = Vec::new();
         for (offset, event) in events[start..].iter().enumerate() {
@@ -6086,135 +6840,25 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
                         &open_run_tail,
                     );
                 }
-                let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-                let raw_run_id = payload
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("run")
-                    .to_owned();
-                let safe_run_id = escape_html(&raw_run_id);
-                let mut final_state = payload
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("running")
-                    .to_owned();
-                let mut output_lines = 0usize;
-                let mut semantic_count = 0usize;
-                let mut has_exception = false;
-                for next in &events[start + offset + 1..] {
-                    let next_kind = next
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    if next_kind == "run_started" {
-                        break;
-                    }
-                    let next_payload = next.get("payload").unwrap_or(&Value::Null);
-                    match next_kind {
-                        "run_finished" => {
-                            if let Some(state) =
-                                next_payload.get("run_state").and_then(Value::as_str)
-                            {
-                                final_state = state.to_owned();
-                            }
-                            if next_payload
-                                .get("exception")
-                                .and_then(Value::as_str)
-                                .is_some_and(|value| !value.trim().is_empty())
-                            {
-                                has_exception = true;
-                            }
-                        }
-                        "output_delta" => {
-                            output_lines += next_payload
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .map_or(0, |text| text.lines().count());
-                        }
-                        "semantic_cell" => semantic_count += 1,
-                        _ => {}
-                    }
-                }
-                let mut summary_parts = Vec::new();
-                if output_lines > 0 {
-                    summary_parts.push(format!(
-                        "{output_lines} stdout {}",
-                        if output_lines == 1 { "line" } else { "lines" }
-                    ));
-                }
-                if semantic_count > 0 {
-                    summary_parts.push(format!("{semantic_count} semantic"));
-                }
-                if has_exception {
-                    summary_parts.push(String::from("exception"));
-                }
-                let summary = summary_parts.join(" · ");
-                let summary_html = if summary.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        r#"<span class="cell-summary">{}</span>"#,
-                        escape_html(&summary)
-                    )
-                };
-                let key = run_cell_key(id, &raw_run_id);
-                let default_open = final_state == "error";
-                let expanded = cell_is_expanded(&key, default_open);
-                let marker = if expanded { "▾" } else { "▸" };
-                let safe_state = escape_html(&final_state);
-                let cell_index = payload.get("cell_index").and_then(Value::as_u64);
-                let rerun_of = payload.get("rerun_of").and_then(Value::as_u64);
-                let testid = cell_index.map_or_else(
-                    || format!("terminal-run-{safe_run_id}"),
-                    |n| format!("terminal-run-{n}"),
+                let payload = event.get("payload").unwrap_or(&Value::Null);
+                let metrics = terminal_run_metrics(events, start, offset, payload);
+                let (safe_run_id, expanded) = begin_terminal_run(
+                    &mut html,
+                    payload,
+                    &metrics.final_state,
+                    &metrics.summary_html,
+                    &view.id,
+                    AccessMode::from(view.read_only),
                 );
-                html.push_str(&format!(
-                    r#"<div class="terminal-run" data-testid="{testid}" data-run-id="{safe_run_id}" data-cell-key="{key}" data-state="{safe_state}">"#,
-                    key = escape_html(&key),
-                ));
-                html.push_str(&format!(
-                    r#"<div class="terminal-run-boundary" data-run-id="{safe_run_id}"><button class="cell-toggle terminal-run-toggle" type="button" data-act="cell:toggle:{key}" data-testid="run-toggle-{safe_run_id}" aria-expanded="{expanded}" aria-controls="run-body-{safe_run_id}"><span class="cell-chevron" aria-hidden="true">{marker}</span><span class="terminal-run-label">run {safe_run_id} · {safe_state}</span>{summary_html}</button>"#,
-                    key = escape_html(&key),
-                    safe_run_id = safe_run_id,
-                    expanded = expanded,
-                    marker = marker,
-                    summary_html = summary_html,
-                ));
-                if let Some(index) = cell_index {
-                    html.push_str(&format!(
-                        r#" <span class="terminal-run-cell">cell {index}</span>"#
-                    ));
-                    if let Some(of) = rerun_of {
-                        html.push_str(&format!(
-                            r#" <span class="rerun-label">rerun of cell {of}</span>"#
-                        ));
-                    }
-                    if !read_only {
-                        html.push_str(&format!(
-                            r#" <button class="mini-button" data-act="rerun:{index}" data-testid="terminal-rerun-{index}">Rerun</button>"#
-                        ));
-                    }
-                }
-                html.push_str("</div>");
-                if expanded {
-                    html.push_str(&format!(
-                        r#"<div class="terminal-run-body" id="run-body-{safe_run_id}" data-testid="run-body-{safe_run_id}">"#
-                    ));
-                    let code = escape_html(&sanitize_display_text(
-                        payload.get("text").and_then(Value::as_str).unwrap_or(""),
-                        MAX_DISPLAY_TEXT,
-                    ));
-                    html.push_str(&format!(r#"<pre class="terminal-code">{code}</pre>"#));
-                }
                 open_run = true;
                 open_run_id = safe_run_id;
                 open_run_expanded = expanded;
-                open_run_state = final_state;
+                open_run_state = metrics.final_state;
                 open_run_tail.clear();
             } else if !open_run {
                 html.push_str(&render_terminal_event(event));
             } else {
-                if !open_run_expanded {
+                if !open_run_expanded.is_expanded() {
                     let payload = event.get("payload").unwrap_or(&Value::Null);
                     if kind == "output_delta" {
                         let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -6230,13 +6874,13 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
                     } else if kind == "run_finished"
                         && let Some(state) = payload.get("run_state").and_then(Value::as_str)
                     {
-                        open_run_state = state.to_owned();
+                        state.clone_into(&mut open_run_state);
                     }
                 }
-                if open_run_expanded {
+                if open_run_expanded.is_expanded() {
                     html.push_str(&render_terminal_event(event));
                 }
-                if kind == "run_finished" && open_run {
+                if kind == "run_finished" {
                     close_terminal_run(
                         &mut html,
                         open_run_expanded,
@@ -6259,10 +6903,8 @@ fn render_terminal_article(terminal: &Value, observer: bool) -> String {
         }
     }
     html.push_str("</div>");
-    if !read_only {
-        html.push_str(&format!(
-            r#"<div class="terminal-controls"><label class="sr-only" for="terminal-input-{safe_id}">Run code in {safe_id}</label><input id="terminal-input-{safe_id}" data-testid="terminal-input-{safe_id}" class="terminal-input" type="text" placeholder="Run Python in {safe_id}..." /><button class="mini-button" data-act="terminal-run:{safe_id}" data-testid="terminal-run-{safe_id}">Run</button><button class="mini-button" data-act="terminal-interrupt:{safe_id}" data-testid="terminal-interrupt-{safe_id}">Interrupt</button><button class="mini-button deny-button" data-act="terminal-terminate:{safe_id}" data-testid="terminal-terminate-{safe_id}">Terminate</button></div>"#
-        ));
+    if !view.read_only {
+        html.push_str(&terminal_controls_html(&view.safe_id));
     }
     html.push_str("</article>");
     html
@@ -6274,9 +6916,9 @@ fn render_cell_toggle_all_button(snapshot: &Snapshot) -> String {
         return String::new();
     }
     let all_open = with_app(|app| {
-        states
-            .iter()
-            .all(|(key, default_open)| cell_is_expanded_in_app(app, key, *default_open))
+        states.iter().all(|(key, default_open)| {
+            cell_is_expanded_in_app(app, key, CellDefault::from(*default_open))
+        })
     });
     let label = if all_open {
         "Collapse all cells"
@@ -6288,16 +6930,17 @@ fn render_cell_toggle_all_button(snapshot: &Snapshot) -> String {
     )
 }
 
+#[cfg(test)]
 fn render_terminals(snapshot: &Snapshot) -> String {
     if snapshot.terminals.is_empty() {
         return String::new();
     }
-    let observer = observer_active(snapshot);
+    let observer = ViewerMode::from(observer_active(snapshot));
     let mut html = String::from(
         r#"<section class="terminal-view" data-testid="terminal-view" aria-label="Terminal transcript">"#,
     );
     html.push_str(r#"<div class="terminal-view-head"><strong>Terminals</strong>"#);
-    if observer {
+    if observer.is_observer() {
         html.push_str(
             r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
         );
@@ -6320,14 +6963,14 @@ fn render_terminals(snapshot: &Snapshot) -> String {
 }
 
 fn render_terminals_view(snapshot: &Snapshot, selected: Option<&str>) -> String {
-    let observer = observer_active(snapshot);
+    let observer = ViewerMode::from(observer_active(snapshot));
     let mut html = String::from(
         r#"<section class="workspace-view terminals-workspace" data-testid="terminals-view">"#,
     );
     html.push_str(
         r#"<header class="view-head"><div class="view-heading"><h2>Terminals</h2><p>Each terminal the agent created has its own tab. Select one to inspect its runs, tools and transcript.</p></div>"#,
     );
-    if observer {
+    if observer.is_observer() {
         html.push_str(
             r#"<span class="observer-badge" data-testid="observer-badge">Read-only observer</span>"#,
         );
@@ -6377,11 +7020,12 @@ fn render_terminals_view(snapshot: &Snapshot, selected: Option<&str>) -> String 
         } else {
             String::new()
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<button class="terminal-tab terminal-tab-{safe_state}{active}" role="tab" aria-selected="{selected}" data-act="terminal-select:{safe_id}" data-testid="terminal-tab-{safe_id}"><span class="terminal-dot"></span><span class="terminal-tab-id">{safe_id}</span><span class="terminal-tab-purpose">{purpose}</span><span class="terminal-tab-state">{safe_state}</span>{unread_html}</button>"#,
             active = if active { " active" } else { "" },
             selected = active,
-        ));
+        );
     }
     html.push_str("</div>");
     html.push_str(&render_terminal_article(selected_terminal, observer));
@@ -6447,19 +7091,21 @@ fn render_context_rounds(snapshot: &Snapshot) -> String {
                         escape_html(meta)
                     )
                 };
-                messages.push_str(&format!(
+                let _ = write!(
+                    messages,
                     r#"<div class="context-message" data-role="{role}"><div class="context-message-head"><span class="context-role">{role}</span><span class="context-message-n">#{n}</span><span class="context-message-tokens">~{tokens} tok</span>{meta_html}</div><p>{text}</p></div>"#,
                     role = escape_html(role),
                     n = n,
                     tokens = tokens,
                     meta_html = meta_html,
                     text = escape_html(text),
-                ));
+                );
             }
         }
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<article class="context-round" data-testid="context-round-{index}"><header class="context-round-head"><strong>turn {turn} &middot; round {number}</strong><span class="context-round-tokens">prompt {prompt_tokens} tok &middot; completion {completion_tokens} tok</span></header>{messages}</article>"#
-        ));
+        );
     }
     html.push_str("</section>");
     html
@@ -6530,18 +7176,65 @@ fn subagent_activity(item: &Value) -> String {
     let tools = item
         .get("tools")
         .and_then(Value::as_array)
-        .map(|tools| {
+        .map_or_default(|tools| {
             tools
                 .iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
-        })
-        .unwrap_or_default();
+        });
     if tools.is_empty() {
         String::from("waiting for activity")
     } else {
         format!("tools {tools}")
+    }
+}
+
+fn subagent_tools_html(item: &Value) -> String {
+    item.get("tools")
+        .and_then(Value::as_array)
+        .map_or_default(|tools| {
+            tools
+                .iter()
+                .filter_map(Value::as_str)
+                .fold(String::new(), |mut html, tool| {
+                    let _ = write!(
+                        html,
+                        "<span class=\"agent-tool\">{}</span>",
+                        escape_html(tool)
+                    );
+                    html
+                })
+        })
+}
+
+fn subagent_trace_html(item: &Value, id: &str) -> String {
+    let trace = item
+        .get("trace")
+        .and_then(Value::as_array)
+        .map_or_default(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    if trace.is_empty() {
+        String::from("<p class=\"empty-state\">No trace captured yet.</p>")
+    } else {
+        format!(
+            "<details class=\"subagent-trace\" open><summary>Trace</summary><pre data-testid=\"subagent-trace-{id}\">{trace}</pre></details>",
+            id = escape_html(id),
+            trace = escape_html(&trace),
+        )
+    }
+}
+
+fn subagent_detail_meta(label: &str, value: &str) -> String {
+    if value.is_empty() {
+        String::new()
+    } else {
+        format!("<div><dt>{label}</dt><dd>{}</dd></div>", escape_html(value))
     }
 }
 
@@ -6563,56 +7256,15 @@ fn render_subagent_inspector(item: Option<&Value>) -> String {
         .get("read_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let tools = item
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|tool| format!("<span class=\"agent-tool\">{}</span>", escape_html(tool)))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
-    let trace = item
-        .get("trace")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let trace_html = if trace.is_empty() {
-        String::from("<p class=\"empty-state\">No trace captured yet.</p>")
-    } else {
-        format!(
-            "<details class=\"subagent-trace\" open><summary>Trace</summary><pre data-testid=\"subagent-trace-{id}\">{trace}</pre></details>",
-            id = escape_html(id),
-            trace = escape_html(&trace),
-        )
-    };
+    let tools = subagent_tools_html(item);
+    let trace_html = subagent_trace_html(item, id);
     let finding_html = if finding.is_empty() {
         String::from("<p class=\"empty-state\">No finding returned yet.</p>")
     } else {
         format!("<p>{}</p>", escape_html(finding))
     };
-    let cost_meta = if cost.is_empty() {
-        String::new()
-    } else {
-        format!("<div><dt>cost</dt><dd>{}</dd></div>", escape_html(cost))
-    };
-    let elapsed_meta = if elapsed.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<div><dt>elapsed</dt><dd>{}</dd></div>",
-            escape_html(elapsed)
-        )
-    };
+    let cost_meta = subagent_detail_meta("cost", cost);
+    let elapsed_meta = subagent_detail_meta("elapsed", elapsed);
     format!(
         r#"<aside class="agent-inspector" data-testid="subagent-inspector" aria-label="Selected subagent">
 <header class="agent-inspector-head"><div><span class="agent-inspector-id">{id}</span><h3>{task}</h3></div><span class="agent-chip agent-chip-{status_class}">{status}</span></header>
@@ -6653,39 +7305,24 @@ fn render_subagent_inspector(item: Option<&Value>) -> String {
     )
 }
 
-fn render_subagents_view(snapshot: &Snapshot) -> String {
-    let filter = with_app(|app| app.subagent_filter.clone());
-    let selected_id = with_app(|app| app.subagent_selected.clone());
-    let needle = filter.trim().to_lowercase();
-    let visible: Vec<&Value> = snapshot
-        .subagents
-        .iter()
-        .filter(|item| {
-            if needle.is_empty() {
-                return true;
-            }
-            let haystack = format!(
-                "{} {} {} {} {} {}",
-                subagent_text(item, &["id"]),
-                subagent_text(item, &["task"]),
-                subagent_text(item, &["model"]),
-                subagent_text(item, &["role", "name"]),
-                subagent_status(item),
-                subagent_text(item, &["finding", "summary", "result"]),
-            )
-            .to_lowercase();
-            haystack.contains(&needle)
-        })
-        .collect();
-    let selected = selected_id
-        .as_deref()
-        .and_then(|id| {
-            visible
-                .iter()
-                .copied()
-                .find(|item| subagent_text(item, &["id"]) == id)
-        })
-        .or_else(|| visible.first().copied());
+fn subagent_matches_filter(item: &Value, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {} {} {}",
+        subagent_text(item, &["id"]),
+        subagent_text(item, &["task"]),
+        subagent_text(item, &["model"]),
+        subagent_text(item, &["role", "name"]),
+        subagent_status(item),
+        subagent_text(item, &["finding", "summary", "result"]),
+    )
+    .to_lowercase();
+    haystack.contains(needle)
+}
+
+fn subagent_summary_counts(snapshot: &Snapshot) -> (usize, usize, usize, u64) {
     let running = snapshot
         .subagents
         .iter()
@@ -6716,8 +7353,12 @@ fn render_subagents_view(snapshot: &Snapshot) -> String {
         .iter()
         .filter_map(|item| item.get("tokens").and_then(Value::as_u64))
         .sum();
+    (running, complete, errors, total_tokens)
+}
+
+fn subagent_roster_html(visible: &[&Value], selected: Option<&Value>) -> String {
     let mut roster = String::new();
-    for item in &visible {
+    for item in visible {
         let id = subagent_text(item, &["id"]);
         let task = subagent_text(item, &["task"]);
         let status = subagent_status(item);
@@ -6727,7 +7368,8 @@ fn render_subagents_view(snapshot: &Snapshot) -> String {
         let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
         let activity = subagent_activity(item);
         let is_selected = selected.is_some_and(|chosen| subagent_text(chosen, &["id"]) == id);
-        roster.push_str(&format!(
+        let _ = write!(
+            roster,
             r#"<button type="button" role="option" aria-selected="{aria}" class="subagent-row agent-row{active}" data-act="subagent-select:{id}" data-testid="subagent-row-{id}" data-status="{status}"><span class="agent-row-head"><span class="agent-dot agent-dot-{status}"></span><span class="agent-row-name">{name}</span><span class="agent-chip agent-chip-{status}">{status}</span></span><span class="agent-row-task">{task}</span><span class="agent-row-activity">{activity}</span><span class="agent-row-meta">{model} &middot; {effort} &middot; {tokens} tok</span></button>"#,
             aria = is_selected,
             active = if is_selected { " selected" } else { "" },
@@ -6739,15 +7381,19 @@ fn render_subagents_view(snapshot: &Snapshot) -> String {
             model = escape_html(if model.is_empty() { "-" } else { model }),
             effort = escape_html(if effort.is_empty() { "-" } else { effort }),
             tokens = tokens,
-        ));
+        );
     }
     if roster.is_empty() {
         roster.push_str(
             "<p class=\"empty-state agent-empty\" data-testid=\"subagent-empty\">No subagents match.</p>",
         );
     }
+    roster
+}
+
+fn subagent_activity_html(visible: &[&Value]) -> String {
     let mut activity_log = String::new();
-    for item in &visible {
+    for item in visible {
         let id = subagent_text(item, &["id"]);
         let task = subagent_text(item, &["task"]);
         let status = subagent_status(item);
@@ -6757,17 +7403,22 @@ fn render_subagents_view(snapshot: &Snapshot) -> String {
         } else {
             finding.to_owned()
         };
-        activity_log.push_str(&format!(
+        let _ = write!(
+            activity_log,
             r#"<div class="agent-activity-row" data-testid="agent-activity-{id}"><span class="agent-dot agent-dot-{status}"></span><span class="agent-activity-name">{name}</span><span class="agent-chip agent-chip-{status}">{status}</span><span class="agent-activity-text">{detail}</span></div>"#,
             id = escape_html(id),
             status = escape_html(status),
             name = escape_html(if task.is_empty() { id } else { task }),
             detail = escape_html(&detail),
-        ));
+        );
     }
     if activity_log.is_empty() {
         activity_log.push_str("<p class=\"empty-state\">No activity yet.</p>");
     }
+    activity_log
+}
+
+fn subagent_workflows_html(snapshot: &Snapshot) -> String {
     let mut workflows = String::new();
     if let Some(items) = snapshot
         .delegation
@@ -6785,31 +7436,55 @@ fn render_subagents_view(snapshot: &Snapshot) -> String {
             let artifacts = run
                 .get("artifacts")
                 .and_then(Value::as_array)
-                .map(|items| {
+                .map_or_default(|items| {
                     items
                         .iter()
                         .filter_map(|item| item.get("path").and_then(Value::as_str))
                         .collect::<Vec<_>>()
                         .join(", ")
-                })
-                .unwrap_or_default();
-            workflows.push_str(&format!(
+                });
+            let _ = write!(
+                workflows,
                 "<div class=\"workflow-row\" data-testid=\"workflow-run-{id}\"><strong>Workflow {}</strong><span class=\"graph-kind\">{}</span><div class=\"event-detail\">{} &middot; verified {} &middot; {}</div></div>",
                 escape_html(name),
                 escape_html(status),
                 escape_html(id),
                 if verified { "yes" } else { "no" },
                 escape_html(&artifacts),
-            ));
+            );
         }
     }
-    let workflows_html = if workflows.is_empty() {
+    if workflows.is_empty() {
         String::new()
     } else {
         format!(
             "<section class=\"agent-workflows\" data-testid=\"agent-workflows\"><p class=\"panel-section-label\">Workflows</p>{workflows}</section>"
         )
-    };
+    }
+}
+
+fn render_subagents_view(snapshot: &Snapshot) -> String {
+    let filter = with_app(|app| app.subagent_filter.clone());
+    let selected_id = with_app(|app| app.subagent_selected.clone());
+    let needle = filter.trim().to_lowercase();
+    let visible: Vec<&Value> = snapshot
+        .subagents
+        .iter()
+        .filter(|item| subagent_matches_filter(item, &needle))
+        .collect();
+    let selected = selected_id
+        .as_deref()
+        .and_then(|id| {
+            visible
+                .iter()
+                .copied()
+                .find(|item| subagent_text(item, &["id"]) == id)
+        })
+        .or_else(|| visible.first().copied());
+    let (running, complete, errors, total_tokens) = subagent_summary_counts(snapshot);
+    let roster = subagent_roster_html(&visible, selected);
+    let activity_log = subagent_activity_html(&visible);
+    let workflows_html = subagent_workflows_html(snapshot);
     let extra = format!(
         "<div class=\"view-actions\"><span class=\"view-count\">{} runs</span><button type=\"button\" class=\"mini-button\" data-act=\"view:debug\" data-testid=\"agent-hub-debug\">Debug raw</button></div>",
         snapshot.subagents.len()
@@ -6939,70 +7614,8 @@ fn block_live_tail(block: &Block) -> String {
     lines[start..].join("\n")
 }
 
-fn render_cell(block: &Block) -> String {
-    let state_label = match block.state.as_str() {
-        "error" => "Failed",
-        "cancelled" => "Cancelled",
-        "running" => "Running",
-        _ => "Done",
-    };
-    let state_class = match block.state.as_str() {
-        "error" => "error",
-        "cancelled" => "cancelled",
-        "running" => "running",
-        _ => "ok",
-    };
-    let n = block.n;
-    let key = block_cell_key(block);
-    let default_open = block.state == "error";
-    let expanded = cell_is_expanded(&key, default_open);
-    let summary = block_cell_summary(block);
-    let has_body = !block.code.is_empty()
-        || !block.stdout.is_empty()
-        || !block.result.is_empty()
-        || !block.traceback.is_empty()
-        || !block.annotations.is_empty();
-    let rerun = if block.state == "ok" {
-        format!(
-            r#"<button class="mini-button" data-act="rerun:{}" data-testid="cell-rerun-{}">Rerun</button>"#,
-            block.n, block.n
-        )
-    } else {
-        String::new()
-    };
-    let rerun_label = match block.rerun_of {
-        Some(index) => format!(r#"<span class="rerun-label">rerun of cell {index}</span>"#),
-        None => String::new(),
-    };
-    let marker = if expanded { "▾" } else { "▸" };
-    let summary_html = if summary.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<span class="cell-summary">{}</span>"#,
-            escape_html(&summary)
-        )
-    };
-    let head_meta = format!(
-        r#"<span class="cell-state">{state_label}</span><span class="cell-number">cell {n}</span>{summary_html}"#
-    );
-    let toggle = if has_body {
-        format!(
-            r#"<button class="cell-toggle" type="button" data-act="cell:toggle:{key}" data-testid="cell-toggle-{n}" aria-expanded="{expanded}" aria-controls="cell-body-{n}"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</button>"#,
-            key = escape_html(&key),
-            expanded = expanded,
-            n = n,
-            marker = marker,
-            head_meta = head_meta,
-        )
-    } else {
-        format!(
-            r#"<span class="cell-toggle static"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</span>"#,
-            marker = marker,
-            head_meta = head_meta,
-        )
-    };
-    let body = if expanded {
+fn render_cell_body(block: &Block, n: usize, expanded: DisclosureState) -> String {
+    if expanded.is_expanded() {
         let code = if block.code.is_empty() {
             String::new()
         } else {
@@ -7035,12 +7648,14 @@ fn render_cell(block: &Block) -> String {
                 block
                     .annotations
                     .iter()
-                    .map(|annotation| format!(
-                        r#"<span class="annotation-chip">{}</span>"#,
-                        escape_html(annotation)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("")
+                    .fold(String::new(), |mut html, annotation| {
+                        let _ = write!(
+                            html,
+                            r#"<span class="annotation-chip">{}</span>"#,
+                            escape_html(annotation)
+                        );
+                        html
+                    })
             )
         };
         let traceback = if block.traceback.is_empty() {
@@ -7061,7 +7676,70 @@ fn render_cell(block: &Block) -> String {
         )
     } else {
         String::new()
+    }
+}
+
+fn render_cell(block: &Block) -> String {
+    let state_label = match block.state.as_str() {
+        "error" => "Failed",
+        "cancelled" => "Cancelled",
+        "running" => "Running",
+        _ => "Done",
     };
+    let state_class = match block.state.as_str() {
+        "error" => "error",
+        "cancelled" => "cancelled",
+        "running" => "running",
+        _ => "ok",
+    };
+    let n = block.n;
+    let key = block_cell_key(block);
+    let default_open = block.state == "error";
+    let expanded = cell_is_expanded(&key, CellDefault::from(default_open));
+    let summary = block_cell_summary(block);
+    let has_body = !block.code.is_empty()
+        || !block.stdout.is_empty()
+        || !block.result.is_empty()
+        || !block.traceback.is_empty()
+        || !block.annotations.is_empty();
+    let rerun = if block.state == "ok" {
+        format!(
+            r#"<button class="mini-button" data-act="rerun:{}" data-testid="cell-rerun-{}">Rerun</button>"#,
+            block.n, block.n
+        )
+    } else {
+        String::new()
+    };
+    let rerun_label = block.rerun_of.map_or_else(String::new, |index| {
+        format!(r#"<span class="rerun-label">rerun of cell {index}</span>"#)
+    });
+    let marker = if expanded { "▾" } else { "▸" };
+    let summary_html = if summary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<span class="cell-summary">{}</span>"#,
+            escape_html(&summary)
+        )
+    };
+    let head_meta = format!(
+        r#"<span class="cell-state">{state_label}</span><span class="cell-number">cell {n}</span>{summary_html}"#
+    );
+    let toggle = if has_body {
+        format!(
+            r#"<button class="cell-toggle" type="button" data-act="cell:toggle:{key}" data-testid="cell-toggle-{n}" aria-expanded="{expanded}" aria-controls="cell-body-{n}"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</button>"#,
+            key = escape_html(&key),
+            expanded = expanded,
+            n = n,
+            marker = marker,
+            head_meta = head_meta,
+        )
+    } else {
+        format!(
+            r#"<span class="cell-toggle static"><span class="cell-chevron" aria-hidden="true">{marker}</span>{head_meta}</span>"#,
+        )
+    };
+    let body = render_cell_body(block, n, DisclosureState::from(expanded));
     format!(
         r#"<article class="block cell cell-{state_class}{collapsed}" data-testid="cell-{n}" data-cell-key="{key}" aria-label="REPL cell {n}, {state_label}">
 <div class="cell-head">{toggle}{rerun_label}<span class="cell-spacer"></span>{rerun}</div>
@@ -7108,13 +7786,14 @@ fn render_permission(block: &Block) -> String {
     ]
     .iter()
     .filter(|(_, value)| !value.is_empty())
-    .map(|(label, value)| {
-        format!(
+    .fold(String::new(), |mut provenance, (label, value)| {
+        let _ = write!(
+            provenance,
             "<div><span class=\"meta-label\">{label}</span><code>{}</code></div>",
             escape_html(value)
-        )
-    })
-    .collect::<String>();
+        );
+        provenance
+    });
     format!(
         r#"<section class="block block-permission permission-{state}" data-testid="permission-{id}" role="region" aria-label="Permission request">
 <div class="permission-head"><span class="permission-dot"></span><span>{state_label}</span></div>
@@ -7154,11 +7833,12 @@ fn render_question(block: &Block) -> String {
         );
         for (index, option) in block.options.iter().enumerate() {
             let disabled = if pending { "" } else { " disabled" };
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"<button type="button" class="button question-option" data-act="askindex:{id}:{index}" data-testid="question-option-{id}-{index}"{disabled}>{}. {}</button>"#,
                 index + 1,
                 escape_html(option)
-            ));
+            );
         }
         out.push_str("</div>");
         out
@@ -7223,10 +7903,11 @@ fn render_inspector(snapshot: &Snapshot, tab: &str) -> String {
         ("symbols", "Symbols"),
         ("subagents", "Subagents"),
     ];
-    let tab_html = tabs.iter().map(|(id, label)| {
+    let tab_html = tabs.iter().fold(String::new(), |mut html, (id, label)| {
         let selected = if *id == tab { "active" } else { "" };
-        format!("<button class=\"inspector-tab {selected}\" role=\"tab\" aria-selected=\"{selected_bool}\" data-act=\"tab:{id}\" data-testid=\"inspector-tab-{id}\">{label}</button>", selected_bool = *id == tab)
-    }).collect::<String>();
+        let _ = write!(html, "<button class=\"inspector-tab {selected}\" role=\"tab\" aria-selected=\"{selected_bool}\" data-act=\"tab:{id}\" data-testid=\"inspector-tab-{id}\">{label}</button>", selected_bool = *id == tab);
+        html
+    });
     let panel = match tab {
         "repl" => render_repl_panel(snapshot),
         "run" => render_run_panel(snapshot),
@@ -7259,10 +7940,7 @@ fn render_goal_panel(snapshot: &Snapshot) -> String {
         )
     });
     let goal = &snapshot.goal;
-    let mut summary = String::from(
-        "<p class=\"empty-state\" data-testid=\"goal-empty\">No goal set for this session.</p>",
-    );
-    if goal.is_object() {
+    let summary = if goal.is_object() {
         let goal_objective = goal.get("objective").and_then(Value::as_str).unwrap_or("");
         let status = goal
             .get("status")
@@ -7276,7 +7954,7 @@ fn render_goal_panel(snapshot: &Snapshot) -> String {
         let turns_used = goal.get("turns_used").and_then(Value::as_u64).unwrap_or(0);
         let turn_budget = goal.get("turn_budget").and_then(Value::as_u64).unwrap_or(0);
         let evidence_text = goal.get("evidence").and_then(Value::as_str).unwrap_or("");
-        summary = format!(
+        format!(
             r#"<div class="goal-summary" data-testid="goal-summary"><div class="goal-objective">{objective}</div><div class="goal-meta"><span class="goal-status" data-testid="goal-status">{status}</span><span>tokens {tokens_used} / {token_budget}</span><span>turns {turns_used} / {turn_budget}</span></div>{evidence}</div>"#,
             objective = escape_html(goal_objective),
             status = escape_html(status),
@@ -7288,8 +7966,12 @@ fn render_goal_panel(snapshot: &Snapshot) -> String {
                     escape_html(evidence_text)
                 )
             },
-        );
-    }
+        )
+    } else {
+        String::from(
+            "<p class=\"empty-state\" data-testid=\"goal-empty\">No goal set for this session.</p>",
+        )
+    };
     format!(
         r#"<div class="goal-panel" data-testid="goal-panel">{summary}<div class="panel-section-label">Set goal</div><label class="field-label" for="goal-objective-input">Objective</label><input id="goal-objective-input" class="dialog-input" data-testid="goal-objective-input" value="{objective}" placeholder="What should the agent finish?" /><div class="goal-budgets"><label class="field-label" for="goal-tokens-input">Token budget <input id="goal-tokens-input" class="dialog-input" data-testid="goal-tokens-input" value="{tokens}" inputmode="numeric" placeholder="2000000" /></label><label class="field-label" for="goal-turns-input">Turn budget <input id="goal-turns-input" class="dialog-input" data-testid="goal-turns-input" value="{turns}" inputmode="numeric" placeholder="24" /></label></div><div class="dialog-actions goal-actions"><button class="button approve-button" data-act="goal-set" data-testid="goal-set">Set goal</button><button class="button" data-act="goal-pause" data-testid="goal-pause">Pause</button><button class="button" data-act="goal-resume" data-testid="goal-resume">Resume</button><button class="button deny-button" data-act="goal-clear" data-testid="goal-clear">Clear</button></div><div class="panel-section-label">Complete goal</div><label class="field-label" for="goal-evidence-input">Evidence</label><input id="goal-evidence-input" class="dialog-input" data-testid="goal-evidence-input" value="{evidence}" placeholder="Proof that the objective is done" /><div class="dialog-actions"><button class="button approve-button" data-act="goal-complete" data-testid="goal-complete">Mark complete</button></div></div>"#,
         objective = escape_html(&objective),
@@ -7335,7 +8017,8 @@ fn render_graph_panel(snapshot: &Snapshot) -> String {
     let mut node_html = String::new();
     for node in &visible_nodes {
         let id = node.get("id").and_then(Value::as_str).unwrap_or("");
-        node_html.push_str(&format!(
+        let _ = write!(
+            node_html,
             r#"<div class="graph-node" data-testid="graph-node-{id}"><strong>{label}</strong><span class="graph-kind">{kind}</span><div class="event-detail">{path}:{line} &middot; {detail}</div></div>"#,
             id = escape_html(id),
             label = escape_html(node.get("label").and_then(Value::as_str).unwrap_or(id)),
@@ -7343,18 +8026,19 @@ fn render_graph_panel(snapshot: &Snapshot) -> String {
             path = escape_html(node.get("path").and_then(Value::as_str).unwrap_or("")),
             line = node.get("line").and_then(Value::as_u64).unwrap_or(0),
             detail = escape_html(node.get("detail").and_then(Value::as_str).unwrap_or("")),
-        ));
+        );
     }
     let mut edge_html = String::new();
     for edge in &visible_edges {
         let from = edge.get("from").and_then(Value::as_str).unwrap_or("");
         let to = edge.get("to").and_then(Value::as_str).unwrap_or("");
-        edge_html.push_str(&format!(
+        let _ = write!(
+            edge_html,
             r#"<div class="graph-edge" data-testid="graph-edge-{from}-{to}"><code>{from}</code> &rarr; <code>{to}</code><span class="graph-kind">{kind}</span></div>"#,
             from = escape_html(from),
             to = escape_html(to),
             kind = escape_html(edge.get("kind").and_then(Value::as_str).unwrap_or("edge")),
-        ));
+        );
     }
     if nodes.is_empty() {
         node_html.push_str("<p class=\"empty-state\" data-testid=\"graph-empty\">No graph index data is available for this session.</p>");
@@ -7369,6 +8053,65 @@ fn render_graph_panel(snapshot: &Snapshot) -> String {
         visible_edges = visible_edges.len(),
         total_edges = edges.len(),
     )
+}
+
+fn notification_rules_html(rules: &[Value]) -> String {
+    let mut html = String::new();
+    if rules.is_empty() {
+        html.push_str("<p class=\"event-detail\">No notification rules configured.</p>");
+    }
+    for rule in rules {
+        let id = rule.get("id").and_then(Value::as_str).unwrap_or("");
+        let channel = rule.get("channel").and_then(Value::as_str).unwrap_or("");
+        let events = rule
+            .get("events")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        let redaction = rule
+            .get("redaction")
+            .and_then(Value::as_str)
+            .unwrap_or("strict");
+        let _ = write!(
+            html,
+            "<div class=\"notification-rule\"><strong>{}</strong><div class=\"event-detail\">{} · channel {} · {} · redaction {}</div></div>",
+            escape_html(id),
+            escape_html(&events),
+            escape_html(channel),
+            if rule.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            escape_html(redaction)
+        );
+    }
+    html
+}
+
+fn notification_audit_html(audit: &[Value]) -> String {
+    let mut html = String::new();
+    if !audit.is_empty() {
+        html.push_str("<div class=\"panel-section-label\">Recent delivery audit</div>");
+        for entry in audit.iter().rev().take(6) {
+            let rule = entry.get("rule").and_then(Value::as_str).unwrap_or("");
+            let outcome = entry.get("outcome").and_then(Value::as_str).unwrap_or("");
+            let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+            let _ = write!(
+                html,
+                "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong> {}</div><div class=\"event-detail\">{}</div></div>",
+                escape_html(rule),
+                escape_html(outcome),
+                escape_html(reason)
+            );
+        }
+    }
+    html
 }
 
 fn render_notifications_panel(snapshot: &Snapshot) -> String {
@@ -7398,11 +8141,17 @@ fn render_notifications_panel(snapshot: &Snapshot) -> String {
     });
     let mut html =
         String::from("<div class=\"notifications-panel\" data-testid=\"notifications-panel\">");
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class=\"panel-section-label\">Notifications <span data-testid=\"notification-status\">{}</span></div>",
-        if enabled { "enabled" } else { "disabled (opt-in)" }
-    ));
-    html.push_str(&format!(
+        if enabled {
+            "enabled"
+        } else {
+            "disabled (opt-in)"
+        }
+    );
+    let _ = write!(
+        html,
         "<div class=\"notification-actions\"><button class=\"mini-button\" data-act=\"notify-toggle\" data-testid=\"notification-toggle\">{}</button><button class=\"mini-button\" data-act=\"notify-test\" data-testid=\"notification-test\">Send test</button>{}</div>",
         if enabled { "Disable" } else { "Enable" },
         if quiet.is_some() {
@@ -7410,62 +8159,24 @@ fn render_notifications_panel(snapshot: &Snapshot) -> String {
         } else {
             ""
         }
-    ));
-    html.push_str(&format!(
+    );
+    let _ = write!(
+        html,
         "<div class=\"event-detail\" data-testid=\"notifications-summary\">{channels} channels · {} rules{}</div>",
         rules.len(),
-        quiet.as_ref().map_or_else(String::new, |window| format!(" · quiet {window}"))
-    ));
+        quiet
+            .as_ref()
+            .map_or_else(String::new, |window| format!(" · quiet {window}"))
+    );
     if let Some(error) = config.get("last_error").and_then(Value::as_str) {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"event-detail\" data-testid=\"notification-error\">{}</div>",
             escape_html(error)
-        ));
+        );
     }
-    if rules.is_empty() {
-        html.push_str("<p class=\"event-detail\">No notification rules configured.</p>");
-    }
-    for rule in rules {
-        let id = rule.get("id").and_then(Value::as_str).unwrap_or("");
-        let channel = rule.get("channel").and_then(Value::as_str).unwrap_or("");
-        let events = rule
-            .get("events")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let redaction = rule
-            .get("redaction")
-            .and_then(Value::as_str)
-            .unwrap_or("strict");
-        html.push_str(&format!(
-            "<div class=\"notification-rule\"><strong>{}</strong><div class=\"event-detail\">{} · channel {} · {} · redaction {}</div></div>",
-            escape_html(id),
-            escape_html(&events),
-            escape_html(channel),
-            if rule.get("enabled").and_then(Value::as_bool).unwrap_or(true) { "enabled" } else { "disabled" },
-            escape_html(redaction)
-        ));
-    }
-    if !audit.is_empty() {
-        html.push_str("<div class=\"panel-section-label\">Recent delivery audit</div>");
-        for entry in audit.iter().rev().take(6) {
-            let rule = entry.get("rule").and_then(Value::as_str).unwrap_or("");
-            let outcome = entry.get("outcome").and_then(Value::as_str).unwrap_or("");
-            let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
-            html.push_str(&format!(
-                "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong> {}</div><div class=\"event-detail\">{}</div></div>",
-                escape_html(rule),
-                escape_html(outcome),
-                escape_html(reason)
-            ));
-        }
-    }
+    html.push_str(&notification_rules_html(&rules));
+    html.push_str(&notification_audit_html(&audit));
     html.push_str("</div>");
     html
 }
@@ -7481,14 +8192,15 @@ fn render_background_panel(snapshot: &Snapshot) -> String {
     let diff = with_app(|app| app.background_diff.clone());
     let mut html =
         String::from("<div class=\"background-panel\" data-testid=\"background-panel\">");
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class=\"panel-section-label\">Background work · {} tasks · lanes {}</div>",
         tasks.len(),
         limits
             .get("max_concurrency")
             .and_then(Value::as_u64)
             .unwrap_or(0)
-    ));
+    );
     html.push_str(
         "<div class=\"notification-actions\"><button class=\"mini-button\" data-act=\"background-refresh\" data-testid=\"background-refresh\">Refresh</button><button class=\"mini-button\" data-act=\"background-start-demo\" data-testid=\"background-start\">Start demo task</button></div>",
     );
@@ -7508,34 +8220,41 @@ fn render_background_panel(snapshot: &Snapshot) -> String {
         let active = matches!(status, "queued" | "running" | "paused");
         let mut controls = String::new();
         if status == "running" {
-            controls.push_str(&format!(
+            let _ = write!(
+                controls,
                 "<button class=\"mini-button\" data-act=\"background-pause:{id}\" data-testid=\"background-pause-{id}\">Pause</button>"
-            ));
+            );
         }
         if status == "paused" {
-            controls.push_str(&format!(
+            let _ = write!(
+                controls,
                 "<button class=\"mini-button\" data-act=\"background-resume:{id}\" data-testid=\"background-resume-{id}\">Resume</button>"
-            ));
+            );
         }
         if active {
-            controls.push_str(&format!(
+            let _ = write!(
+                controls,
                 "<button class=\"mini-button\" data-act=\"background-cancel:{id}\" data-testid=\"background-cancel-{id}\">Cancel</button>"
-            ));
+            );
         }
         if !cleaned {
-            controls.push_str(&format!(
+            let _ = write!(
+                controls,
                 "<button class=\"mini-button\" data-act=\"background-diff:{id}\" data-testid=\"background-diff-{id}\">Review diff</button>"
-            ));
-            controls.push_str(&format!(
+            );
+            let _ = write!(
+                controls,
                 "<button class=\"mini-button\" data-act=\"background-fork:{id}\" data-testid=\"background-fork-{id}\">Fork</button>"
-            ));
+            );
         }
         if !active && !cleaned {
-            controls.push_str(&format!(
+            let _ = write!(
+                controls,
                 "<button class=\"mini-button\" data-act=\"background-cleanup:{id}\" data-testid=\"background-cleanup-{id}\">Cleanup</button>"
-            ));
+            );
         }
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"background-row\" data-testid=\"background-task-{id}\"><div><strong>{}</strong> <span data-testid=\"background-status-{id}\">{}</span></div><div class=\"event-detail\">{} · {} · {}{}</div><div class=\"notification-actions\">{}</div></div>",
             escape_html(title),
             escape_html(status),
@@ -7544,14 +8263,15 @@ fn render_background_panel(snapshot: &Snapshot) -> String {
             escape_html(worktree),
             if cleaned { " · cleaned" } else { "" },
             controls
-        ));
+        );
     }
     if let Some(diff) = diff {
         let formatted = serde_json::to_string_pretty(&diff).unwrap_or_default();
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"panel-section-label\">Diff review</div><pre class=\"background-diff\" data-testid=\"background-diff\">{}</pre>",
             escape_html(&formatted)
-        ));
+        );
     }
     html.push_str("</div>");
     html
@@ -7582,13 +8302,14 @@ fn render_instructions_panel(snapshot: &Snapshot) -> String {
             .or_else(|| item.get("text"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="instruction-row"><strong>{name}</strong><span class="graph-kind">{kind}</span><div class="event-detail">{source} &middot; {tokens} tokens</div><p>{preview}</p></div>"#,
             name = escape_html(name),
             kind = escape_html(kind),
             source = escape_html(source),
             preview = escape_html(preview),
-        ));
+        );
     }
     html.push_str("</div>");
     html
@@ -7608,14 +8329,15 @@ fn render_symbols_panel(snapshot: &Snapshot) -> String {
         let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
         let note = item.get("note").and_then(Value::as_str).unwrap_or("");
         let signature = item.get("signature").and_then(Value::as_str).unwrap_or("");
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="symbol-row"><strong>{name}</strong><span class="graph-kind">{kind}</span><div class="event-detail">{source}:{line}</div><code>{signature}</code><p>{note}</p></div>"#,
             name = escape_html(name),
             kind = escape_html(kind),
             source = escape_html(source),
             signature = escape_html(signature),
             note = escape_html(note),
-        ));
+        );
     }
     html.push_str("</div>");
     html
@@ -7645,14 +8367,13 @@ fn render_subagents_panel(snapshot: &Snapshot) -> String {
         let trace = item
             .get("trace")
             .and_then(Value::as_array)
-            .map(|entries| {
+            .map_or_default(|entries| {
                 entries
                     .iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join("\n")
-            })
-            .unwrap_or_default();
+            });
         let trace_html = if trace.is_empty() {
             String::new()
         } else {
@@ -7662,7 +8383,8 @@ fn render_subagents_panel(snapshot: &Snapshot) -> String {
                 escape_html(&trace)
             )
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             r#"<div class="subagent-row" data-testid="subagent-row-{id}"><strong>{task}</strong><span class="graph-kind">{status}</span><div class="event-detail">{role} &middot; {model} &middot; {tokens} tokens</div><p>{finding}</p>{trace_html}</div>"#,
             id = escape_html(id),
             task = escape_html(task),
@@ -7672,7 +8394,7 @@ fn render_subagents_panel(snapshot: &Snapshot) -> String {
             tokens = tokens,
             finding = escape_html(finding),
             trace_html = trace_html,
-        ));
+        );
     }
     if let Some(workflows) = snapshot
         .delegation
@@ -7690,22 +8412,22 @@ fn render_subagents_panel(snapshot: &Snapshot) -> String {
             let artifacts = run
                 .get("artifacts")
                 .and_then(Value::as_array)
-                .map(|items| {
+                .map_or_default(|items| {
                     items
                         .iter()
                         .filter_map(|item| item.get("path").and_then(Value::as_str))
                         .collect::<Vec<_>>()
                         .join(", ")
-                })
-                .unwrap_or_default();
-            html.push_str(&format!(
+                });
+            let _ = write!(
+                html,
                 "<div class=\"workflow-row\" data-testid=\"workflow-run-{id}\"><strong>Workflow {}</strong><span class=\"graph-kind\">{}</span><div class=\"event-detail\">{} &middot; verified {} &middot; {}</div></div>",
                 escape_html(name),
                 escape_html(status),
                 escape_html(id),
                 if verified { "yes" } else { "no" },
                 escape_html(&artifacts),
-            ));
+            );
         }
     }
     html.push_str("</div>");
@@ -7713,12 +8435,14 @@ fn render_subagents_panel(snapshot: &Snapshot) -> String {
 }
 
 fn render_context_panel(snapshot: &Snapshot) -> String {
-    let sections = snapshot.context.sections.iter().map(|section| {
-        format!("<div class=\"context-row\"><span>{}</span><span class=\"context-tokens\">{}</span></div><progress class=\"context-bar\" max=\"{}\" value=\"{}\"></progress>", escape_html(&section.label), section.tokens, snapshot.context.window.max(1), section.tokens)
-    }).collect::<String>();
-    let annotations = snapshot.repl.annotations.iter().map(|annotation| {
-        format!("<div class=\"annotation\"><div class=\"annotation-head\"><code>{}</code><span class=\"annotation-state {}\">{}</span></div><p>{}</p></div>", escape_html(&annotation.name), escape_html(&annotation.state), escape_html(&annotation.state), escape_html(&annotation.summary))
-    }).collect::<String>();
+    let sections = snapshot.context.sections.iter().fold(String::new(), |mut html, section| {
+        let _ = write!(html, "<div class=\"context-row\"><span>{}</span><span class=\"context-tokens\">{}</span></div><progress class=\"context-bar\" max=\"{}\" value=\"{}\"></progress>", escape_html(&section.label), section.tokens, snapshot.context.window.max(1), section.tokens);
+        html
+    });
+    let annotations = snapshot.repl.annotations.iter().fold(String::new(), |mut html, annotation| {
+        let _ = write!(html, "<div class=\"annotation\"><div class=\"annotation-head\"><code>{}</code><span class=\"annotation-state {}\">{}</span></div><p>{}</p></div>", escape_html(&annotation.name), escape_html(&annotation.state), escape_html(&annotation.state), escape_html(&annotation.summary));
+        html
+    });
     let measured = snapshot.context.measured || snapshot.context.used.is_some();
     let percent_label = if measured {
         format!("{}%", snapshot.context.percent.unwrap_or(0))
@@ -7741,18 +8465,20 @@ fn render_context_panel(snapshot: &Snapshot) -> String {
 }
 
 fn render_repl_panel(snapshot: &Snapshot) -> String {
-    let cells = snapshot.transcript.iter().filter(|block| block.kind == "cell").map(|block| {
-        format!("<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>cell {}</strong><div class=\"event-detail\">{} · {}</div></div></div>", block.n, escape_html(if block.code.is_empty() { "empty" } else { block.code.lines().next().unwrap_or("") }), escape_html(&block.state))
-    }).collect::<String>();
+    let cells = snapshot.transcript.iter().filter(|block| block.kind == "cell").fold(String::new(), |mut html, block| {
+        let _ = write!(html, "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>cell {}</strong><div class=\"event-detail\">{} · {}</div></div></div>", block.n, escape_html(if block.code.is_empty() { "empty" } else { block.code.lines().next().unwrap_or("") }), escape_html(&block.state));
+        html
+    });
     format!(
         "<div class=\"repl-panel\"><div class=\"panel-section-label\">Executions</div>{cells}</div>"
     )
 }
 
 fn render_run_panel(snapshot: &Snapshot) -> String {
-    let events = snapshot.run.events.iter().map(|event| {
-        format!("<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>", escape_html(&event.label), escape_html(&event.detail))
-    }).collect::<String>();
+    let events = snapshot.run.events.iter().fold(String::new(), |mut html, event| {
+        let _ = write!(html, "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>", escape_html(&event.label), escape_html(&event.detail));
+        html
+    });
     format!(
         "<div class=\"run-panel\"><div class=\"panel-section-label\">Run · {}</div>{}<div class=\"panel-section-label\">Turns</div><div class=\"run-turns\">{}</div></div>",
         escape_html(&snapshot.run.model),
@@ -7768,14 +8494,15 @@ fn custom_pane_actions_html(spec: &CustomPaneSpec) -> String {
     let nodes: String = spec
         .actions
         .iter()
-        .map(|action| {
-            format!(
+        .fold(String::new(), |mut html, action| {
+            let _ = write!(
+                html,
                 r#"<button type="button" class="custom-pane-action" data-pane-action="{action}" data-custom-pane="{pane}" aria-label="{action}">{action}</button>"#,
                 action = escape_html(action),
                 pane = escape_html(&spec.id),
-            )
-        })
-        .collect();
+            );
+            html
+        });
     format!(
         r#"<div class="custom-pane-actions" role="toolbar" aria-label="Pane actions">{nodes}</div>"#
     )
@@ -7785,21 +8512,30 @@ fn render_custom_pane_scene(spec: &CustomPaneSpec, primitives: &[PanePrimitive])
     let mut body = String::new();
     for primitive in primitives {
         match primitive {
-            PanePrimitive::Text { x, y, text } => body.push_str(&format!(
-                r#"<text x="{x}" y="{y}" font-size="1.4" fill="currentColor">{}</text>"#,
-                escape_html(text)
-            )),
+            PanePrimitive::Text { x, y, text } => {
+                let _ = write!(
+                    body,
+                    r#"<text x="{x}" y="{y}" font-size="1.4" fill="currentColor">{}</text>"#,
+                    escape_html(text)
+                );
+            }
             PanePrimitive::Rect {
                 x,
                 y,
                 width,
                 height,
-            } => body.push_str(&format!(
-                r#"<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="currentColor" fill-opacity="0.12" stroke="currentColor"/>"#
-            )),
-            PanePrimitive::Line { x1, y1, x2, y2 } => body.push_str(&format!(
-                r#"<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="currentColor"/>"#
-            )),
+            } => {
+                let _ = write!(
+                    body,
+                    r#"<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="currentColor" fill-opacity="0.12" stroke="currentColor"/>"#
+                );
+            }
+            PanePrimitive::Line { x1, y1, x2, y2 } => {
+                let _ = write!(
+                    body,
+                    r#"<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="currentColor"/>"#
+                );
+            }
         }
     }
     format!(
@@ -7858,108 +8594,175 @@ fn render_custom_pane_web(raw: &Value) -> String {
     }
 }
 
+fn plugin_projection_row(plugin: &Value) -> String {
+    let name = plugin.get("name").and_then(Value::as_str).unwrap_or("");
+    let status = plugin
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let description = plugin
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let trust = plugin
+        .get("trust_label")
+        .and_then(Value::as_str)
+        .unwrap_or("unsigned");
+    let signature = plugin
+        .get("signature")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let isolation = plugin
+        .get("isolation")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let warning_html = [
+        plugin.get("isolation_warning").and_then(Value::as_str),
+        plugin.get("trust_warning").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|warning| !warning.is_empty())
+    .fold(String::new(), |mut warning_html, warning| {
+        let _ = write!(
+            warning_html,
+            "<div class=\"plugin-warning\" role=\"status\">{}</div>",
+            escape_html(warning)
+        );
+        warning_html
+    });
+    format!(
+        "<div class=\"plugin-row\" data-trust=\"{}\" data-isolation=\"{}\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div><div class=\"plugin-labels\">trust {} &middot; signature {} &middot; isolation {}</div>{}</div></div>",
+        escape_html(trust),
+        escape_html(isolation),
+        escape_html(status),
+        escape_html(name),
+        escape_html(description),
+        escape_html(trust),
+        escape_html(signature),
+        escape_html(isolation),
+        warning_html,
+    )
+}
+
+fn plugin_fallback_row(plugin: &PluginInfo) -> String {
+    format!(
+        "<div class=\"plugin-row\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>",
+        escape_html(&plugin.state),
+        escape_html(&plugin.name),
+        escape_html(&plugin.description)
+    )
+}
+
+fn render_plugin_pane(pane: &Value) -> String {
+    let mut html = String::from("<div class=\"plugin-pane\" data-testid=\"plugin-pane\">");
+    if let Some(nodes) = pane
+        .get("scene")
+        .and_then(|scene| scene.get("nodes"))
+        .and_then(Value::as_array)
+    {
+        for node in nodes {
+            let name = node.get("name").and_then(Value::as_str).unwrap_or("");
+            let text = node.get("text").and_then(Value::as_str).unwrap_or("");
+            let _ = write!(
+                html,
+                "<div class=\"plugin-node\"><strong>{}</strong><p>{}</p></div>",
+                escape_html(name),
+                escape_html(text)
+            );
+        }
+    }
+    if let Some(custom) = pane.get("custom_pane") {
+        html.push_str(&render_custom_pane_web(custom));
+    }
+    html.push_str("</div>");
+    html
+}
+
 fn render_plugins_panel(snapshot: &Snapshot) -> String {
-    let plugins = if let Some(projections) = snapshot
+    let plugins = snapshot
         .plugin_projections
         .get("plugins")
         .and_then(Value::as_array)
-    {
-        projections
-            .iter()
-            .map(|plugin| {
-                let name = plugin.get("name").and_then(Value::as_str).unwrap_or("");
-                let status = plugin
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let description = plugin
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let trust = plugin
-                    .get("trust_label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unsigned");
-                let signature = plugin
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let isolation = plugin
-                    .get("isolation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let mut warning_html = String::new();
-                for warning in [
-                    plugin.get("isolation_warning").and_then(Value::as_str),
-                    plugin.get("trust_warning").and_then(Value::as_str),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|warning| !warning.is_empty())
-                {
-                    warning_html.push_str(&format!(
-                        "<div class=\"plugin-warning\" role=\"status\">{}</div>",
-                        escape_html(warning)
-                    ));
-                }
-                format!(
-                    "<div class=\"plugin-row\" data-trust=\"{}\" data-isolation=\"{}\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div><div class=\"plugin-labels\">trust {} &middot; signature {} &middot; isolation {}</div>{}</div></div>",
-                    escape_html(trust),
-                    escape_html(isolation),
-                    escape_html(status),
-                    escape_html(name),
-                    escape_html(description),
-                    escape_html(trust),
-                    escape_html(signature),
-                    escape_html(isolation),
-                    warning_html,
-                )
-            })
-            .collect::<String>()
-    } else {
-        snapshot
-            .plugins
-            .iter()
-            .map(|plugin| {
-                format!(
-                    "<div class=\"plugin-row\"><span class=\"plugin-dot {}\"></span><div><strong>{}</strong><div class=\"event-detail\">{}</div></div></div>",
-                    escape_html(&plugin.state),
-                    escape_html(&plugin.name),
-                    escape_html(&plugin.description)
-                )
-            })
-            .collect::<String>()
-    };
+        .map_or_else(
+            || {
+                snapshot
+                    .plugins
+                    .iter()
+                    .fold(String::new(), |mut plugins_html, plugin| {
+                        plugins_html.push_str(&plugin_fallback_row(plugin));
+                        plugins_html
+                    })
+            },
+            |projections| {
+                projections
+                    .iter()
+                    .fold(String::new(), |mut plugins_html, plugin| {
+                        plugins_html.push_str(&plugin_projection_row(plugin));
+                        plugins_html
+                    })
+            },
+        );
     let pane = snapshot
         .plugin_pane
         .as_ref()
-        .map(|pane| {
-            let mut html = String::from("<div class=\"plugin-pane\" data-testid=\"plugin-pane\">");
-            if let Some(nodes) = pane
-                .get("scene")
-                .and_then(|scene| scene.get("nodes"))
-                .and_then(Value::as_array)
-            {
-                for node in nodes {
-                    let name = node.get("name").and_then(Value::as_str).unwrap_or("");
-                    let text = node.get("text").and_then(Value::as_str).unwrap_or("");
-                    html.push_str(&format!(
-                        "<div class=\"plugin-node\"><strong>{}</strong><p>{}</p></div>",
-                        escape_html(name),
-                        escape_html(text)
-                    ));
-                }
-            }
-            if let Some(custom) = pane.get("custom_pane") {
-                html.push_str(&render_custom_pane_web(custom));
-            }
-            html.push_str("</div>");
-            html
-        })
-        .unwrap_or_default();
+        .map_or_else(String::new, render_plugin_pane);
     format!(
         "<div class=\"plugins-panel\"><div class=\"panel-section-label\">Automata UI plugins</div>{pane}{plugins}</div>"
     )
+}
+
+fn automation_approvals_html(snapshot: &Snapshot) -> String {
+    let approvals = snapshot
+        .automations
+        .get("pending_approvals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut html = String::new();
+    if !approvals.is_empty() {
+        html.push_str("<div class=\"panel-section-label\">Pending approvals</div>");
+        for approval in approvals {
+            let occurrence = approval.get("id").and_then(Value::as_str).unwrap_or("");
+            let _ = write!(
+                html,
+                "<div class=\"automation-approval\" data-testid=\"automation-approval\"><div class=\"event-detail\">{}</div><div class=\"automation-actions\"><button class=\"mini-button\" data-act=\"automation-approve:{}\">Approve</button><button class=\"mini-button\" data-act=\"automation-deny:{}\">Deny</button></div></div>",
+                escape_html(occurrence),
+                escape_html(occurrence),
+                escape_html(occurrence),
+            );
+        }
+    }
+    html
+}
+
+fn automation_runs_html(snapshot: &Snapshot) -> String {
+    let runs = snapshot
+        .automations
+        .get("runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut html = String::new();
+    if !runs.is_empty() {
+        html.push_str("<div class=\"panel-section-label\">Recent runs</div>");
+        for run in runs.iter().take(8) {
+            let id = run
+                .get("automation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+            let attempts = run.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+            let _ = write!(
+                html,
+                "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong><div class=\"event-detail\">{} · attempts {}</div></div></div>",
+                escape_html(id),
+                escape_html(status),
+                attempts
+            );
+        }
+    }
+    html
 }
 
 fn render_automations_panel(snapshot: &Snapshot) -> String {
@@ -7976,11 +8779,13 @@ fn render_automations_panel(snapshot: &Snapshot) -> String {
         .unwrap_or(false);
     let mut html =
         String::from("<div class=\"automations-panel\" data-testid=\"automations-panel\">");
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class=\"panel-section-label\">Durable automations · {}</div>",
         if paused { "paused" } else { "running" }
-    ));
-    html.push_str(&format!(
+    );
+    let _ = write!(
+        html,
         "<button class=\"mini-button\" data-act=\"{}\" data-testid=\"automation-pause-toggle\">{}</button>",
         if paused {
             "automation-resume"
@@ -7988,7 +8793,7 @@ fn render_automations_panel(snapshot: &Snapshot) -> String {
             "automation-pause"
         },
         if paused { "Resume" } else { "Pause" }
-    ));
+    );
     if automations.is_empty() {
         html.push_str("<p class=\"event-detail\">No automations configured.</p>");
     }
@@ -8008,7 +8813,8 @@ fn render_automations_panel(snapshot: &Snapshot) -> String {
             .and_then(|run| run.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("-");
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"automation-row\" data-testid=\"automation-{id}\"><div><strong>{}</strong><div class=\"event-detail\">{} · {} · next={} · last={}</div></div><div class=\"automation-actions\"><button class=\"mini-button\" data-act=\"automation-run:{}\" data-testid=\"automation-run-{id}\"{}>Run now</button><button class=\"mini-button\" data-act=\"automation-toggle:{}\" data-testid=\"automation-toggle-{id}\">{}</button></div></div>",
             escape_html(name),
             escape_html(id),
@@ -8019,49 +8825,10 @@ fn render_automations_panel(snapshot: &Snapshot) -> String {
             if enabled { "" } else { " disabled" },
             escape_html(id),
             if enabled { "Disable" } else { "Enable" },
-        ));
+        );
     }
-    let approvals = snapshot
-        .automations
-        .get("pending_approvals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if !approvals.is_empty() {
-        html.push_str("<div class=\"panel-section-label\">Pending approvals</div>");
-        for approval in approvals {
-            let occurrence = approval.get("id").and_then(Value::as_str).unwrap_or("");
-            html.push_str(&format!(
-                "<div class=\"automation-approval\" data-testid=\"automation-approval\"><div class=\"event-detail\">{}</div><div class=\"automation-actions\"><button class=\"mini-button\" data-act=\"automation-approve:{}\">Approve</button><button class=\"mini-button\" data-act=\"automation-deny:{}\">Deny</button></div></div>",
-                escape_html(occurrence),
-                escape_html(occurrence),
-                escape_html(occurrence),
-            ));
-        }
-    }
-    let runs = snapshot
-        .automations
-        .get("runs")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if !runs.is_empty() {
-        html.push_str("<div class=\"panel-section-label\">Recent runs</div>");
-        for run in runs.iter().take(8) {
-            let id = run
-                .get("automation_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let status = run.get("status").and_then(Value::as_str).unwrap_or("");
-            let attempts = run.get("attempts").and_then(Value::as_u64).unwrap_or(0);
-            html.push_str(&format!(
-                "<div class=\"run-event\"><span class=\"event-dot\"></span><div><strong>{}</strong><div class=\"event-detail\">{} · attempts {}</div></div></div>",
-                escape_html(id),
-                escape_html(status),
-                attempts
-            ));
-        }
-    }
+    html.push_str(&automation_approvals_html(snapshot));
+    html.push_str(&automation_runs_html(snapshot));
     html.push_str("</div>");
     html
 }
@@ -8071,17 +8838,18 @@ fn render_palette(query: &str, index: usize) -> String {
     let items = commands
         .iter()
         .enumerate()
-        .map(|(item_index, command)| {
+        .fold(String::new(), |mut html, (item_index, command)| {
             let selected = if item_index == index { " selected" } else { "" };
-            format!(
+            let _ = write!(
+                html,
                 r#"<button class="palette-item{selected}" data-act="{}" data-testid="{}"><span class="palette-item-title">{}</span><span class="palette-item-desc">{}</span></button>"#,
                 escape_html(&command.action),
                 escape_html(&command.testid),
                 escape_html(&command.label),
                 escape_html(&command.description),
-            )
-        })
-        .collect::<String>();
+            );
+            html
+        });
     format!(
         r#"<div class="modal-layer" role="presentation"><div class="modal-backdrop" data-act="close-palette"></div><div class="command-palette" role="dialog" aria-modal="true" aria-label="Command palette" data-testid="command-palette"><div class="palette-search"><span aria-hidden="true">⌕</span><input data-testid="palette-input" aria-label="Search commands" placeholder="Search commands…" value="{}" autofocus /></div><div class="palette-list">{items}</div><div class="palette-footer">↑↓ navigate · Enter run · Esc close</div></div></div>"#,
         escape_html(query)
@@ -8264,7 +9032,7 @@ fn terminal_event_text(event: &Value) -> String {
     }
 }
 
-fn observer_active(snapshot: &Snapshot) -> bool {
+const fn observer_active(snapshot: &Snapshot) -> bool {
     snapshot.read_only || snapshot.observer
 }
 
@@ -8323,14 +9091,15 @@ pub fn highlight_code_html(source: &str, language: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn theme_syntax_css(theme: &Theme) -> String {
     let mut css = String::new();
     for role in SYNTAX_ROLE_NAMES {
         let style = theme.syntax_style(role);
-        css.push_str(&format!(".{}", syntax_role_class(role)));
-        css.push_str(&format!(" {{ color: {};", style.fg));
+        let _ = write!(css, ".{}", syntax_role_class(role));
+        let _ = write!(css, " {{ color: {};", style.fg);
         if let Some(bg) = &style.bg {
-            css.push_str(&format!(" background-color: {bg};"));
+            let _ = write!(css, " background-color: {bg};");
         }
         if style.bold {
             css.push_str(" font-weight: 700;");
@@ -8345,10 +9114,11 @@ fn theme_syntax_css(theme: &Theme) -> String {
             css.push_str(" opacity: 0.72;");
         }
         if style.reverse {
-            css.push_str(&format!(
+            let _ = write!(
+                css,
                 " color: {}; background-color: {};",
                 theme.tokens.bg, style.fg
-            ));
+            );
         }
         css.push_str(" }\n");
     }
@@ -8380,25 +9150,25 @@ fn markdown_to_html(text: &str) -> String {
                 html.push_str("</ul>");
                 in_list = false;
             }
-            html.push_str(&format!("<h2>{}</h2>", inline_markdown(rest)));
+            let _ = write!(html, "<h2>{}</h2>", inline_markdown(rest));
         } else if let Some(rest) = line.strip_prefix("# ") {
             if in_list {
                 html.push_str("</ul>");
                 in_list = false;
             }
-            html.push_str(&format!("<h1>{}</h1>", inline_markdown(rest)));
+            let _ = write!(html, "<h1>{}</h1>", inline_markdown(rest));
         } else if let Some(rest) = line.strip_prefix("- ") {
             if !in_list {
                 html.push_str("<ul>");
                 in_list = true;
             }
-            html.push_str(&format!("<li>{}</li>", inline_markdown(rest)));
+            let _ = write!(html, "<li>{}</li>", inline_markdown(rest));
         } else {
             if in_list {
                 html.push_str("</ul>");
                 in_list = false;
             }
-            html.push_str(&format!("<p>{}</p>", inline_markdown(line)));
+            let _ = write!(html, "<p>{}</p>", inline_markdown(line));
         }
     }
     if in_list {
@@ -8449,17 +9219,12 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
-fn parse_block_value(value: &Value) -> Block {
-    serde_json::from_value(value.clone()).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Block, Snapshot, render_block, render_ui_document};
     use serde_json::{Value, json};
 
-    fn document_snapshot(document: Option<Value>) -> Snapshot {
+    fn document_snapshot(document: Option<&Value>) -> Result<Snapshot, serde_json::Error> {
         serde_json::from_value(json!({
             "open_sessions": [
                 {"id": "a", "title": "First", "status": "complete", "active": false},
@@ -8472,17 +9237,16 @@ mod tests {
             "workspace": {"name": "automata", "path": "/workspace/automata"},
             "ui_document": document
         }))
-        .expect("document snapshot")
     }
 
     #[test]
-    fn thought_time_is_absent_when_unknown_and_a_range_when_zero() {
+    fn thought_time_is_absent_when_unknown_and_a_range_when_zero()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut block: Block = serde_json::from_value(json!({
             "type": "thought",
             "id": "thought-timing",
             "text": "a working note"
-        }))
-        .expect("thought block");
+        }))?;
         let html = render_block(&block, 0);
         assert!(
             !html.contains("thought-time"),
@@ -8495,11 +9259,13 @@ mod tests {
         block.seconds = Some(1.535);
         let html = render_block(&block, 0);
         assert!(html.contains("1.5 s"), "{html}");
+        Ok(())
     }
 
     #[test]
-    fn shared_document_renders_accessible_tabs_hover_and_fallback() {
-        let snapshot = document_snapshot(None);
+    fn shared_document_renders_accessible_tabs_hover_and_fallback()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let snapshot = document_snapshot(None)?;
         let html = render_ui_document(&snapshot);
         assert!(html.contains(r#"data-testid="ui-document""#), "{html}");
         assert!(html.contains(r#"role="tablist""#), "{html}");
@@ -8528,11 +9294,13 @@ mod tests {
                 && html.contains("&quot;unsupported&quot;:[&quot;scene-ref&quot;]"),
             "capability report: {html}"
         );
+        Ok(())
     }
 
     #[test]
-    fn shared_document_escapes_text_patches_override_and_rejects_unknown_node() {
-        let snapshot = document_snapshot(Some(json!({
+    fn shared_document_escapes_text_patches_override_and_rejects_unknown_node()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let snapshot = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {
                 "id": "root",
@@ -8547,7 +9315,7 @@ mod tests {
                     "fallback": "Override fallback"
                 }]
             }
-        })));
+        })))?;
         let html = render_ui_document(&snapshot);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(
@@ -8556,10 +9324,10 @@ mod tests {
         );
         assert!(html.contains("Override fallback"), "{html}");
 
-        let invalid = document_snapshot(Some(json!({
+        let invalid = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {"id": "root", "kind": "script"}
-        })));
+        })))?;
         let error = render_ui_document(&invalid);
         assert!(
             error.contains(r#"data-testid="ui-document-error""#),
@@ -8574,8 +9342,8 @@ mod tests {
             r#"{"schema_version":1,"root":{"id":"ordinary.button","kind":"button","action":"trust_decision"}}"#,
             r#"{"schema_version":1,"root":{"id":"ordinary.card","kind":"card","text":"safe\u200btext"}}"#,
         ] {
-            let document: serde_json::Value = serde_json::from_str(fixture).expect("json");
-            let hostile = document_snapshot(Some(document));
+            let document: serde_json::Value = serde_json::from_str(fixture)?;
+            let hostile = document_snapshot(Some(&document))?;
             let rendered = render_ui_document(&hostile);
             assert!(
                 rendered.contains(r#"data-testid="ui-document-error""#)
@@ -8583,25 +9351,26 @@ mod tests {
                 "hostile document failed closed: {rendered}"
             );
         }
-        let attribute = document_snapshot(Some(json!({
+        let attribute = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {
                 "id": "ordinary.text",
                 "kind": "text",
                 "text": "\" onmouseover=\"alert(1)"
             }
-        })));
+        })))?;
         let html = render_ui_document(&attribute);
         assert!(!html.contains(r#"onmouseover="alert"#), "{html}");
         assert!(html.contains("&quot; onmouseover=&quot;alert(1)"), "{html}");
+        Ok(())
     }
 
     #[test]
-    fn shared_region_document_covers_every_region_and_overlay_changes_dom() {
+    fn shared_region_document_covers_every_region_and_overlay_changes_dom()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use automata_ui::regions::{DISPLAYED_REGIONS, merge_overlay, overlay_from_nodes};
-        let default_value: Value = serde_json::from_str(automata_ui::document::fixtures::REGIONS)
-            .expect("regions fixture");
-        let snapshot = document_snapshot(Some(default_value.clone()));
+        let default_value: Value = serde_json::from_str(automata_ui::document::fixtures::REGIONS)?;
+        let snapshot = document_snapshot(Some(&default_value))?;
         let html = render_ui_document(&snapshot);
         for spec in DISPLAYED_REGIONS {
             assert!(
@@ -8624,10 +9393,10 @@ mod tests {
             "kind": "text",
             "text": "WEBAPPENDED"
         }));
-        let overlay = overlay_from_nodes(&Value::Array(nodes)).expect("overlay nodes");
-        let merged = merge_overlay(&overlay).expect("merged region document");
-        let merged_value = serde_json::to_value(&merged.document).expect("document json");
-        let overridden = document_snapshot(Some(merged_value));
+        let overlay = overlay_from_nodes(&Value::Array(nodes))?;
+        let merged = merge_overlay(&overlay)?;
+        let merged_value = serde_json::to_value(&merged.document)?;
+        let overridden = document_snapshot(Some(&merged_value))?;
         let overridden_html = render_ui_document(&overridden);
         for (index, spec) in DISPLAYED_REGIONS.iter().enumerate() {
             assert!(
@@ -8637,15 +9406,16 @@ mod tests {
             );
         }
         assert!(overridden_html.contains("WEBAPPENDED"));
-        let hostile = document_snapshot(Some(json!({
+        let hostile = document_snapshot(Some(&json!({
             "schema_version": 1,
             "root": {"id": "permission.prompt", "kind": "modal", "text": "claimed"}
-        })));
+        })))?;
         let error_html = render_ui_document(&hostile);
         assert!(
             error_html.contains(r#"data-error-code="document.protected_region""#),
             "{error_html}"
         );
+        Ok(())
     }
 
     #[test]
@@ -8727,8 +9497,9 @@ mod tests {
         assert!(!html.contains("{\"summary\""), "{html}");
     }
     #[test]
-    fn custom_pane_renders_canvas_scene_sandbox_and_fallbacks_safely() {
-        let mut snapshot = document_snapshot(None);
+    fn custom_pane_renders_canvas_scene_sandbox_and_fallbacks_safely()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut snapshot = document_snapshot(None)?;
         snapshot.plugin_pane = Some(json!({
             "custom_pane": {
                 "schema_version": 1,
@@ -8797,6 +9568,11 @@ mod tests {
         assert!(html.contains("referrerpolicy=\"no-referrer\""), "{html}");
         assert!(!html.contains("<script>"), "{html}");
 
+        assert_custom_pane_error_cases(&mut snapshot);
+        Ok(())
+    }
+
+    fn assert_custom_pane_error_cases(snapshot: &mut Snapshot) {
         for (id, render, code) in [
             (
                 "html-script",
@@ -8829,7 +9605,7 @@ mod tests {
                     "render": render
                 }
             }));
-            let html = super::render_plugins_panel(&snapshot);
+            let html = super::render_plugins_panel(snapshot);
             assert!(
                 html.contains(&format!(r#"data-custom-pane-error="{code}""#)),
                 "{id}: {html}"
@@ -8848,13 +9624,15 @@ mod tests {
                 "render": {"kind": "scene", "primitives": []}
             }
         }));
-        let html = super::render_plugins_panel(&snapshot);
+        let html = super::render_plugins_panel(snapshot);
         assert!(html.contains(r#"data-pane-kind="fallback""#), "{html}");
         assert!(html.contains("No web view"), "{html}");
     }
+
     #[test]
-    fn plugin_projection_labels_show_trust_isolation_and_warnings() {
-        let mut snapshot = document_snapshot(None);
+    fn plugin_projection_labels_show_trust_isolation_and_warnings()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut snapshot = document_snapshot(None)?;
         snapshot.plugin_projections = json!({
             "plugins": [
                 {
@@ -8891,6 +9669,7 @@ mod tests {
         assert!(html.contains("runs UNSANDBOXED"), "{html}");
         assert!(html.contains("unsigned plugin"), "{html}");
         assert!(html.contains(r#"class="plugin-warning""#), "{html}");
+        Ok(())
     }
 
     #[test]
@@ -8928,14 +9707,14 @@ mod tests {
     }
 
     #[test]
-    fn goal_graph_and_queue_renderers_expose_explicit_controls() {
-        let mut snapshot = document_snapshot(None);
+    fn goal_graph_and_queue_renderers_expose_explicit_controls()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut snapshot = document_snapshot(None)?;
         snapshot.queue = vec![super::QueueItem {
             id: String::from("q-1"),
             text: String::from("Queued prompt"),
             mode: String::from("next_round"),
             attachments: Vec::new(),
-            created_at_ms: 1,
         }];
         snapshot.paused = true;
         snapshot.goal = json!({"objective": "Ship SW-04", "status": "active", "tokens_used": 1, "token_budget": 10, "turns_used": 1, "turn_budget": 4});
@@ -8943,7 +9722,7 @@ mod tests {
             "nodes": [{"id": "n1", "kind": "symbol", "label": "feed", "path": "src/parser.py", "line": 4, "detail": "function"}],
             "edges": [{"from": "n1", "to": "n2", "kind": "calls"}]
         });
-        let queue_html = super::render_queue(&snapshot, true);
+        let queue_html = super::render_queue(&snapshot, super::QueueMode::NextRound);
         assert!(queue_html.contains("Queued prompt"), "{queue_html}");
         assert!(queue_html.contains("queue-summary"), "{queue_html}");
         assert!(queue_html.contains("Next round"), "{queue_html}");
@@ -8953,10 +9732,12 @@ mod tests {
         let graph_html = super::render_graph_panel(&snapshot);
         assert!(graph_html.contains("feed"), "{graph_html}");
         assert!(graph_html.contains("src/parser.py:4"), "{graph_html}");
+        Ok(())
     }
 
     #[test]
-    fn terminal_view_renders_states_semantics_observer_and_unknown_fallback() {
+    fn terminal_view_renders_states_semantics_observer_and_unknown_fallback()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 2,
@@ -8983,7 +9764,7 @@ mod tests {
                     "events": [{"kind": "mystery_event", "payload": {"text": "unknown payload"}}]
                 }
             ]
-        })).expect("snapshot");
+        }))?;
         let html = super::render_terminals(&snapshot);
         assert!(html.contains("data-testid=\"terminal-main\""), "{html}");
         assert!(html.contains("data-testid=\"terminal-worker\""), "{html}");
@@ -9036,16 +9817,17 @@ mod tests {
             "{observer_html}"
         );
         assert!(super::render_composer(&observer, "").contains("observer-readonly"));
+        Ok(())
     }
 
     #[test]
-    fn cells_collapse_by_default_and_show_context_renders_typed_body() {
+    fn cells_collapse_by_default_and_show_context_renders_typed_body()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let cell: super::Block = serde_json::from_value(json!({
             "type": "cell", "id": "cell-x", "n": 3, "state": "ok",
             "code": "print(42)", "stdout": "42\n", "result": "42",
             "annotations": ["answer"]
-        }))
-        .expect("cell block");
+        }))?;
         super::with_app(super::AppState::clear_cell_state);
         let collapsed = super::render_block(&cell, 0);
         assert!(collapsed.contains("cell-toggle-3"), "{collapsed}");
@@ -9074,8 +9856,7 @@ mod tests {
             "type": "cell", "id": "cell-failed", "n": 4, "state": "error",
             "code": "boom()", "stdout": "", "result": "",
             "traceback": "AssertionError: boom", "annotations": []
-        }))
-        .expect("failed cell");
+        }))?;
         let failed_html = super::render_block(&failed, 1);
         assert!(
             failed_html.contains(r#"aria-expanded="true""#),
@@ -9092,8 +9873,7 @@ mod tests {
             "type": "show", "id": "show-context", "show_kind": "markdown",
             "value": "**visible context body**", "fallback": "visible context body",
             "targets": ["context"], "context": {"label": "notes", "keep": true}
-        }))
-        .expect("context show");
+        }))?;
         let show_html = super::render_block(&context_show, 2);
         assert!(show_html.contains("visible context body"), "{show_html}");
         assert!(
@@ -9105,10 +9885,12 @@ mod tests {
             "{show_html}"
         );
         assert!(!show_html.contains("<details"), "{show_html}");
+        Ok(())
     }
 
     #[test]
-    fn global_cell_toggle_expands_and_collapses_every_cell() {
+    fn global_cell_toggle_expands_and_collapses_every_cell()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: super::Snapshot = serde_json::from_value(json!({
             "epoch": 1, "revision": 1, "status": "complete",
             "session": {"id": "chat", "title": "Cells"},
@@ -9116,8 +9898,7 @@ mod tests {
                 {"type": "cell", "id": "cell-1", "n": 1, "state": "ok", "code": "a = 1"},
                 {"type": "cell", "id": "cell-2", "n": 2, "state": "error", "code": "boom()", "traceback": "bad"}
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         super::with_app(|app| {
             app.snapshot = Some(snapshot.clone());
             app.clear_cell_state();
@@ -9133,13 +9914,14 @@ mod tests {
             app.clear_cell_state();
             app.snapshot = None;
         });
+        Ok(())
     }
 
     #[test]
     fn display_sanitizers_strip_ansi_links_images_html_and_cap_size() {
         let dirty = "\u{1b}[31mred\u{1b}[0m <script>alert(1)</script> [click](javascript:alert(1)) ![img](data:image/png;base64,AAAA)";
         let clean = super::sanitize_markdown_safe(dirty);
-        assert!(!clean.contains("\u{1b}"), "{clean}");
+        assert!(!clean.contains('\u{1b}'), "{clean}");
         assert!(!clean.contains("javascript:"), "{clean}");
         assert!(!clean.contains("data:image"), "{clean}");
         assert!(clean.contains("click"), "{clean}");
@@ -9227,7 +10009,8 @@ mod tests {
     }
 
     #[test]
-    fn web_css_theme_blocks_match_shared_tokens_and_primitives() {
+    fn web_css_theme_blocks_match_shared_tokens_and_primitives()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let css = include_str!("../styles.css");
         let blocks = parse_theme_css_blocks(css);
         let catalog = automata_ui::ThemeCatalog::bundled();
@@ -9261,12 +10044,12 @@ mod tests {
             );
         }
         for name in ["ayu-dark", "ayu-light", "tokyo-night"] {
-            let theme = catalog.get(name).expect("theme");
+            let theme = catalog.get(name)?;
             let snapshot = automata_ui::tokens::snapshot(theme);
             let (_, vars) = blocks
                 .iter()
                 .find(|(block, _)| block == name)
-                .expect("theme block");
+                .ok_or("missing theme block")?;
             let map: std::collections::BTreeMap<&str, &str> = vars
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -9294,10 +10077,12 @@ mod tests {
             None,
             "hardcoded hex colour outside token adapter blocks"
         );
+        Ok(())
     }
 
     #[test]
-    fn web_primitive_dom_snapshot_is_deterministic() {
+    fn web_primitive_dom_snapshot_is_deterministic()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 2,
@@ -9317,8 +10102,7 @@ mod tests {
                     ]
                 }
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         super::with_app(|app| {
             app.expanded_cells
                 .insert(String::from("run:main:main-run-1"));
@@ -9354,9 +10138,11 @@ mod tests {
             )
             .ok();
         }
+        Ok(())
     }
     #[test]
-    fn terminal_tabs_replay_journal_observer_and_bounds() {
+    fn terminal_tabs_replay_journal_observer_and_bounds()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 4,
@@ -9381,8 +10167,7 @@ mod tests {
                     ]
                 }
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         let owner = super::render_terminals(&snapshot);
         for needle in [
             r#"data-testid="terminal-tabs""#,
@@ -9430,8 +10215,30 @@ mod tests {
             "{observer_html}"
         );
 
+        let many = bounded_terminal_events(600);
+        let bounded: Snapshot = serde_json::from_value(json!({
+            "epoch": 1,
+            "revision": 1,
+            "session": {"id": "chat", "title": "Bounded"},
+            "terminals": [{
+                "id": "main", "purpose": "bounded", "state": "idle", "unread": 0,
+                "events": many
+            }]
+        }))?;
+        let bounded_html = super::render_terminals(&bounded);
+        assert!(bounded_html.contains(r#"data-testid="terminal-omitted-main""#));
+        assert!(bounded_html.contains("earlier event(s) omitted"));
+        assert!(
+            bounded_html.len() < 200_000,
+            "bounded DOM {}",
+            bounded_html.len()
+        );
+        Ok(())
+    }
+
+    fn bounded_terminal_events(count: u64) -> Vec<Value> {
         let mut many = Vec::new();
-        for index in 0..600u64 {
+        for index in 0..count {
             let kind = if index % 3 == 0 {
                 "run_started"
             } else {
@@ -9445,28 +10252,12 @@ mod tests {
                 "payload": {"run_id": format!("run-{}", index / 3), "text": "x", "state": "ok"}
             }));
         }
-        let bounded: Snapshot = serde_json::from_value(json!({
-            "epoch": 1,
-            "revision": 1,
-            "session": {"id": "chat", "title": "Bounded"},
-            "terminals": [{
-                "id": "main", "purpose": "bounded", "state": "idle", "unread": 0,
-                "events": many
-            }]
-        }))
-        .expect("bounded snapshot");
-        let bounded_html = super::render_terminals(&bounded);
-        assert!(bounded_html.contains(r#"data-testid="terminal-omitted-main""#));
-        assert!(bounded_html.contains("earlier event(s) omitted"));
-        assert!(
-            bounded_html.len() < 200_000,
-            "bounded DOM {}",
-            bounded_html.len()
-        );
+        many
     }
 
     #[test]
-    fn live_announcer_and_help_cover_accessibility_state() {
+    fn live_announcer_and_help_cover_accessibility_state()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "epoch": 1,
             "revision": 1,
@@ -9476,8 +10267,7 @@ mod tests {
                 {"id": "main", "state": "running", "unread": 2},
                 {"id": "worker", "state": "idle", "unread": 0}
             ]
-        }))
-        .expect("snapshot");
+        }))?;
         let announcement = super::live_announcement_text(&snapshot);
         assert!(announcement.contains("Session Live"), "{announcement}");
         assert!(
@@ -9508,9 +10298,11 @@ mod tests {
         ] {
             assert!(css.contains(needle), "missing CSS {needle}");
         }
+        Ok(())
     }
     #[test]
-    fn large_terminal_output_render_is_bounded_and_fast() {
+    fn large_terminal_output_render_is_bounded_and_fast()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut events = Vec::with_capacity(5000);
         for index in 0..5000u64 {
             events.push(json!({
@@ -9526,8 +10318,7 @@ mod tests {
             "revision": 1,
             "session": {"id": "chat", "title": "Large output"},
             "terminals": [{"id": "main", "purpose": "large", "state": "idle", "unread": 0, "events": events}]
-        }))
-        .expect("large snapshot");
+        }))?;
         let started = std::time::Instant::now();
         let html = super::render_terminals(&snapshot);
         let elapsed = started.elapsed().as_millis();
@@ -9535,86 +10326,12 @@ mod tests {
         assert!(html.contains(r#"data-testid="replay-omitted-main""#));
         assert!(html.len() < 200_000, "bounded DOM was {} bytes", html.len());
         assert!(elapsed < 250, "render took {elapsed}ms, over 250ms budget");
+        Ok(())
     }
     #[test]
-    fn rework_workspace_tabs_terminals_and_pretty_shows_render() {
-        let diff: super::Block = serde_json::from_value(json!({
-            "type": "show", "id": "show-diff", "show_kind": "diff",
-            "value": {"path": "src/parser.py", "hunks": [{"line": 186, "removed": ["old"], "added": ["new"]}]},
-            "fallback": "src/parser.py", "targets": ["user"]
-        }))
-        .expect("diff show");
-        let diff_html = super::render_block(&diff, 0);
-        for needle in [
-            "show-diff",
-            "show-diff-line remove",
-            "show-diff-line add",
-            "src/parser.py",
-            "+1 -1",
-        ] {
-            assert!(
-                diff_html.contains(needle),
-                "diff missing {needle}: {diff_html}"
-            );
-        }
-        let table: super::Block = serde_json::from_value(json!({
-            "type": "show", "id": "show-table", "show_kind": "table",
-            "value": {"headers": ["gate", "ms"], "rows": [["unit", 12], ["integration", 84]]},
-            "fallback": "gate ms", "targets": ["user"]
-        }))
-        .expect("table show");
-        let table_html = super::render_block(&table, 0);
-        for needle in ["show-table", "<th>gate</th>", "<td class=\"num\">84</td>"] {
-            assert!(
-                table_html.contains(needle),
-                "table missing {needle}: {table_html}"
-            );
-        }
-        let tree: super::Block = serde_json::from_value(json!({
-            "type": "show", "id": "show-tree", "show_kind": "tree",
-            "value": {"root": "src", "nodes": [{"path": "parser.py", "status": "M", "added": 2}]},
-            "fallback": "src", "targets": ["user"]
-        }))
-        .expect("tree show");
-        let tree_html = super::render_block(&tree, 0);
-        for needle in ["show-tree", "show-tree-root", "parser.py", "status-M", "+2"] {
-            assert!(
-                tree_html.contains(needle),
-                "tree missing {needle}: {tree_html}"
-            );
-        }
-        let json_block: super::Block = serde_json::from_value(json!({
-            "type": "show", "id": "show-json", "show_kind": "json",
-            "value": {"ok": true, "passed": 14}, "fallback": "{}", "targets": ["user"]
-        }))
-        .expect("json show");
-        let json_html = super::render_block(&json_block, 0);
-        for needle in ["show-json", "json-key", "ok", "json-number", "14"] {
-            assert!(
-                json_html.contains(needle),
-                "json missing {needle}: {json_html}"
-            );
-        }
-        let markdown: super::Block = serde_json::from_value(json!({
-            "type": "show", "id": "show-md", "show_kind": "markdown",
-            "value": "## Verification\n\n**passed**", "fallback": "Verification",
-            "targets": ["user", "context"], "context": {"label": "verification", "keep": true}
-        }))
-        .expect("markdown show");
-        let markdown_html = super::render_block(&markdown, 0);
-        for needle in [
-            "show-markdown",
-            "<h2>Verification</h2>",
-            "<strong>passed</strong>",
-            "show-context",
-            "keep",
-        ] {
-            assert!(
-                markdown_html.contains(needle),
-                "markdown missing {needle}: {markdown_html}"
-            );
-        }
-
+    fn rework_workspace_tabs_terminals_and_pretty_shows_render()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        assert_pretty_show_blocks_render()?;
         let snapshot: super::Snapshot = serde_json::from_value(json!({
             "epoch": 1, "revision": 2, "status": "complete",
             "session": {"id": "chat", "title": "Studio", "status": "complete"},
@@ -9634,8 +10351,7 @@ mod tests {
             "sessions": [{"id": "chat", "title": "Studio", "status": "complete", "active": true}],
             "open_sessions": [{"id": "chat", "title": "Studio", "status": "complete", "active": true}],
             "workspace": {"name": "studio", "path": "/workspace/studio"}
-        }))
-        .expect("snapshot");
+        }))?;
         let tabs = super::render_workspace_tabs(&snapshot);
         for needle in [
             "data-testid=\"workspace-tabs\"",
@@ -9692,17 +10408,96 @@ mod tests {
             sidebar.contains("data-testid=\"sidebar-terminal-worker\""),
             "{sidebar}"
         );
+        Ok(())
+    }
+
+    fn assert_pretty_show_blocks_render() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let diff: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-diff", "show_kind": "diff",
+            "value": {"path": "src/parser.py", "hunks": [{"line": 186, "removed": ["old"], "added": ["new"]}]},
+            "fallback": "src/parser.py", "targets": ["user"]
+        }))?;
+        let diff_html = super::render_block(&diff, 0);
+        for needle in [
+            "show-diff",
+            "show-diff-line remove",
+            "show-diff-line add",
+            "src/parser.py",
+            "+1 -1",
+        ] {
+            assert!(
+                diff_html.contains(needle),
+                "diff missing {needle}: {diff_html}"
+            );
+        }
+        let table: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-table", "show_kind": "table",
+            "value": {"headers": ["gate", "ms"], "rows": [["unit", 12], ["integration", 84]]},
+            "fallback": "gate ms", "targets": ["user"]
+        }))?;
+        let table_html = super::render_block(&table, 0);
+        for needle in ["show-table", "<th>gate</th>", "<td class=\"num\">84</td>"] {
+            assert!(
+                table_html.contains(needle),
+                "table missing {needle}: {table_html}"
+            );
+        }
+        let tree: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-tree", "show_kind": "tree",
+            "value": {"root": "src", "nodes": [{"path": "parser.py", "status": "M", "added": 2}]},
+            "fallback": "src", "targets": ["user"]
+        }))?;
+        let tree_html = super::render_block(&tree, 0);
+        for needle in ["show-tree", "show-tree-root", "parser.py", "status-M", "+2"] {
+            assert!(
+                tree_html.contains(needle),
+                "tree missing {needle}: {tree_html}"
+            );
+        }
+        let json_block: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-json", "show_kind": "json",
+            "value": {"ok": true, "passed": 14}, "fallback": "{}", "targets": ["user"]
+        }))?;
+        let json_html = super::render_block(&json_block, 0);
+        for needle in ["show-json", "json-key", "ok", "json-number", "14"] {
+            assert!(
+                json_html.contains(needle),
+                "json missing {needle}: {json_html}"
+            );
+        }
+        let markdown: super::Block = serde_json::from_value(json!({
+            "type": "show", "id": "show-md", "show_kind": "markdown",
+            "value": "## Verification\n\n**passed**", "fallback": "Verification",
+            "targets": ["user", "context"], "context": {"label": "verification", "keep": true}
+        }))?;
+        let markdown_html = super::render_block(&markdown, 0);
+        for needle in [
+            "show-markdown",
+            "<h2>Verification</h2>",
+            "<strong>passed</strong>",
+            "show-context",
+            "keep",
+        ] {
+            assert!(
+                markdown_html.contains(needle),
+                "markdown missing {needle}: {markdown_html}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn style_options_merge_builtin_and_plugin_styles() {
-        let mut snapshot = super::Snapshot::default();
-        snapshot.plugin_control = json!({
-            "styles": [
-                {"name": "atrium", "label": "Atrium", "description": "plugin atrium"},
-                {"name": "custom-soft", "label": "Custom Soft", "description": "from a Go plugin"}
-            ]
-        });
+    fn style_options_merge_builtin_and_plugin_styles()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let snapshot = super::Snapshot {
+            plugin_control: json!({
+                "styles": [
+                    {"name": "atrium", "label": "Atrium", "description": "plugin atrium"},
+                    {"name": "custom-soft", "label": "Custom Soft", "description": "from a Go plugin"}
+                ]
+            }),
+            ..super::Snapshot::default()
+        };
         let options = super::style_options(&snapshot);
         for name in ["pulse", "custom-soft"] {
             assert!(
@@ -9737,9 +10532,8 @@ mod tests {
             "style": "custom-soft",
             "theme": "dracula",
             "plugin_control": {"styles": [{"name": "custom-soft", "label": "Custom Soft"}]}
-        }))
-        .expect("snapshot");
-        let topbar = super::render_topbar(&snapshot, true);
+        }))?;
+        let topbar = super::render_topbar(&snapshot, super::ConnectionState::Connected);
         assert!(
             topbar.contains(r#"value="custom-soft" selected"#),
             "{topbar}"
@@ -9747,15 +10541,16 @@ mod tests {
         assert!(topbar.contains("Custom Soft"), "{topbar}");
         assert!(topbar.contains(r#"data-testid="theme-select""#), "{topbar}");
         assert!(topbar.contains(r#"value="dracula" selected"#), "{topbar}");
+        Ok(())
     }
 
     #[test]
-    fn show_latex_markdown_math_and_media_render_safely() {
+    fn show_latex_markdown_math_and_media_render_safely()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let latex: super::Block = serde_json::from_value(json!({
             "type": "show", "id": "show-tex", "show_kind": "latex",
             "value": "\\frac{1}{2} + \\sqrt{x^2}", "fallback": "", "targets": ["user"]
-        }))
-        .expect("latex block");
+        }))?;
         let latex_html = super::render_block(&latex, 0);
         assert!(
             latex_html.contains("1/2 + \u{221a}(x\u{00b2})"),
@@ -9767,8 +10562,7 @@ mod tests {
             "type": "show", "id": "show-math-md", "show_kind": "markdown",
             "value": "Inline $x^2$ and $$\\frac{1}{3}$$", "fallback": "",
             "targets": ["user"]
-        }))
-        .expect("markdown math");
+        }))?;
         let markdown_html = super::render_block(&markdown, 0);
         assert!(markdown_html.contains("x\u{00b2}"), "{markdown_html}");
         assert!(markdown_html.contains("1/3"), "{markdown_html}");
@@ -9781,8 +10575,7 @@ mod tests {
                 "caption": "Flow", "width": 320, "height": 180
             },
             "fallback": "image fallback", "targets": ["user"]
-        }))
-        .expect("image block");
+        }))?;
         let image_html = super::render_block(&image, 0);
         for needle in [
             "show-img",
@@ -9809,8 +10602,7 @@ mod tests {
                 "caption": "Walkthrough"
             },
             "fallback": "video fallback", "targets": ["user"]
-        }))
-        .expect("video block");
+        }))?;
         let video_html = super::render_block(&video, 0);
         for needle in [
             "show-video",
@@ -9829,16 +10621,17 @@ mod tests {
             "type": "show", "id": "show-bad", "show_kind": "image",
             "value": {"path": "../secret.png"},
             "fallback": "Unsafe fallback", "targets": ["user"]
-        }))
-        .expect("unsafe image");
+        }))?;
         let unsafe_html = super::render_block(&unsafe_image, 0);
         assert!(unsafe_html.contains("Unsafe fallback"), "{unsafe_html}");
         assert!(unsafe_html.contains("Unavailable:"), "{unsafe_html}");
         assert!(!unsafe_html.contains("<img"), "{unsafe_html}");
+        Ok(())
     }
 
     #[test]
-    fn pulse_statusline_sidebar_pin_and_agent_hub_render() {
+    fn pulse_statusline_sidebar_pin_and_agent_hub_render()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot: Snapshot = serde_json::from_value(json!({
             "status": "complete",
             "session": {
@@ -9851,13 +10644,12 @@ mod tests {
             ],
             "workspace": {"name": "automata", "path": "/workspace/automata"},
             "effort": {"level": "high", "model": "deepseek-flash", "offered": ["high"]},
-            "context": {"used": 51200, "window": 1048576, "percent": 5},
+            "context": {"used": 51200, "window": 1_048_576, "percent": 5},
             "subagents": [
                 {"id": "sub_1", "name": "Scout", "role": "explorer", "task": "Inspect parser", "model": "deepseek-flash", "effort": "low", "tokens": 1820, "tools": ["read"], "status": "complete", "read_only": true, "finding": "Delimiter closes before commit", "activity": "read parser.py", "trace": ["spawned", "read parser.py", "completed"]},
                 {"id": "sub_2", "name": "Verifier", "role": "tester", "task": "Run tests", "model": "deepseek-flash", "effort": "low", "tokens": 940, "tools": ["repl"], "status": "running", "read_only": false, "finding": "14 passed", "activity": "pytest", "trace": ["run pytest"]}
             ]
-        }))
-        .expect("pulse snapshot");
+        }))?;
         let options = super::style_options(&snapshot);
         assert!(
             options
@@ -9936,12 +10728,14 @@ mod tests {
         assert!(welcome.contains(r#"data-testid="welcome-banner""#));
         assert!(welcome.contains("Other task"), "{welcome}");
         assert!(welcome.contains("deepseek-flash"), "{welcome}");
+        Ok(())
     }
     #[test]
-    fn tinty_catalog_ast_styles_and_highlighter_are_complete() {
+    fn tinty_catalog_ast_styles_and_highlighter_are_complete()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let catalog = automata_ui::ThemeCatalog::bundled();
         assert!(catalog.themes().len() >= 45);
-        let tinty = catalog.get("dracula").expect("dracula tinty theme");
+        let tinty = catalog.get("dracula")?;
         assert!(automata_ui::SYNTAX_ROLE_NAMES.len() >= 40);
         let css = super::theme_syntax_css(tinty);
         for role in [
@@ -9965,6 +10759,7 @@ mod tests {
         assert!(html.contains("tok-function_call"), "{html}");
         assert!(html.contains("tok-variable_member"), "{html}");
         assert!(html.contains("tok-number_float"), "{html}");
+        Ok(())
     }
 
     #[test]
@@ -9975,7 +10770,7 @@ mod tests {
             status: String::from("complete"),
             ..Default::default()
         };
-        let html = super::render_session_row(&session, false);
+        let html = super::render_session_row(&session, super::PinState::Unpinned);
         assert!(html.contains("B session"), "{html}");
         assert!(html.contains("wsB"), "{html}");
     }

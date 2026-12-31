@@ -299,7 +299,7 @@ fn stop_text(stop: &Refusal) -> String {
 }
 
 /// The words the error and retry branches are drawn dashed with.
-fn dashed(name: EdgeName) -> bool {
+const fn dashed(name: EdgeName) -> bool {
     matches!(
         name,
         EdgeName::OnError
@@ -546,7 +546,7 @@ mod tests {
             "`dispatch.py close P1.1` exited 1",
         ));
         let report = RunReport {
-            identity: RunIdentity::new("proof", "0123456789abcdef", true),
+            identity: RunIdentity::new("proof", "0123456789abcdef", true.into()),
             item_record: "workflow: proof@0123456789abcdef".to_owned(),
             steps,
         };
@@ -713,7 +713,7 @@ max_retries = 2
             "node `work` reached the `retry` bound of 2",
         ));
         let report = RunReport {
-            identity: RunIdentity::new("bound", "0", true),
+            identity: RunIdentity::new("bound", "0", true.into()),
             item_record: "workflow: bound@0".to_owned(),
             steps: vec![step],
         };
@@ -893,7 +893,7 @@ name = "on_refusal"
         vocabulary.insert_command("dispatch.py");
         let workflow = Workflow::load(document, &vocabulary)?;
         let mut report = RunReport {
-            identity: RunIdentity::new("states", "0", true),
+            identity: RunIdentity::new("states", "0", true.into()),
             item_record: "workflow: states@0".to_owned(),
             steps: vec![Step {
                 node: "refuse".to_owned(),

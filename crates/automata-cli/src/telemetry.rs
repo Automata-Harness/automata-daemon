@@ -116,7 +116,16 @@ fn contains_secret(text: &str) -> bool {
         .any(|prefix| text.contains(prefix))
 }
 
-fn audit_record(seq: u64, event: &automata_events::Event, siem: bool) -> Value {
+/// The audit export encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditFormat {
+    /// One JSON object per line.
+    Jsonl,
+    /// SIEM-shaped records.
+    Siem,
+}
+
+fn audit_record(seq: u64, event: &automata_events::Event, format: AuditFormat) -> Value {
     let body = serde_json::from_str::<Value>(&event.payload.body()).unwrap_or(Value::Null);
     let mut fields = serde_json::Map::new();
     if let Some(object) = body.as_object() {
@@ -129,7 +138,7 @@ fn audit_record(seq: u64, event: &automata_events::Event, siem: bool) -> Value {
         }
     }
     let kind = event.payload.kind();
-    if siem {
+    if format == AuditFormat::Siem {
         json!({
             "@timestamp": event.ts.millis(),
             "event": {"dataset": "automata.audit", "kind": kind},
@@ -179,7 +188,7 @@ fn export_audit(
     root: &Path,
     session: &str,
     out: &Path,
-    siem: bool,
+    format: AuditFormat,
     retention_days: u32,
 ) -> Result<Value, String> {
     check_session_name(session)?;
@@ -199,7 +208,7 @@ fn export_audit(
     let mut previous = String::from("genesis");
     let mut count = 0u64;
     for event in events {
-        let mut record = audit_record(event.seq.get(), &event, siem);
+        let mut record = audit_record(event.seq.get(), &event, format);
         record["prev_hash"] = json!(previous);
         let canonical = serde_json::to_string(&record).map_err(|error| error.to_string())?;
         let hash = blake3::hash(canonical.as_bytes()).to_hex().to_string();
@@ -220,7 +229,7 @@ fn export_audit(
     let retention_path = PathBuf::from(format!("{}.retention.json", out.display()));
     let retention = json!({
         "retention_days": retention_days,
-        "format": if siem { "siem" } else { "jsonl" },
+        "format": if format == AuditFormat::Siem { "siem" } else { "jsonl" },
         "schema": "automata.audit.v1",
         "hash_chain": "blake3",
         "checkpoints": count,
@@ -286,7 +295,12 @@ fn main_audit(args: &[String]) -> Result<Value, (String, u8)> {
     }
     let session = session.ok_or_else(|| (String::from("--session <id> is required"), 2))?;
     let out = out.ok_or_else(|| (String::from("--out <file> is required"), 2))?;
-    export_audit(&root, &session, &out, siem, retention_days).map_err(|error| (error, 1))
+    let format = if siem {
+        AuditFormat::Siem
+    } else {
+        AuditFormat::Jsonl
+    };
+    export_audit(&root, &session, &out, format, retention_days).map_err(|error| (error, 1))
 }
 
 /// Run the telemetry subcommand.
@@ -396,7 +410,7 @@ mod tests {
         let _ = store.append(&started)?;
         store.close()?;
         let out = root.join("audit.jsonl");
-        let report = export_audit(&root, session, &out, false, 15)?;
+        let report = export_audit(&root, session, &out, AuditFormat::Jsonl, 15)?;
         assert_eq!(report["records"], 3);
         let text = std::fs::read_to_string(&out)?;
         assert!(!text.contains("canary"), "{text}");
@@ -424,7 +438,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&out)?.permissions().mode() & 0o777, 0o600);
         }
         let siem_out = root.join("siem.jsonl");
-        export_audit(&root, session, &siem_out, true, 7)?;
+        export_audit(&root, session, &siem_out, AuditFormat::Siem, 7)?;
         let siem = std::fs::read_to_string(&siem_out)?;
         assert!(
             siem.contains("\"event\":{\"dataset\":\"automata.audit\""),

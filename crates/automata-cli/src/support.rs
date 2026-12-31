@@ -128,19 +128,18 @@ impl BundleReport {
 }
 
 fn write_bundle(root: &Path, chosen: Option<&Path>) -> Result<BundleReport, String> {
-    let out = match chosen {
-        Some(path) => path.to_path_buf(),
-        None => {
-            let layers = Layers::discover(root, None);
-            let resolved = automata_config::resolve(&layers)
-                .map_err(|error| format!("cannot resolve configuration for state dir: {error}"))?;
-            let state = automata_config::state_dir(&resolved)
-                .map_err(|error| format!("cannot resolve state dir: {error}"))?;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_secs());
-            state.join("support").join(format!("bundle-{now}"))
-        }
+    let out = if let Some(path) = chosen {
+        path.to_path_buf()
+    } else {
+        let layers = Layers::discover(root, None);
+        let resolved = automata_config::resolve(&layers)
+            .map_err(|error| format!("cannot resolve configuration for state dir: {error}"))?;
+        let state = automata_config::state_dir(&resolved)
+            .map_err(|error| format!("cannot resolve state dir: {error}"))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        state.join("support").join(format!("bundle-{now}"))
     };
     if out.exists() {
         return Err(format!(

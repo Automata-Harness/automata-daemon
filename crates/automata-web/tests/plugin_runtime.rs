@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::assert_is_empty,
-    clippy::items_after_statements
-)]
 use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -87,21 +81,23 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -1, "message": "unknown"}})
 "#;
 
-fn install_fixture(workspace: &std::path::Path) {
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn install_fixture(workspace: &std::path::Path) -> TestResult {
     let directory = workspace.join(".automata/plugins/fixture");
-    fs::create_dir_all(&directory).expect("plugin dir");
+    fs::create_dir_all(&directory)?;
     let script = directory.join("fixture");
-    fs::write(&script, SCRIPT).expect("script");
+    fs::write(&script, SCRIPT)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
     }
     fs::write(
         directory.join("plugin.toml"),
         "name = \"fixture\"\nversion = \"0.1.0\"\nentry = \"fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"tool:register\", \"command:register\", \"hook:observe\"]\n\n[ui.web]\ncapabilities = [\"ui:pane\", \"ui:control\", \"ui:keys\"]\n",
-    )
-    .expect("manifest");
+    )?;
+    Ok(())
 }
 
 fn status(runtime: &PluginRuntime, name: &str) -> String {
@@ -114,11 +110,11 @@ fn status(runtime: &PluginRuntime, name: &str) -> String {
 }
 
 #[test]
-fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
-    let dir = automata_testkit::TempDir::new("web-plugin-hung-command").expect("temp dir");
+fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() -> TestResult {
+    let dir = automata_testkit::TempDir::new("web-plugin-hung-command")?;
     let workspace = dir.path().join("workspace");
-    fs::create_dir_all(&workspace).expect("workspace");
-    install_fixture(&workspace);
+    fs::create_dir_all(&workspace)?;
+    install_fixture(&workspace)?;
     let state_root = workspace.join(".automata/state");
     let runtime = Arc::new(PluginRuntime::load_with_options(
         &workspace,
@@ -133,7 +129,7 @@ fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
             .any(|command| command["id"] == "fixture.status")
     );
     let plugin_dir = workspace.join(".automata/plugins/fixture");
-    fs::write(plugin_dir.join("behavior"), "hang").expect("hang");
+    fs::write(plugin_dir.join("behavior"), "hang")?;
     let caller = Arc::clone(&runtime);
     let hanging = std::thread::spawn(move || {
         caller.invoke_command_any(
@@ -159,8 +155,9 @@ fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
     );
     let error = hanging
         .join()
-        .expect("caller thread")
-        .expect_err("hung command times out");
+        .map_err(|_| "caller thread panicked")?
+        .err()
+        .ok_or("hung command unexpectedly succeeded")?;
     assert!(matches!(error, PluginError::Timeout(500)));
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(runtime.metrics().timeouts >= 1);
@@ -170,31 +167,30 @@ fn hung_command_and_event_keep_snapshots_bounded_and_audit_hides_secrets() {
             && record.plugin.as_deref() == Some("fixture")
             && record.decision == "timeout"
     }));
-    let audit_json = serde_json::to_string(&audit).expect("audit json");
+    let audit_json = serde_json::to_string(&audit)?;
     assert!(!audit_json.contains("sk-command-secret"));
 
-    fs::remove_file(plugin_dir.join("behavior")).expect("clear hang");
+    fs::remove_file(plugin_dir.join("behavior"))?;
     runtime.reload();
-    let effects = runtime
-        .invoke_command("fixture", PluginTarget::Web, "fixture.status", json!({}))
-        .expect("recovered command");
+    let effects =
+        runtime.invoke_command("fixture", PluginTarget::Web, "fixture.status", json!({}))?;
     assert!(effects.iter().any(|effect| {
         matches!(effect, automata_plugins::HostEffect::Notify { text } if text == "command acted")
     }));
     let _ = runtime
-        .dispatch_event("session.finished", json!({"status": "complete"}))
-        .expect("event dispatch")
+        .dispatch_event("session.finished", json!({"status": "complete"}))?
         .wait();
     let projection = runtime.projection_json();
     assert!(projection["audit"].is_array());
+    Ok(())
 }
 
 #[test]
-fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
-    let dir = automata_testkit::TempDir::new("web-plugin-runtime").expect("temp dir");
+fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() -> TestResult {
+    let dir = automata_testkit::TempDir::new("web-plugin-runtime")?;
     let workspace = dir.path().join("workspace");
-    fs::create_dir_all(&workspace).expect("workspace");
-    install_fixture(&workspace);
+    fs::create_dir_all(&workspace)?;
+    install_fixture(&workspace)?;
     let state_root = workspace.join(".automata/state");
     let runtime = Arc::new(PluginRuntime::load_with_options(
         &workspace,
@@ -211,7 +207,7 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
     );
 
     let plugin_dir = workspace.join(".automata/plugins/fixture");
-    fs::write(plugin_dir.join("behavior"), "hang").expect("hang");
+    fs::write(plugin_dir.join("behavior"), "hang")?;
     let caller = Arc::clone(&runtime);
     let hanging =
         std::thread::spawn(move || caller.call_tool("fixture", "echo", json!({"text": "slow"})));
@@ -221,7 +217,11 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
         let read_start = Instant::now();
         let projection = runtime.projection_json();
         assert!(projection["plugins"].is_array());
-        assert!(!runtime.surface_plugins(PluginTarget::Web).is_empty());
+        let plugins = runtime.surface_plugins(PluginTarget::Web);
+        assert_ne!(
+            plugins.as_slice(),
+            &[] as &[automata_plugins::SurfacePlugin]
+        );
         max_snapshot = max_snapshot.max(read_start.elapsed());
         std::thread::yield_now();
     }
@@ -232,8 +232,9 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
     assert!(started.elapsed() < Duration::from_secs(3));
     let timed_out = hanging
         .join()
-        .expect("caller thread")
-        .expect_err("hang timed out");
+        .map_err(|_| "caller thread panicked")?
+        .err()
+        .ok_or("hung tool unexpectedly succeeded")?;
     assert!(matches!(timed_out, PluginError::Timeout(500)));
     assert_eq!(runtime.metrics().timeouts, 1);
     assert!(runtime.metrics().restarts >= 1);
@@ -248,13 +249,14 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
         "last-good control survives hang/restart"
     );
 
-    fs::remove_file(plugin_dir.join("behavior")).expect("clear hang");
+    fs::remove_file(plugin_dir.join("behavior"))?;
     runtime.reload();
     assert_eq!(status(&runtime, "fixture"), "running");
-    fs::write(plugin_dir.join("behavior"), "malformed").expect("malformed");
+    fs::write(plugin_dir.join("behavior"), "malformed")?;
     let bad = runtime
         .call_tool("fixture", "echo", json!({"text": "bad"}))
-        .expect_err("malformed RPC fails");
+        .err()
+        .ok_or("malformed RPC unexpectedly succeeded")?;
     assert!(matches!(
         bad,
         PluginError::Protocol(_) | PluginError::Remote(_)
@@ -265,10 +267,12 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
             .iter()
             .any(|plugin| plugin.name == "fixture" && plugin.control.is_some())
     );
-    fs::write(plugin_dir.join("behavior"), "reject").expect("reject");
+    fs::write(plugin_dir.join("behavior"), "reject")?;
     let pid = {
-        let host = runtime.host_named("fixture").expect("host");
-        let guard = host.lock().expect("host lock");
+        let host = runtime
+            .host_named("fixture")
+            .ok_or("missing fixture host")?;
+        let guard = host.lock().map_err(|_| "fixture host lock poisoned")?;
         guard.pid()
     };
     let _ = std::process::Command::new("kill")
@@ -282,6 +286,7 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
             .iter()
             .any(|plugin| plugin.name == "fixture" && plugin.control.is_some())
     );
-    let encoded = serde_json::to_string(&runtime.projection_json()).expect("projection");
+    let encoded = serde_json::to_string(&runtime.projection_json())?;
     assert!(encoded.len() <= automata_plugins::runtime::MAX_PROJECTION_BYTES);
+    Ok(())
 }

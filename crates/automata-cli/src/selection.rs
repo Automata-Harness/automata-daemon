@@ -97,7 +97,7 @@ pub enum SelectionError {
 impl SelectionError {
     /// The stable code a caller matches on.
     #[must_use]
-    pub fn code(&self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         match self {
             Self::Usage { .. } => "COORD_BAD_USAGE",
             Self::Graph(_) => "COORD_GRAPH_UNAVAILABLE",
@@ -109,7 +109,7 @@ impl SelectionError {
     /// The process exit code: 1 for a usage-shaped refusal, 2 when the graph
     /// or git could not answer.
     #[must_use]
-    pub fn exit_code(&self) -> u8 {
+    pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Usage { .. } => 1,
             Self::Graph(_) | Self::NoIndex { .. } | Self::Git { .. } => 2,
@@ -118,7 +118,7 @@ impl SelectionError {
 
     /// The one line a caller needs to fix it.
     #[must_use]
-    pub fn hint(&self) -> &'static str {
+    pub const fn hint(&self) -> &'static str {
         match self {
             Self::Usage { .. } => {
                 "name a symbol as `<project>:<key>`, or a revision this checkout has"
@@ -257,7 +257,11 @@ fn answer(invocation: &Invocation) -> Result<String, SelectionError> {
                 &invocation.root,
                 &symbol,
                 invocation.depth,
-                invocation.no_limit,
+                if invocation.no_limit {
+                    SelectionLimit::Unlimited
+                } else {
+                    SelectionLimit::Limited
+                },
                 invocation.head.as_deref(),
             )?;
             Ok(render_selection(&ReachAnswer {
@@ -320,6 +324,15 @@ pub fn tests_for_paths_workspace(
     })
 }
 
+/// Which tests the symbol query returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SelectionLimit {
+    /// Stop at the graph's default limit.
+    Limited,
+    /// Return every matching test.
+    Unlimited,
+}
+
 /// Which tests can see one symbol, from the command line's `tests for`.
 ///
 /// The daemon does not answer this form - its `tests` method takes paths - but
@@ -334,7 +347,7 @@ pub fn tests_of_symbol_workspace(
     root: &Path,
     symbol: &SymbolRef,
     depth: Option<u32>,
-    no_limit: bool,
+    limit: SelectionLimit,
     head: Option<&str>,
 ) -> Result<TestSelection, SelectionError> {
     require_graph(root)?;
@@ -342,7 +355,7 @@ pub fn tests_of_symbol_workspace(
     if let Some(depth) = depth {
         query = query.at_depth(depth);
     }
-    if no_limit {
+    if limit == SelectionLimit::Unlimited {
         query = query.unlimited();
     }
     if let Some(head) = head.map(str::to_owned).or_else(|| head_commit(root)) {
@@ -388,7 +401,7 @@ fn require_graph(root: &Path) -> Result<(), SelectionError> {
 /// [`CutReason::SuiteShare`] is defined for exactly the condition the graph's
 /// `warn` reports - `no_limit` with at least half the suite - and the graph sets
 /// no cut for it. The reason is emitted here rather than left dead.
-fn name_suite_share(selection: &mut TestSelection) {
+const fn name_suite_share(selection: &mut TestSelection) {
     if selection.no_limit && selection.cut.is_none() && selection.warn.is_some() {
         selection.cut = Some(Cut {
             reason: CutReason::SuiteShare,
@@ -497,7 +510,11 @@ pub fn render_selection(answer: &ReachAnswer) -> String {
         selection.age_ms,
     );
     field(&mut out, "depth", &selection.depth.to_string());
-    field(&mut out, "clamped", bool_tag(selection.clamped));
+    field(
+        &mut out,
+        "clamped",
+        if selection.clamped { "true" } else { "false" },
+    );
     field(&mut out, "suite", &selection.suite.to_string());
     out.push('\n');
     for path in &answer.changed {
@@ -523,7 +540,11 @@ pub fn render_reach(reach: &TestReach) -> String {
         reach.age_ms,
     );
     field(&mut out, "depth", &reach.depth.to_string());
-    field(&mut out, "unattributed", bool_tag(reach.unattributed));
+    field(
+        &mut out,
+        "unattributed",
+        if reach.unattributed { "true" } else { "false" },
+    );
     out.push('\n');
     out.push_str("test\t");
     out.push_str(&reach.test.file);
@@ -570,11 +591,6 @@ fn field(out: &mut String, name: &str, value: &str) {
     out.push_str(name);
     out.push('=');
     out.push_str(value);
-}
-
-/// A boolean as the wire spells it.
-fn bool_tag(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
 }
 
 fn stamp(out: &mut String, name: &str, value: Option<u64>) {

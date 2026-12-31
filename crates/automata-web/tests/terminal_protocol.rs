@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! T-13 terminal protocol projection, delta reconnect and observer tests.
 
-use automata_web::WebState;
 use automata_web::terminal::{
-    TERMINAL_SNAPSHOT_SCHEMA, attach_terminal_projection, event_fallback_text, mark_observer,
-    project_terminals, rebuild_from_snapshot, sanitize_markdown, sanitize_text, terminal_snapshot,
+    TERMINAL_SNAPSHOT_SCHEMA, TerminalAccess, attach_terminal_projection, event_fallback_text,
+    mark_observer, project_terminals, rebuild_from_snapshot, sanitize_markdown, sanitize_text,
+    terminal_snapshot,
 };
+use automata_web::{ObserverView, WebState};
 use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 fn transcript() -> Vec<Value> {
     vec![
@@ -46,13 +49,13 @@ fn transcript() -> Vec<Value> {
 }
 
 #[test]
-fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown() {
-    let (terminals, deltas) = project_terminals(&transcript(), "chat", false, 4);
+fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown() -> TestResult {
+    let (terminals, deltas) = project_terminals(&transcript(), "chat", TerminalAccess::Writable, 4);
     assert_eq!(terminals.len(), 3);
     let main = terminals
         .iter()
         .find(|terminal| terminal["id"] == "main")
-        .expect("main terminal");
+        .ok_or("main terminal")?;
     assert_eq!(main["purpose"], "primary python");
     assert_eq!(main["state"], "idle");
     assert_eq!(
@@ -63,7 +66,7 @@ fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown()
             "automata.knowledge.refresh"
         ])
     );
-    let events = main["events"].as_array().expect("events");
+    let events = main["events"].as_array().ok_or("events")?;
     let kinds: Vec<&str> = events
         .iter()
         .filter_map(|event| event["kind"].as_str())
@@ -79,7 +82,7 @@ fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown()
     let diff = events
         .iter()
         .find(|event| event["kind"] == "semantic_cell" && event["payload"]["cell"] == "diff")
-        .expect("diff semantic cell");
+        .ok_or("diff semantic cell")?;
     assert!(
         diff["payload"]["diff"]
             .as_str()
@@ -89,25 +92,32 @@ fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown()
     let worker = terminals
         .iter()
         .find(|terminal| terminal["id"] == "worker")
-        .expect("worker terminal");
+        .ok_or("worker terminal")?;
     assert_eq!(worker["state"], "running");
     let build = terminals
         .iter()
         .find(|terminal| terminal["id"] == "build")
-        .expect("build terminal");
+        .ok_or("build terminal")?;
     assert_eq!(build["state"], "exited");
     assert_eq!(build["kind"], "program");
     assert_eq!(
         build["tools_executed"],
         json!(["automata.terminal.start", "automata.terminal.status"])
     );
-    let snapshot = terminal_snapshot("chat", "chat", false, 4000, &terminals, &deltas);
+    let snapshot = terminal_snapshot(
+        "chat",
+        "chat",
+        TerminalAccess::Writable,
+        4000,
+        &terminals,
+        &deltas,
+    );
     assert_eq!(snapshot["schema"], TERMINAL_SNAPSHOT_SCHEMA);
     assert_eq!(snapshot["sequence"], deltas.len());
     assert_eq!(snapshot["terminals"].as_array().map(Vec::len), Some(3));
     // Reconnect rebuild: truncate to first event per terminal and apply deltas.
     let mut base = snapshot;
-    for terminal in base["terminals"].as_array_mut().expect("terminals") {
+    for terminal in base["terminals"].as_array_mut().ok_or("terminals")? {
         if let Some(events) = terminal["events"].as_array_mut() {
             events.truncate(1);
             terminal["cursor"] = json!("c0:1");
@@ -122,6 +132,7 @@ fn protocol_projection_covers_snapshot_delta_run_boundary_semantic_and_unknown()
     assert!(fallback.contains("unknown payload"), "{fallback}");
     let other = json!({"kind": "mystery_event", "payload": {"blob": "x".repeat(2000)}});
     assert!(event_fallback_text(&other).chars().count() < 600);
+    Ok(())
 }
 
 #[test]
@@ -140,11 +151,11 @@ fn terminal_sanitizers_strip_ansi_html_links_images_and_cap_size() {
 }
 
 #[test]
-fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
+fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() -> TestResult {
     let web = WebState::new(0);
-    web.reset("terminal").expect("terminal scenario");
+    web.reset("terminal")?;
     let owner = web.snapshot();
-    let terminals = owner["terminals"].as_array().expect("terminals");
+    let terminals = owner["terminals"].as_array().ok_or("terminals")?;
     assert!(terminals.len() >= 4, "{terminals:?}");
     let ids: Vec<&str> = terminals
         .iter()
@@ -155,7 +166,7 @@ fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
     let main = terminals
         .iter()
         .find(|terminal| terminal["id"] == "main")
-        .expect("main terminal");
+        .ok_or("main terminal")?;
     assert!(
         main["tools_executed"]
             .as_array()
@@ -166,15 +177,16 @@ fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
         owner["terminal_snapshot"]["schema"],
         TERMINAL_SNAPSHOT_SCHEMA
     );
-    let observer = web.snapshot_for_surface_with_observer(automata_core::Surface::Web, true);
+    let observer =
+        web.snapshot_for_surface_with_observer(automata_core::Surface::Web, ObserverView::Observer);
     assert_eq!(observer["read_only"], true);
     assert_eq!(observer["observer"], true);
     for terminal in observer["terminals"]
         .as_array()
-        .expect("observer terminals")
+        .ok_or("observer terminals")?
     {
         assert_eq!(terminal["read_only"], true);
-        for event in terminal["events"].as_array().expect("events") {
+        for event in terminal["events"].as_array().ok_or("events")? {
             assert_eq!(event["read_only"], true);
         }
     }
@@ -182,21 +194,28 @@ fn terminal_scenario_exposes_multiple_terminals_and_observer_is_read_only() {
     let mut marked = owner.clone();
     mark_observer(&mut marked);
     assert_eq!(marked["read_only"], true);
-    attach_terminal_projection(&mut marked, &transcript(), "chat", true, 9);
+    attach_terminal_projection(
+        &mut marked,
+        &transcript(),
+        "chat",
+        TerminalAccess::ReadOnly,
+        9,
+    );
     assert_eq!(marked["terminal_snapshot"]["read_only"], true);
+    Ok(())
 }
 
 #[test]
-fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() {
+fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() -> TestResult {
     use automata_core::Surface;
 
     let web = WebState::new(0);
-    web.reset("terminal").expect("terminal scenario");
-    let web_owner = web.snapshot_for_surface_with_observer(Surface::Web, false);
+    web.reset("terminal")?;
+    let web_owner = web.snapshot_for_surface_with_observer(Surface::Web, ObserverView::Owner);
     let base = web_owner["terminal_snapshot"].clone();
     let deltas = web_owner["terminal_deltas"]
         .as_array()
-        .expect("terminal deltas");
+        .ok_or("terminal deltas")?;
     assert!(!deltas.is_empty(), "terminal scenario must carry deltas");
     let rebuilt = rebuild_from_snapshot(&base, deltas);
     assert_eq!(
@@ -204,7 +223,7 @@ fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() {
         web_owner["terminals"],
         "reconnect from snapshot + deltas matches full terminal projection"
     );
-    let owner_terminals = web_owner["terminals"].as_array().expect("owner terminals");
+    let owner_terminals = web_owner["terminals"].as_array().ok_or("owner terminals")?;
     let owner_unread: std::collections::BTreeMap<&str, u64> = owner_terminals
         .iter()
         .filter_map(|item| Some((item["id"].as_str()?, item["unread"].as_u64().unwrap_or(0))))
@@ -214,27 +233,27 @@ fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() {
         "unread counters are bounded"
     );
     for surface in [Surface::Web, Surface::Tui, Surface::Gui] {
-        let owner = web.snapshot_for_surface_with_observer(surface, false);
+        let owner = web.snapshot_for_surface_with_observer(surface, ObserverView::Owner);
         assert_eq!(
             owner["terminals"], web_owner["terminals"],
             "owner terminal projection parity for {surface:?}"
         );
-        let observer = web.snapshot_for_surface_with_observer(surface, true);
+        let observer = web.snapshot_for_surface_with_observer(surface, ObserverView::Observer);
         assert_eq!(observer["read_only"], true);
         assert_eq!(observer["observer"], true);
         let observer_terminals = observer["terminals"]
             .as_array()
-            .expect("observer terminals");
+            .ok_or("observer terminals")?;
         assert_eq!(observer_terminals.len(), owner_terminals.len());
         for terminal in observer_terminals {
             assert_eq!(terminal["read_only"], true);
-            let id = terminal["id"].as_str().expect("terminal id");
+            let id = terminal["id"].as_str().ok_or("terminal id")?;
             assert_eq!(
                 terminal["unread"].as_u64().unwrap_or(0),
                 owner_unread.get(id).copied().unwrap_or(0),
                 "observer sees same unread marker for {id}"
             );
-            for event in terminal["events"].as_array().expect("events") {
+            for event in terminal["events"].as_array().ok_or("events")? {
                 assert_eq!(event["read_only"], true);
             }
         }
@@ -243,7 +262,7 @@ fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() {
             &observer["terminal_snapshot"],
             observer["terminal_deltas"]
                 .as_array()
-                .expect("observer deltas"),
+                .ok_or("observer deltas")?,
         );
         assert_eq!(
             Value::Array(observer_rebuilt),
@@ -251,10 +270,11 @@ fn multi_surface_snapshot_observer_and_reconnect_are_equivalent() {
             "observer reconnect equivalence for {surface:?}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn hostile_terminal_events_and_large_reconnect_stay_bounded() {
+fn hostile_terminal_events_and_large_reconnect_stay_bounded() -> TestResult {
     let hostile = json!({
         "kind": "mystery",
         "payload": {
@@ -275,7 +295,7 @@ fn hostile_terminal_events_and_large_reconnect_stay_bounded() {
     let mut snapshot = terminal_snapshot(
         "chat",
         "chat",
-        false,
+        TerminalAccess::Writable,
         0,
         &[json!({"id": "main", "events": []})],
         &[],
@@ -290,18 +310,19 @@ fn hostile_terminal_events_and_large_reconnect_stay_bounded() {
         });
         snapshot["terminals"][0]["events"]
             .as_array_mut()
-            .expect("events")
+            .ok_or("events")?
             .push(event.clone());
         deltas.push(json!({"seq": seq, "terminal_id": "main", "event": event}));
     }
     let rebuilt = rebuild_from_snapshot(&snapshot, &deltas);
     let elapsed = started.elapsed().as_millis();
     assert_eq!(
-        rebuilt[0]["events"].as_array().expect("events").len(),
+        rebuilt[0]["events"].as_array().ok_or("events")?.len(),
         10_000
     );
     assert!(
         elapsed < 2000,
         "10k reconnect rebuild took {elapsed}ms, over 2000ms budget"
     );
+    Ok(())
 }

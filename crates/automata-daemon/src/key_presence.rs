@@ -36,6 +36,7 @@ use automata_proto::method::{KeyPresence, KeySource};
 use automata_secrets::{Broker, SecretError, Source};
 
 /// Resolve `provider` through `broker` and answer presence only.
+#[cfg(test)]
 pub fn presence(broker: &Broker, provider: &str) -> KeyPresence {
     presence_with_entry(broker, provider, None)
 }

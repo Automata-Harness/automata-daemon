@@ -154,7 +154,11 @@ fn skills_command(args: &[String]) -> ExitCode {
             }
             let text = render_skills_list(&catalog);
             output::out(&text);
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
@@ -177,7 +181,11 @@ fn skills_command(args: &[String]) -> ExitCode {
             }
             let text = render_skills_validate(&catalog);
             output::out(&text);
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         other => usage_error(&format!("unknown skills verb `{other}`")),
     }
@@ -202,24 +210,25 @@ fn tools_command(args: &[String]) -> ExitCode {
                 return usage_error("tools list takes no positional arguments");
             }
             output::out(&render_tools_list(&catalog));
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
                 return usage_error("tools show needs one package name");
             }
-            match catalog.get(&parsed.positional[0]) {
-                Some(package) => {
-                    output::out(&render_tool_show(package));
-                    ExitCode::from(OK)
-                }
-                None => {
-                    output::err(&format!(
-                        "automata extensions tools show: unknown package `{}`\n",
-                        parsed.positional[0]
-                    ));
-                    ExitCode::from(REFUSED)
-                }
+            if let Some(package) = catalog.get(&parsed.positional[0]) {
+                output::out(&render_tool_show(package));
+                ExitCode::from(OK)
+            } else {
+                output::err(&format!(
+                    "automata extensions tools show: unknown package `{}`\n",
+                    parsed.positional[0]
+                ));
+                ExitCode::from(REFUSED)
             }
         }
         "validate" => {
@@ -227,7 +236,11 @@ fn tools_command(args: &[String]) -> ExitCode {
                 return usage_error("tools validate takes no positional arguments");
             }
             output::out(&render_tools_validate(&catalog));
-            exit_for(!catalog.rejected().is_empty())
+            exit_for(if catalog.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         other => usage_error(&format!("unknown tools verb `{other}`")),
     }
@@ -266,34 +279,35 @@ fn plugins_command(args: &[String]) -> ExitCode {
                 return usage_error("plugins list takes no positional arguments");
             }
             output::out(&render_plugins_list(&catalog, &overrides, surface));
-            exit_for(!catalog.refused().is_empty())
+            exit_for(if catalog.refused().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
                 return usage_error("plugins show needs one plugin name");
             }
-            match catalog.get(&parsed.positional[0]) {
-                Some(plugin) => {
-                    if let Some(surface) = surface
-                        && !effective_applies(plugin, &overrides, surface)
-                    {
-                        output::err(&format!(
-                            "automata extensions plugins show: plugin '{}' is not active on surface `{}`\n",
-                            plugin.name(),
-                            surface.as_str()
-                        ));
-                        return ExitCode::from(REFUSED);
-                    }
-                    output::out(&render_plugin_show(plugin, &overrides));
-                    ExitCode::from(OK)
-                }
-                None => {
+            if let Some(plugin) = catalog.get(&parsed.positional[0]) {
+                if let Some(surface) = surface
+                    && !effective_applies(plugin, &overrides, surface)
+                {
                     output::err(&format!(
-                        "automata extensions plugins show: unknown plugin '{}'\n",
-                        parsed.positional[0]
+                        "automata extensions plugins show: plugin '{}' is not active on surface `{}`\n",
+                        plugin.name(),
+                        surface.as_str()
                     ));
-                    ExitCode::from(REFUSED)
+                    return ExitCode::from(REFUSED);
                 }
+                output::out(&render_plugin_show(plugin, &overrides));
+                ExitCode::from(OK)
+            } else {
+                output::err(&format!(
+                    "automata extensions plugins show: unknown plugin '{}'\n",
+                    parsed.positional[0]
+                ));
+                ExitCode::from(REFUSED)
             }
         }
         "validate" => {
@@ -302,7 +316,11 @@ fn plugins_command(args: &[String]) -> ExitCode {
             }
             let (text, invalid) = render_plugins_validate(&catalog, &overrides, surface);
             output::out(&text);
-            exit_for(!catalog.refused().is_empty() || invalid)
+            exit_for(if catalog.refused().is_empty() || invalid {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "build" => plugins_build(&parsed.root, &parsed.positional),
         "schema" => {
@@ -407,8 +425,7 @@ fn plugins_build(root: &Path, requested: &[String]) -> ExitCode {
             };
             let directory_name = directory
                 .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
+                .map_or_default(|name| name.to_string_lossy().to_string());
             if manifest.name != directory_name {
                 continue;
             }
@@ -449,7 +466,11 @@ fn plugins_build(root: &Path, requested: &[String]) -> ExitCode {
             }
         }
     }
-    exit_for(failed)
+    exit_for(if failed {
+        ExitOutcome::Refused
+    } else {
+        ExitOutcome::Ok
+    })
 }
 
 fn render_build_outcome(name: &str, outcome: &BuildOutcome) -> String {
@@ -763,24 +784,25 @@ fn mcp_command(args: &[String]) -> ExitCode {
                 return usage_error("mcp list takes no positional arguments");
             }
             output::out(&render_mcp_list(&config));
-            exit_for(!config.rejected().is_empty())
+            exit_for(if config.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         "show" => {
             if parsed.positional.len() != 1 {
                 return usage_error("mcp show needs one server name");
             }
-            match config.get(&parsed.positional[0]) {
-                Some(server) => {
-                    output::out(&render_mcp_show(server));
-                    ExitCode::from(OK)
-                }
-                None => {
-                    output::err(&format!(
-                        "automata extensions mcp show: unknown server `{}`\n",
-                        parsed.positional[0]
-                    ));
-                    ExitCode::from(REFUSED)
-                }
+            if let Some(server) = config.get(&parsed.positional[0]) {
+                output::out(&render_mcp_show(server));
+                ExitCode::from(OK)
+            } else {
+                output::err(&format!(
+                    "automata extensions mcp show: unknown server `{}`\n",
+                    parsed.positional[0]
+                ));
+                ExitCode::from(REFUSED)
             }
         }
         "validate" => {
@@ -788,7 +810,11 @@ fn mcp_command(args: &[String]) -> ExitCode {
                 return usage_error("mcp validate takes no positional arguments");
             }
             output::out(&render_mcp_validate(&config));
-            exit_for(!config.rejected().is_empty())
+            exit_for(if config.rejected().is_empty() {
+                ExitOutcome::Ok
+            } else {
+                ExitOutcome::Refused
+            })
         }
         other => usage_error(&format!("unknown mcp verb `{other}`")),
     }
@@ -818,8 +844,17 @@ fn migrate_command(args: &[String]) -> ExitCode {
     }
 }
 
-fn exit_for(refused: bool) -> ExitCode {
-    ExitCode::from(if refused { REFUSED } else { OK })
+#[derive(Clone, Copy)]
+enum ExitOutcome {
+    Ok,
+    Refused,
+}
+
+fn exit_for(outcome: ExitOutcome) -> ExitCode {
+    match outcome {
+        ExitOutcome::Ok => ExitCode::from(OK),
+        ExitOutcome::Refused => ExitCode::from(REFUSED),
+    }
 }
 
 fn render_skills_list(catalog: &SkillCatalog) -> String {
@@ -1209,7 +1244,7 @@ pub fn migrate_at(root: &Path, legacy_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(&skill_dir)
         .map_err(|error| format!("cannot create {}: {error}", skill_dir.display()))?;
     let mut skill_doc = String::from("---\n");
-    let _ = writeln!(skill_doc, "name: {}", name);
+    let _ = writeln!(skill_doc, "name: {name}");
     let _ = writeln!(skill_doc, "description: {}", yaml_scalar(description));
     if let Some(license) = license {
         let _ = writeln!(skill_doc, "license: {}", yaml_scalar(license));
@@ -1279,46 +1314,56 @@ pub fn migrate_at(root: &Path, legacy_dir: &Path) -> Result<String, String> {
     }
 
     if let Some(servers) = value.get("mcp").and_then(toml::Value::as_array) {
-        let config_path = root.join(".automata/repl-mcp.toml");
-        if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-        let mut document = if config_path.is_file() {
-            let existing = fs::read_to_string(&config_path)
-                .map_err(|error| format!("cannot read {}: {error}", config_path.display()))?;
-            toml::from_str::<toml::Value>(&existing)
-                .map_err(|error| format!("{} is not valid TOML: {error}", config_path.display()))?
-        } else {
-            toml::Value::Table(toml::map::Map::new())
-        };
-        let root_table = document
-            .as_table_mut()
-            .ok_or_else(|| "repl-mcp.toml root is not a table".to_owned())?;
-        let servers_table = root_table
-            .entry("servers".to_owned())
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-            .as_table_mut()
-            .ok_or_else(|| "repl-mcp.toml `servers` is not a table".to_owned())?;
-        for (index, raw) in servers.iter().enumerate() {
-            let table = raw
-                .as_table()
-                .ok_or_else(|| format!("legacy [[mcp]] entry {index} is not a table"))?;
-            let server_name = required_str(table, "name", "mcp.name")?;
-            let migrated = migrate_mcp_table(table, server_name)
-                .map_err(|error| format!("legacy [[mcp]] `{server_name}`: {error}"))?;
-            servers_table.insert(server_name.to_owned(), toml::Value::Table(migrated));
-        }
-        let rendered = toml::to_string(&document)
-            .map_err(|error| format!("cannot serialize repl-mcp.toml: {error}"))?;
-        automata_repl_mcp::parse_text(&rendered, &config_path, McpScope::Project)
-            .map_err(|error| format!("migrated repl-mcp.toml is invalid: {error}"))?;
-        fs::write(&config_path, rendered)
-            .map_err(|error| format!("cannot write {}: {error}", config_path.display()))?;
-        let _ = writeln!(report, "wrote {}", config_path.display());
+        migrate_mcp_servers(root, servers, &mut report)?;
     }
 
     Ok(report)
+}
+
+/// Fold the legacy `[[mcp]]` entries into `repl-mcp.toml`.
+fn migrate_mcp_servers(
+    root: &Path,
+    servers: &[toml::Value],
+    report: &mut String,
+) -> Result<(), String> {
+    let config_path = root.join(".automata/repl-mcp.toml");
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let mut document = if config_path.is_file() {
+        let existing = fs::read_to_string(&config_path)
+            .map_err(|error| format!("cannot read {}: {error}", config_path.display()))?;
+        toml::from_str::<toml::Value>(&existing)
+            .map_err(|error| format!("{} is not valid TOML: {error}", config_path.display()))?
+    } else {
+        toml::Value::Table(toml::map::Map::new())
+    };
+    let root_table = document
+        .as_table_mut()
+        .ok_or_else(|| "repl-mcp.toml root is not a table".to_owned())?;
+    let servers_table = root_table
+        .entry("servers".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+        .ok_or_else(|| "repl-mcp.toml `servers` is not a table".to_owned())?;
+    for (index, raw) in servers.iter().enumerate() {
+        let table = raw
+            .as_table()
+            .ok_or_else(|| format!("legacy [[mcp]] entry {index} is not a table"))?;
+        let server_name = required_str(table, "name", "mcp.name")?;
+        let migrated = migrate_mcp_table(table, server_name)
+            .map_err(|error| format!("legacy [[mcp]] `{server_name}`: {error}"))?;
+        servers_table.insert(server_name.to_owned(), toml::Value::Table(migrated));
+    }
+    let rendered = toml::to_string(&document)
+        .map_err(|error| format!("cannot serialize repl-mcp.toml: {error}"))?;
+    automata_repl_mcp::parse_text(&rendered, &config_path, McpScope::Project)
+        .map_err(|error| format!("migrated repl-mcp.toml is invalid: {error}"))?;
+    fs::write(&config_path, rendered)
+        .map_err(|error| format!("cannot write {}: {error}", config_path.display()))?;
+    let _ = writeln!(report, "wrote {}", config_path.display());
+    Ok(())
 }
 
 fn required_str<'a>(
@@ -1357,14 +1402,13 @@ fn render_tool_manifest(
     let requirements: Vec<String> = python
         .get("requirements")
         .and_then(toml::Value::as_array)
-        .map(|values| {
+        .map_or_default(|values| {
             values
                 .iter()
                 .filter_map(toml::Value::as_str)
                 .map(toml_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let _ = writeln!(manifest, "requirements = [{}]", requirements.join(", "));
     manifest.push('\n');
     let mut names: Vec<&String> = tools.keys().collect();
@@ -1393,14 +1437,13 @@ fn render_tool_manifest(
         let filesystem: Vec<String> = permissions
             .get("filesystem")
             .and_then(toml::Value::as_array)
-            .map(|values| {
+            .map_or_default(|values| {
                 values
                     .iter()
                     .filter_map(toml::Value::as_str)
                     .map(toml_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let _ = writeln!(manifest, "filesystem = [{}]", filesystem.join(", "));
         let _ = writeln!(
             manifest,
@@ -1877,8 +1920,7 @@ credential = "mcp.docs"
             entries
                 .iter()
                 .any(|path| path.is_dir() && path.join("metadata.json").is_file()),
-            "build metadata recorded under {:?}",
-            entries
+            "build metadata recorded under {entries:?}"
         );
         assert!(
             !root.join(".automata/plugins/demo/demo").exists(),

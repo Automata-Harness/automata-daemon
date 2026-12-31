@@ -1650,64 +1650,68 @@ fn plugins_validate_cli_accepts_v2_manifest_and_refuses_unknown_capability()
     Ok(())
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end OAuth flow covers login, refresh and logout against the fake server"
-)]
-fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::{BufRead, BufReader, Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex};
+fn read_http_request(stream: &mut std::net::TcpStream) -> Result<(String, String), std::io::Error> {
+    use std::io::Read as _;
     use std::time::Duration;
 
-    fn read_http_request(stream: &mut TcpStream) -> Result<(String, String), std::io::Error> {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut data = Vec::new();
-        let mut chunk = [0_u8; 1024];
-        let header_end = loop {
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "eof before headers",
-                ));
-            }
-            data.extend_from_slice(&chunk[..read]);
-            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-                break position + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&data[..header_end]).into_owned();
-        let length = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while data.len() < header_end + length {
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            data.extend_from_slice(&chunk[..read]);
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    let header_end = loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof before headers",
+            ));
         }
-        let body = String::from_utf8_lossy(&data[header_end..]).into_owned();
-        let target = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or_default()
-            .to_owned();
-        Ok((target, body))
+        data.extend_from_slice(&chunk[..read]);
+        if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..header_end]).into_owned();
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while data.len() < header_end + length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..read]);
     }
+    let body = String::from_utf8_lossy(&data[header_end..]).into_owned();
+    let target = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_owned();
+    Ok((target, body))
+}
+
+type OAuthRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+type FakeOAuthServer = (
+    u16,
+    OAuthRequests,
+    std::thread::JoinHandle<Result<(), String>>,
+);
+
+fn start_fake_oauth_server() -> Result<FakeOAuthServer, Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
 
     let server = TcpListener::bind("127.0.0.1:0")?;
     let port = server.local_addr()?.port();
-    let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let requests: OAuthRequests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
     let server_thread = std::thread::spawn(move || -> Result<(), String> {
         for _ in 0..3 {
@@ -1741,11 +1745,11 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
         }
         Ok(())
     });
+    Ok((port, requests, server_thread))
+}
 
-    let dir = TempDir::new("auth-oauth")?;
-    let home = dir.path();
-    std::fs::create_dir_all(home.join(".automata"))?;
-    let login_args = vec![
+fn oauth_login_args(port: u16) -> Vec<String> {
+    vec![
         "auth".to_owned(),
         "login".to_owned(),
         "demo".to_owned(),
@@ -1763,9 +1767,17 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
         "openid".to_owned(),
         "--scope".to_owned(),
         "offline_access".to_owned(),
-    ];
+    ]
+}
+
+fn start_oauth_login(
+    home: &Path,
+    args: &[String],
+) -> Result<(std::process::Child, Vec<String>, String), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader};
+
     let mut child = Command::new(BIN)
-        .args(&login_args)
+        .args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home)
         .stdout(Stdio::piped())
@@ -1782,10 +1794,19 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
         }
         lines.push(line.clone());
         if line.trim_start().starts_with("http://") {
-            auth_url = line.trim().to_owned();
+            line.trim().clone_into(&mut auth_url);
             break;
         }
     }
+    Ok((child, lines, auth_url))
+}
+
+fn complete_oauth_callback(
+    auth_url: &str,
+) -> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
     assert!(auth_url.contains("code_challenge="), "{auth_url}");
     assert!(
         auth_url.contains("code_challenge_method=S256"),
@@ -1803,7 +1824,7 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
     }
     let redirect_uri = params.get("redirect_uri").ok_or("redirect_uri")?;
     let state = params.get("state").ok_or("state")?;
-    let challenge = params.get("code_challenge").ok_or("challenge")?;
+    params.get("code_challenge").ok_or("challenge")?;
     let authority = redirect_uri
         .strip_prefix("http://")
         .ok_or("loopback redirect")?
@@ -1822,7 +1843,16 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
         callback_reply.starts_with("HTTP/1.1 200"),
         "{callback_reply}"
     );
+    Ok(params)
+}
 
+fn assert_login_completed(
+    child: std::process::Child,
+    lines: &[String],
+    home: &Path,
+    requests: &OAuthRequests,
+    params: &std::collections::BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let output = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let printed = lines.join("");
@@ -1835,9 +1865,10 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
         .split('&')
         .find_map(|pair| pair.strip_prefix("code_verifier="))
         .ok_or("code_verifier")?;
+    let challenge = params.get("code_challenge").ok_or("challenge")?;
     assert_eq!(
         automata_secrets::oauth::pkce_challenge(verifier),
-        *challenge
+        challenge.to_owned()
     );
     assert!(login_form.contains("code=code-123"), "{login_form}");
 
@@ -1854,7 +1885,10 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+    Ok(())
+}
 
+fn assert_refresh_and_logout(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let refresh = Command::new(BIN)
         .args(["auth", "refresh", "demo"])
         .env("HOME", home)
@@ -1885,7 +1919,20 @@ fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::
     assert!(!credentials.contains("access-2"), "{credentials}");
     let metadata = std::fs::read_to_string(home.join(".automata/oauth-tokens.toml"))?;
     assert!(!metadata.contains("refresh-2"), "{metadata}");
+    Ok(())
+}
 
+#[test]
+fn auth_login_refresh_logout_with_pkce_fake_server() -> Result<(), Box<dyn std::error::Error>> {
+    let (port, requests, server_thread) = start_fake_oauth_server()?;
+    let dir = TempDir::new("auth-oauth")?;
+    let home = dir.path();
+    std::fs::create_dir_all(home.join(".automata"))?;
+    let args = oauth_login_args(port);
+    let (child, lines, auth_url) = start_oauth_login(home, &args)?;
+    let params = complete_oauth_callback(&auth_url)?;
+    assert_login_completed(child, &lines, home, &requests, &params)?;
+    assert_refresh_and_logout(home)?;
     server_thread
         .join()
         .map_err(|_| "OAuth server thread panicked")?

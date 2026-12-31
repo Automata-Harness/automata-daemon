@@ -107,7 +107,9 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn temp(label: &str) -> PathBuf {
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    fn temp(label: &str) -> std::io::Result<PathBuf> {
         let dir = PathBuf::from("/tmp/opencode").join(format!(
             "automata-checkpoint-{label}-{}-{}",
             std::process::id(),
@@ -115,11 +117,11 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos())
         ));
-        fs::create_dir_all(&dir).expect("temp");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn git(root: &PathBuf, args: &[&str]) {
+    fn git(root: &PathBuf, args: &[&str]) -> std::io::Result<()> {
         let status = Command::new("git")
             .arg("-C")
             .arg(root)
@@ -128,51 +130,47 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .status()
-            .expect("git");
+            .status()?;
         assert!(status.success(), "git {args:?}");
+        Ok(())
     }
 
     #[test]
-    fn capture_and_restore_tracked_and_untracked_files_with_limits() {
-        let root = temp("restore");
-        git(&root, &["init", "-q"]);
-        fs::write(root.join("tracked.txt"), "one").expect("tracked");
-        git(&root, &["add", "tracked.txt"]);
-        git(&root, &["commit", "-q", "-m", "init"]);
-        let first = capture(&root).expect("capture");
+    fn capture_and_restore_tracked_and_untracked_files_with_limits() -> TestResult {
+        let root = temp("restore")?;
+        git(&root, &["init", "-q"])?;
+        fs::write(root.join("tracked.txt"), "one")?;
+        git(&root, &["add", "tracked.txt"])?;
+        git(&root, &["commit", "-q", "-m", "init"])?;
+        let first = capture(&root)?;
         assert_eq!(first.tracked, 1);
         assert_eq!(first.untracked, 0);
-        fs::create_dir_all(root.join(".automata")).expect("marker");
-        fs::write(root.join(".gitignore"), ".automata/").expect("ignore");
-        fs::write(root.join("tracked.txt"), "two").expect("modify");
-        fs::write(root.join("new-untracked.txt"), "later").expect("untracked");
-        restore(&root, &first).expect("restore");
-        assert_eq!(
-            fs::read_to_string(root.join("tracked.txt")).expect("read"),
-            "one"
-        );
+        fs::create_dir_all(root.join(".automata"))?;
+        fs::write(root.join(".gitignore"), ".automata/")?;
+        fs::write(root.join("tracked.txt"), "two")?;
+        fs::write(root.join("new-untracked.txt"), "later")?;
+        restore(&root, &first)?;
+        assert_eq!(fs::read_to_string(root.join("tracked.txt"))?, "one");
         assert!(
             root.join("new-untracked.txt").exists(),
             "untracked file created after checkpoint remains: {LIMITATIONS}"
         );
-        fs::write(root.join("late.txt"), "captured later").expect("late");
-        let second = capture(&root).expect("second capture");
+        fs::write(root.join("late.txt"), "captured later")?;
+        let second = capture(&root)?;
         assert!(second.untracked >= 1);
-        fs::remove_file(root.join("late.txt")).expect("remove");
-        restore(&root, &second).expect("second restore");
-        assert_eq!(
-            fs::read_to_string(root.join("late.txt")).expect("restored untracked"),
-            "captured later"
-        );
-        fs::remove_dir_all(&root).expect("cleanup");
+        fs::remove_file(root.join("late.txt"))?;
+        restore(&root, &second)?;
+        assert_eq!(fs::read_to_string(root.join("late.txt"))?, "captured later");
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
-    fn capture_refuses_a_non_git_directory() {
-        let root = temp("nongit");
-        let error = capture(&root).expect_err("non-git workspace refused");
+    fn capture_refuses_a_non_git_directory() -> TestResult {
+        let root = temp("nongit")?;
+        let error = capture(&root).err().ok_or("non-git workspace accepted")?;
         assert!(error.contains("Git repository"), "{error}");
-        fs::remove_dir_all(&root).expect("cleanup");
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

@@ -7,7 +7,9 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use automata_proto::method::QueueDispatchView;
@@ -115,7 +117,7 @@ impl PromptQueue {
 
     /// An in-memory queue for daemons without durable storage.
     #[must_use]
-    pub fn in_memory() -> Self {
+    pub const fn in_memory() -> Self {
         Self {
             path: None,
             inner: Mutex::new(Inner {
@@ -168,6 +170,7 @@ impl PromptQueue {
     ///
     /// # Errors
     /// Returns a message when the state cannot be persisted.
+    #[cfg(test)]
     pub fn enqueue(&self, text: impl Into<String>, now_ms: i64) -> Result<QueuedPrompt, String> {
         self.enqueue_with_mode(text, QueueMode::Queue, now_ms)
     }
@@ -199,6 +202,7 @@ impl PromptQueue {
         };
         inner.items.push(prompt.clone());
         self.persist(&inner)?;
+        drop(inner);
         Ok(prompt)
     }
 
@@ -237,6 +241,7 @@ impl PromptQueue {
         };
         let prompt = inner.items.remove(position);
         self.persist(&inner)?;
+        drop(inner);
         Ok(prompt)
     }
 
@@ -276,6 +281,7 @@ impl PromptQueue {
         }
         let updated = item.clone();
         self.persist(&inner)?;
+        drop(inner);
         Ok(updated)
     }
 
@@ -290,7 +296,9 @@ impl PromptQueue {
             .map_err(|_| String::from("queue lock poisoned"))?;
         inner.items.clear();
         inner.paused = None;
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Pause dispatch with a human-readable reason.
@@ -303,7 +311,9 @@ impl PromptQueue {
             .lock()
             .map_err(|_| String::from("queue lock poisoned"))?;
         inner.paused = Some(reason.into());
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Lift the pause so `claim_next` may dispatch again.
@@ -316,7 +326,9 @@ impl PromptQueue {
             .lock()
             .map_err(|_| String::from("queue lock poisoned"))?;
         inner.paused = None;
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Claim the oldest unclaimed prompt, persisting the claim before returning.
@@ -343,6 +355,7 @@ impl PromptQueue {
         inner.items[position].claim = Some(claim.clone());
         let prompt = inner.items[position].clone();
         self.persist(&inner)?;
+        drop(inner);
         Ok(Some(Claim { prompt, claim }))
     }
 
@@ -373,6 +386,7 @@ impl PromptQueue {
         if !claims.is_empty() {
             self.persist(&inner)?;
         }
+        drop(inner);
         Ok(claims)
     }
 
@@ -412,7 +426,9 @@ impl PromptQueue {
             return Err(format!("no claimed prompt for {claim}"));
         };
         item.dispatch = Some(dispatch);
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Finish a claim. `Completed` removes the item and keeps draining; `Failed`
@@ -446,7 +462,9 @@ impl PromptQueue {
                 inner.paused = Some(reason);
             }
         }
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 
     /// Recover after daemon restart: pausing every non-empty queue and returning
@@ -473,7 +491,9 @@ impl PromptQueue {
         } else {
             String::from("daemon restarted; review the queue before resuming")
         });
-        self.persist(&inner)
+        let result = self.persist(&inner);
+        drop(inner);
+        result
     }
 }
 
@@ -568,6 +588,7 @@ fn parse(text: &str) -> Result<Inner, String> {
 
 /// Ensure a path is absolute and directed at a per-session queue file.
 #[must_use]
+#[cfg(test)]
 pub fn queue_path(state_root: &Path, session: &str) -> PathBuf {
     state_root
         .join("sessions")
@@ -581,7 +602,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn temp(label: &str) -> PathBuf {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn temp(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let dir = PathBuf::from("/tmp/opencode").join(format!(
             "automata-queue-{label}-{}-{}",
             std::process::id(),
@@ -589,207 +612,313 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |t| t.as_nanos())
         ));
-        fs::create_dir_all(&dir).expect("create temp");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn cleanup(dir: &PathBuf) {
-        fs::remove_dir_all(dir).expect("cleanup temp");
+    fn cleanup(dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
-    fn enqueue_claim_and_completion_persist_in_fifo_order() {
-        let dir = temp("fifo");
+    fn enqueue_claim_and_completion_persist_in_fifo_order() -> TestResult {
+        let dir = temp("fifo")?;
         let path = queue_path(&dir, "sess_1");
-        let queue = PromptQueue::open(path.clone()).expect("open");
-        queue.enqueue("first", 1).expect("enqueue");
-        queue.enqueue("second", 2).expect("enqueue");
-        let claim = queue.claim_next().expect("claim").expect("some");
+        let queue = PromptQueue::open(path.clone()).map_err(|error| format!("open: {error}"))?;
+        queue
+            .enqueue("first", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        queue
+            .enqueue("second", 2)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let claim = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         assert_eq!(claim.prompt.text, "first");
         assert!(claim.prompt.claim.is_some());
         // A fresh instance must see the write-ahead claim, not a queued item.
-        let reopened = PromptQueue::open(path.clone()).expect("reopen");
-        let (items, paused) = reopened.list().expect("list");
+        let reopened = PromptQueue::open(path).map_err(|error| format!("reopen: {error}"))?;
+        let (items, paused) = reopened.list().map_err(|error| format!("list: {error}"))?;
         assert_eq!(paused, None);
         assert!(items[0].claim.is_some());
         assert!(
-            reopened.claim_next().expect("claim").is_none(),
+            reopened
+                .claim_next()
+                .map_err(|error| format!("claim: {error}"))?
+                .is_none(),
             "one claim at a time per item"
         );
         queue
             .finish_claim(&claim.claim, ClaimOutcome::Completed)
-            .expect("finish");
-        let next = queue.claim_next().expect("claim").expect("second");
+            .map_err(|error| format!("finish: {error}"))?;
+        let next = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("second")?;
         assert_eq!(next.prompt.text, "second");
-        cleanup(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn failure_pauses_remaining_and_resume_continues() {
-        let dir = temp("pause");
-        let queue = PromptQueue::open(queue_path(&dir, "s")).expect("open");
-        queue.enqueue("one", 1).expect("enqueue");
-        queue.enqueue("two", 2).expect("enqueue");
-        let first = queue.claim_next().expect("claim").expect("some");
+    fn failure_pauses_remaining_and_resume_continues() -> TestResult {
+        let dir = temp("pause")?;
+        let queue =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("open: {error}"))?;
+        queue
+            .enqueue("one", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        queue
+            .enqueue("two", 2)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let first = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         queue
             .finish_claim(
                 &first.claim,
                 ClaimOutcome::Failed(String::from("run failed")),
             )
-            .expect("finish");
-        let (items, paused) = queue.list().expect("list");
+            .map_err(|error| format!("finish: {error}"))?;
+        let (items, paused) = queue.list().map_err(|error| format!("list: {error}"))?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "two");
         assert_eq!(paused.as_deref(), Some("run failed"));
-        assert!(queue.claim_next().expect("claim").is_none());
-        queue.resume().expect("resume");
-        let second = queue.claim_next().expect("claim").expect("some");
+        assert!(
+            queue
+                .claim_next()
+                .map_err(|error| format!("claim: {error}"))?
+                .is_none()
+        );
+        queue.resume().map_err(|error| format!("resume: {error}"))?;
+        let second = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         assert_eq!(second.prompt.text, "two");
-        cleanup(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn restart_recovery_pauses_and_does_not_auto_redispatch_claims() {
-        let dir = temp("recover");
+    fn restart_recovery_pauses_and_does_not_auto_redispatch_claims() -> TestResult {
+        let dir = temp("recover")?;
         let path = queue_path(&dir, "s");
-        let queue = PromptQueue::open(path.clone()).expect("open");
-        queue.enqueue("one", 1).expect("enqueue");
-        let claimed = queue.claim_next().expect("claim").expect("some");
+        let queue = PromptQueue::open(path.clone()).map_err(|error| format!("open: {error}"))?;
+        queue
+            .enqueue("one", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let claimed = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         assert!(claimed.prompt.claim.is_some());
-        let restarted = PromptQueue::open(path).expect("reopen");
-        restarted.recover_after_restart().expect("recover");
-        let (items, paused) = restarted.list().expect("list");
+        let restarted = PromptQueue::open(path).map_err(|error| format!("reopen: {error}"))?;
+        restarted
+            .recover_after_restart()
+            .map_err(|error| format!("recover: {error}"))?;
+        let (items, paused) = restarted.list().map_err(|error| format!("list: {error}"))?;
         assert_eq!(items[0].claim, None);
         assert!(paused.is_some());
         assert!(
-            restarted.claim_next().expect("claim").is_none(),
+            restarted
+                .claim_next()
+                .map_err(|error| format!("claim: {error}"))?
+                .is_none(),
             "paused after restart"
         );
-        restarted.resume().expect("resume");
+        restarted
+            .resume()
+            .map_err(|error| format!("resume: {error}"))?;
         assert_eq!(
             restarted
                 .claim_next()
-                .expect("claim")
-                .expect("some")
+                .map_err(|error| format!("claim: {error}"))?
+                .ok_or("some")?
                 .prompt
                 .text,
             "one"
         );
-        cleanup(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn take_by_id_removes_only_unclaimed_items() {
-        let dir = temp("take");
-        let queue = PromptQueue::open(queue_path(&dir, "s")).expect("open");
-        let first = queue.enqueue("one", 1).expect("enqueue");
-        let second = queue.enqueue("two", 2).expect("enqueue");
-        let claim = queue.claim_next().expect("claim").expect("some");
+    fn take_by_id_removes_only_unclaimed_items() -> TestResult {
+        let dir = temp("take")?;
+        let queue =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("open: {error}"))?;
+        let first = queue
+            .enqueue("one", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let second = queue
+            .enqueue("two", 2)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let claim = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         assert!(
             queue.take(Some(&first.id)).is_err(),
             "claimed item cannot be taken"
         );
         queue
             .finish_claim(&claim.claim, ClaimOutcome::Completed)
-            .expect("finish");
-        let taken = queue.take(Some(&second.id)).expect("take second");
+            .map_err(|error| format!("finish: {error}"))?;
+        let taken = queue
+            .take(Some(&second.id))
+            .map_err(|error| format!("take second: {error}"))?;
         assert_eq!(taken.text, "two");
-        assert_eq!(queue.list().expect("list").0.len(), 0);
-        cleanup(&dir);
+        assert_eq!(
+            queue
+                .list()
+                .map_err(|error| format!("list: {error}"))?
+                .0
+                .len(),
+            0
+        );
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn update_edits_unclaimed_items_and_refuses_claimed_ones() {
+    fn update_edits_unclaimed_items_and_refuses_claimed_ones() -> TestResult {
         use super::QueueMode;
-        let dir = temp("update");
-        let queue = PromptQueue::open(queue_path(&dir, "s")).expect("open");
-        let first = queue.enqueue("one", 1).expect("enqueue");
-        let second = queue.enqueue("two", 2).expect("enqueue");
-        let claim = queue.claim_next().expect("claim").expect("some");
+        let dir = temp("update")?;
+        let queue =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("open: {error}"))?;
+        let first = queue
+            .enqueue("one", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let second = queue
+            .enqueue("two", 2)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let claim = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         assert!(
             queue.update(&first.id, "edited", None).is_err(),
             "a claimed item cannot be edited"
         );
         let updated = queue
             .update(&second.id, "edited two", Some(QueueMode::NextRound))
-            .expect("update second");
+            .map_err(|error| format!("update second: {error}"))?;
         assert_eq!(updated.text, "edited two");
         assert_eq!(updated.mode, QueueMode::NextRound);
         assert_eq!(updated.attachments, Vec::<String>::new());
         assert!(queue.update("missing", "x", None).is_err());
         assert!(queue.update(&second.id, "   ", None).is_err());
-        let reopened = PromptQueue::open(queue_path(&dir, "s")).expect("reopen");
-        let (items, _) = reopened.list().expect("list");
+        let reopened =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("reopen: {error}"))?;
+        let (items, _) = reopened.list().map_err(|error| format!("list: {error}"))?;
         let saved = items
             .iter()
             .find(|item| item.id == second.id)
-            .expect("second saved");
+            .ok_or("second saved")?;
         assert_eq!(saved.text, "edited two");
         assert_eq!(saved.mode, QueueMode::NextRound);
         queue
             .finish_claim(&claim.claim, ClaimOutcome::Completed)
-            .expect("finish");
-        cleanup(&dir);
+            .map_err(|error| format!("finish: {error}"))?;
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn next_round_items_do_not_dispatch_as_new_runs_and_are_claimed_separately() {
+    fn next_round_items_do_not_dispatch_as_new_runs_and_are_claimed_separately() -> TestResult {
         use super::QueueMode;
-        let dir = temp("modes");
-        let queue = PromptQueue::open(queue_path(&dir, "s")).expect("open");
-        let normal = queue.enqueue("next run", 1).expect("enqueue");
+        let dir = temp("modes")?;
+        let queue =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("open: {error}"))?;
+        let normal = queue
+            .enqueue("next run", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
         let round = queue
             .enqueue_with_mode("interject", QueueMode::NextRound, 2)
-            .expect("enqueue round");
+            .map_err(|error| format!("enqueue round: {error}"))?;
         assert_eq!(normal.mode, QueueMode::Queue);
         assert_eq!(round.mode, QueueMode::NextRound);
-        assert!(queue.has_undelivered_next_round().expect("query"));
-        let run_claim = queue.claim_next().expect("claim").expect("run claim");
+        assert!(
+            queue
+                .has_undelivered_next_round()
+                .map_err(|error| format!("query: {error}"))?
+        );
+        let run_claim = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("run claim")?;
         assert_eq!(
             run_claim.prompt.id, normal.id,
             "claim_next must skip next_round"
         );
-        let round_claims = queue.claim_next_round().expect("round claims");
+        let round_claims = queue
+            .claim_next_round()
+            .map_err(|error| format!("round claims: {error}"))?;
         assert_eq!(round_claims.len(), 1);
         assert_eq!(round_claims[0].prompt.text, "interject");
-        assert!(!queue.has_undelivered_next_round().expect("query"));
+        assert!(
+            !queue
+                .has_undelivered_next_round()
+                .map_err(|error| format!("query: {error}"))?
+        );
         queue
             .finish_claim(&round_claims[0].claim, ClaimOutcome::Completed)
-            .expect("finish round");
+            .map_err(|error| format!("finish round: {error}"))?;
         queue
             .finish_claim(&run_claim.claim, ClaimOutcome::Completed)
-            .expect("finish run");
-        let reopened = PromptQueue::open(queue_path(&dir, "s")).expect("reopen");
-        assert_eq!(reopened.list().expect("list").0.len(), 0);
-        cleanup(&dir);
+            .map_err(|error| format!("finish run: {error}"))?;
+        let reopened =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("reopen: {error}"))?;
+        assert_eq!(
+            reopened
+                .list()
+                .map_err(|error| format!("list: {error}"))?
+                .0
+                .len(),
+            0
+        );
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn queued_prompts_retain_immutable_attachment_refs_across_reopen() {
-        let dir = temp("attachments");
+    fn queued_prompts_retain_immutable_attachment_refs_across_reopen() -> TestResult {
+        let dir = temp("attachments")?;
         let digest = "a".repeat(64);
         let other = "b".repeat(64);
-        let queue = PromptQueue::open(queue_path(&dir, "s")).expect("open");
+        let queue =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("open: {error}"))?;
         let item = queue
             .enqueue(
                 format!("look @attachment:{digest} (shot.png) and @attachment:{other} and @attachment:{digest}"),
                 5,
             )
-            .expect("enqueue");
+            .map_err(|error| format!("enqueue: {error}"))?;
         assert_eq!(item.attachments, vec![digest.clone(), other.clone()]);
-        let reopened = PromptQueue::open(queue_path(&dir, "s")).expect("reopen");
-        let (items, _) = reopened.list().expect("list");
+        let reopened =
+            PromptQueue::open(queue_path(&dir, "s")).map_err(|error| format!("reopen: {error}"))?;
+        let (items, _) = reopened.list().map_err(|error| format!("list: {error}"))?;
         assert_eq!(items[0].attachments, vec![digest, other]);
-        cleanup(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn dispatch_settings_are_persisted_and_cleared_when_not_started() {
-        let dir = temp("dispatch-settings");
+    fn dispatch_settings_are_persisted_and_cleared_when_not_started() -> TestResult {
+        let dir = temp("dispatch-settings")?;
         let path = queue_path(&dir, "sess_1");
-        let queue = PromptQueue::open(path.clone()).expect("open");
-        queue.enqueue("first", 1).expect("enqueue");
-        let claim = queue.claim_next().expect("claim").expect("some");
+        let queue = PromptQueue::open(path.clone()).map_err(|error| format!("open: {error}"))?;
+        queue
+            .enqueue("first", 1)
+            .map_err(|error| format!("enqueue: {error}"))?;
+        let claim = queue
+            .claim_next()
+            .map_err(|error| format!("claim: {error}"))?
+            .ok_or("some")?;
         let settings = automata_proto::method::QueueDispatchView {
             model: String::from("deepseek-flash"),
             effort: Some(String::from("high")),
@@ -798,22 +927,23 @@ mod tests {
         };
         queue
             .annotate_dispatch(&claim.claim, settings.clone())
-            .expect("annotate");
-        let reopened = PromptQueue::open(path.clone()).expect("reopen");
-        let (items, _) = reopened.list().expect("list");
+            .map_err(|error| format!("annotate: {error}"))?;
+        let reopened = PromptQueue::open(path).map_err(|error| format!("reopen: {error}"))?;
+        let (items, _) = reopened.list().map_err(|error| format!("list: {error}"))?;
         assert_eq!(items[0].dispatch.as_ref(), Some(&settings));
         reopened
             .finish_claim(
                 &claim.claim,
                 ClaimOutcome::NotStarted(String::from("refused")),
             )
-            .expect("not started");
-        let (items, paused) = reopened.list().expect("list");
+            .map_err(|error| format!("not started: {error}"))?;
+        let (items, paused) = reopened.list().map_err(|error| format!("list: {error}"))?;
         assert!(
             items[0].dispatch.is_none(),
             "returned item drops stale dispatch settings"
         );
         assert!(paused.is_some());
-        cleanup(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 }

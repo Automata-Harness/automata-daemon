@@ -541,59 +541,15 @@ where
 
     while let Some(arg) = args.next() {
         let arg = arg.as_ref();
+        if apply_option(&mut options, arg, &mut args)? {
+            continue;
+        }
         match arg {
             "-h" | "--help" => return Ok(None),
             "--provider" => provider = value(&mut args, "--provider")?,
             "--model" => model = Some(value(&mut args, "--model")?),
             "--root" | "--cwd" => root = PathBuf::from(value(&mut args, arg)?),
             "--session" => session = value(&mut args, "--session")?,
-            "--output" => {
-                options.output = OutputMode::parse(&value(&mut args, "--output")?)?;
-            }
-            "--config" => options.config = Some(PathBuf::from(value(&mut args, "--config")?)),
-            "--permission-profile" => {
-                options.permission_profile =
-                    PermissionProfile::parse(&value(&mut args, "--permission-profile")?)?;
-            }
-            "--attach" => {
-                let attachment = value(&mut args, "--attach")?;
-                if attachment.is_empty() {
-                    return Err(String::from("`--attach` needs a non-empty path or URL"));
-                }
-                options.attachments.push(attachment);
-            }
-            "--create" => options.create = true,
-            "--resume" => options.resume = Some(value(&mut args, "--resume")?),
-            "--continue" => options.continue_session = true,
-            "--fork" => options.fork = Some(value(&mut args, "--fork")?),
-            "--fallback-model" => {
-                options.fallback_model = Some(value(&mut args, "--fallback-model")?);
-            }
-            "--max-time" => {
-                let text = value(&mut args, "--max-time")?;
-                options.max_time_ms =
-                    Some(text.parse::<u64>().map_err(|_| {
-                        format!("`--max-time {text}` is not a number of milliseconds")
-                    })?);
-            }
-            "--max-tokens" => {
-                let text = value(&mut args, "--max-tokens")?;
-                options.max_tokens = Some(text.parse::<u64>().map_err(|_| {
-                    format!("`--max-tokens {text}` is not a count of weighted tokens")
-                })?);
-            }
-            "--max-tool-calls" => {
-                let text = value(&mut args, "--max-tool-calls")?;
-                options.max_tool_calls = Some(text.parse::<u32>().map_err(|_| {
-                    format!("`--max-tool-calls {text}` is not a count of dispatches")
-                })?);
-            }
-            "--cancel-after" => {
-                let text = value(&mut args, "--cancel-after")?;
-                options.cancel_after_ms = Some(text.parse::<u64>().map_err(|_| {
-                    format!("`--cancel-after {text}` is not a number of milliseconds")
-                })?);
-            }
             "--workflow" => workflow = Some(value(&mut args, "--workflow")?),
             "--item" => item = Some(value(&mut args, "--item")?),
             "--effort" => {
@@ -642,9 +598,96 @@ where
     if turns == 0 {
         return Err(String::from("`--turns 0` would make no model call at all"));
     }
-    match (&workflow, &item) {
+    check_workflow_item(workflow.as_deref(), item.as_deref())?;
+
+    Ok(Some(Invocation {
+        task,
+        provider,
+        model,
+        root,
+        session,
+        turns,
+        allow_failed_calls,
+        network,
+        flags,
+        allow,
+        workflow,
+        item,
+        effort,
+        options,
+    }))
+}
+
+/// Apply one option that only fills in the `RunOptions` table.
+///
+/// Returns false when the argument is not one of those options, so the caller
+/// can keep matching the flags that bind a top-level field.
+fn apply_option<I, S>(options: &mut RunOptions, arg: &str, args: &mut I) -> Result<bool, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    match arg {
+        "--output" => {
+            options.output = OutputMode::parse(&value(args, "--output")?)?;
+        }
+        "--config" => options.config = Some(PathBuf::from(value(args, "--config")?)),
+        "--permission-profile" => {
+            options.permission_profile =
+                PermissionProfile::parse(&value(args, "--permission-profile")?)?;
+        }
+        "--attach" => {
+            let attachment = value(args, "--attach")?;
+            if attachment.is_empty() {
+                return Err(String::from("`--attach` needs a non-empty path or URL"));
+            }
+            options.attachments.push(attachment);
+        }
+        "--create" => options.create = true,
+        "--resume" => options.resume = Some(value(args, "--resume")?),
+        "--continue" => options.continue_session = true,
+        "--fork" => options.fork = Some(value(args, "--fork")?),
+        "--fallback-model" => {
+            options.fallback_model = Some(value(args, "--fallback-model")?);
+        }
+        "--max-time" => {
+            let text = value(args, "--max-time")?;
+            options.max_time_ms = Some(
+                text.parse::<u64>()
+                    .map_err(|_| format!("`--max-time {text}` is not a number of milliseconds"))?,
+            );
+        }
+        "--max-tokens" => {
+            let text = value(args, "--max-tokens")?;
+            options.max_tokens =
+                Some(text.parse::<u64>().map_err(|_| {
+                    format!("`--max-tokens {text}` is not a count of weighted tokens")
+                })?);
+        }
+        "--max-tool-calls" => {
+            let text = value(args, "--max-tool-calls")?;
+            options.max_tool_calls =
+                Some(text.parse::<u32>().map_err(|_| {
+                    format!("`--max-tool-calls {text}` is not a count of dispatches")
+                })?);
+        }
+        "--cancel-after" => {
+            let text = value(args, "--cancel-after")?;
+            options.cancel_after_ms =
+                Some(text.parse::<u64>().map_err(|_| {
+                    format!("`--cancel-after {text}` is not a number of milliseconds")
+                })?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Validate the workflow and board item pair before a run.
+fn check_workflow_item(workflow: Option<&str>, item: Option<&str>) -> Result<(), String> {
+    match (workflow, item) {
         (Some(name), Some(id)) => {
-            automata_plan::workflow::WorkflowName::parse(name.as_str())
+            automata_plan::workflow::WorkflowName::parse(name)
                 .map_err(|error| format!("`--workflow {name}` is not a workflow name: {error}"))?;
             check_item_id(id)?;
         }
@@ -663,22 +706,7 @@ where
         (None, None) => {}
     }
 
-    Ok(Some(Invocation {
-        effort,
-        task,
-        provider,
-        model,
-        root,
-        session,
-        turns,
-        allow_failed_calls,
-        network,
-        flags,
-        allow,
-        workflow,
-        item,
-        options,
-    }))
+    Ok(())
 }
 
 /// Validate the session and automation option combination before a run.
@@ -1504,7 +1532,7 @@ fn rewrite_request_model(request: &HttpRequest, model: &str) -> HttpRequest {
 
 /// Whether a transport error is a pre-response transient class a fallback can
 /// retry.
-fn fallback_eligible(error: &Error) -> bool {
+const fn fallback_eligible(error: &Error) -> bool {
     matches!(
         error,
         Error::RateLimited { .. } | Error::Server { .. } | Error::Transport { .. } | Error::Net(_)
@@ -1731,7 +1759,7 @@ impl std::error::Error for StartError {}
 /// arm is [`Refusal::NoAdapter`]. Every config kind has an adapter today, and
 /// every adapter now has a transport, so that refusal is the mapping's seam
 /// rather than a path a released binary takes.
-pub fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
+pub const fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
     match kind {
         ProviderKind::Openai => Ok(AdapterKind::Openai),
         ProviderKind::Anthropic => Ok(AdapterKind::Anthropic),
@@ -1742,7 +1770,7 @@ pub fn adapter_kind(kind: ProviderKind) -> Result<AdapterKind, Refusal> {
 }
 
 /// The config vocabulary's name for a kind, for a report.
-pub fn config_kind_label(kind: ProviderKind) -> &'static str {
+pub const fn config_kind_label(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Openai => "openai",
         ProviderKind::Anthropic => "anthropic",
@@ -1785,7 +1813,7 @@ pub fn admit_entry(
 /// stated for every kind rather than defaulted. This is the build fact; whether
 /// an *entry* can be called also needs its `base_url`, which is a different
 /// sentence ([`StartError::NoEndpoint`]).
-pub fn has_live_transport(kind: AdapterKind) -> bool {
+pub const fn has_live_transport(kind: AdapterKind) -> bool {
     match kind {
         AdapterKind::Mock
         | AdapterKind::Openai
@@ -1900,7 +1928,7 @@ fn live_transport(
     mode: NetworkMode,
     broker: &Broker,
 ) -> Result<Live, StartError> {
-    live_transport_with_timeout(
+    live_transport_with_timeout(LiveTransportRequest {
         kind,
         provider,
         entry,
@@ -1908,25 +1936,36 @@ fn live_transport(
         session,
         mode,
         broker,
-        DEFAULT_PROVIDER_TIMEOUT_MS,
-    )
+        timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
+    })
 }
 
 /// The configured provider timeout used by the daemon and by `automata run`.
 #[cfg(test)]
 const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 120_000;
 
-#[allow(clippy::too_many_arguments)]
-fn live_transport_with_timeout(
+struct LiveTransportRequest<'a, 'b> {
     kind: AdapterKind,
-    provider: &str,
-    entry: &automata_config::ProviderEntry,
-    task: &str,
-    session: &SessionDir,
+    provider: &'a str,
+    entry: &'a automata_config::ProviderEntry,
+    task: &'a str,
+    session: &'a SessionDir,
     mode: NetworkMode,
-    broker: &Broker,
+    broker: &'b Broker,
     timeout_ms: u64,
-) -> Result<Live, StartError> {
+}
+
+fn live_transport_with_timeout(request: LiveTransportRequest<'_, '_>) -> Result<Live, StartError> {
+    let LiveTransportRequest {
+        kind,
+        provider,
+        entry,
+        task,
+        session,
+        mode,
+        broker,
+        timeout_ms,
+    } = request;
     if !has_live_transport(kind) {
         return Err(StartError::NoTransport { kind: kind.label() });
     }
@@ -2065,6 +2104,7 @@ fn live_transport_with_timeout(
 /// `StartError::Credential` for a source that is present and wrong - a loose
 /// file mode, a foreign owner, a malformed line - carrying the typed message,
 /// which never contains the value.
+#[must_use]
 pub fn credential_entry(
     provider: &str,
     entry: Option<&automata_config::ProviderEntry>,
@@ -2262,6 +2302,97 @@ fn run_with_layers(
     trust_path: Option<&std::path::Path>,
     layers: Option<Layers>,
 ) -> ExitCode {
+    let admission = match admit_run(invocation, trust_path, layers) {
+        Ok(admission) => admission,
+        Err(code) => return code,
+    };
+    let prepared = match start_run(invocation, admission) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
+    let RunSession {
+        invocation,
+        session,
+        session_mode,
+        session_source,
+        history,
+        events,
+        tree,
+        live,
+        model,
+        attachments,
+        route,
+        lock,
+    } = prepared;
+    let _lock = lock;
+    let run = live.run;
+    events.emit(
+        "session",
+        serde_json::json!({
+        "session_id": session.to_string(),
+        "session_name": invocation.session,
+        "run": run.to_string(),
+        "provider": invocation.provider,
+        "model": model,
+        "mode": session_mode.label(),
+        "source": session_source,
+        "permission_profile": invocation.options.permission_profile.label(),
+                }),
+    );
+    match execute(
+        &invocation,
+        &route,
+        live,
+        tree,
+        RunStart::new(session, run, &model, trust_path, Arc::clone(&events))
+            .with_surface(session_mode, session_source.clone(), history)
+            .with_attachments(attachments),
+    ) {
+        Ok(report) => {
+            finish_run(
+                &invocation,
+                &events,
+                &report,
+                session_mode.label(),
+                session_source.as_deref(),
+            );
+            if run_failed(
+                &report,
+                if invocation.allow_failed_calls {
+                    FailedCallsPolicy::Allow
+                } else {
+                    FailedCallsPolicy::Disallow
+                },
+            ) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => finish_error(
+            &invocation,
+            &events,
+            &error,
+            run,
+            session,
+            session_mode.label(),
+            session_source.as_deref(),
+        ),
+    }
+}
+
+/// The configuration and admitted provider one run starts from.
+struct Admission {
+    resolved: automata_config::Resolved,
+    entry: automata_config::ProviderEntry,
+    admitted: Admitted,
+}
+
+fn admit_run(
+    invocation: &Invocation,
+    trust_path: Option<&std::path::Path>,
+    layers: Option<Layers>,
+) -> Result<Admission, ExitCode> {
     // One resolve, then the entry is passed down. Reading the layers again
     // inside `execute` would let the provider a run admits disagree with the
     // provider it calls.
@@ -2272,7 +2403,7 @@ fn run_with_layers(
             output::err(&format!(
                 "automata run: the configuration is wrong: {error}\n"
             ));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     // The checkout is checked before a provider, a session directory or a
@@ -2280,7 +2411,7 @@ fn run_with_layers(
     // say so before it creates anything to leave behind.
     if let Err(error) = check_trust(invocation, trust_path) {
         output::err(&format!("automata run: {error}\n"));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     let config = resolved.config();
     let managed = &config.managed;
@@ -2297,13 +2428,13 @@ fn run_with_layers(
             "automata run: provider `{}` is refused by {managed_label}; allowed providers are [{allowed}]\n",
             invocation.provider
         ));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     if managed.require_sandbox && std::env::var_os("AUTOMATA_SANDBOX_EXEC").is_some() {
         output::err(&format!(
             "automata run: {managed_label} requires the sandbox launcher; AUTOMATA_SANDBOX_EXEC override is refused\n"
         ));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     if managed.require_audit
         && std::env::var_os("AUTOMATA_GUARDRAILS").is_some_and(|value| value == "off")
@@ -2311,7 +2442,7 @@ fn run_with_layers(
         output::err(&format!(
             "automata run: {managed_label} requires kernel audit logging; AUTOMATA_GUARDRAILS=off is refused\n"
         ));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     let Some(entry) = config.providers.catalog.get(&invocation.provider) else {
         output::err(&format!(
@@ -2320,27 +2451,53 @@ fn run_with_layers(
                 name: invocation.provider.clone()
             }
         ));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     };
     let admitted = match admit_entry(&invocation.provider, Some(entry), &config.routing.approved) {
         Ok(admitted) => admitted,
         Err(refusal) => {
             output::err(&format!("automata run: {refusal}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
+    let entry = entry.clone();
+    Ok(Admission {
+        resolved,
+        entry,
+        admitted,
+    })
+}
+
+/// One run's session, resolved and locked, before the kernel starts.
+struct RunSession {
+    invocation: Invocation,
+    session: SessionId,
+    session_mode: SessionMode,
+    session_source: Option<String>,
+    history: Option<Conversation>,
+    events: Arc<Events>,
+    tree: ArtifactStore,
+    live: Live,
+    model: String,
+    attachments: PreparedAttachments,
+    route: Route,
+    lock: SessionFile,
+}
+
+fn start_run(invocation: &Invocation, admission: Admission) -> Result<RunSession, ExitCode> {
+    let config = admission.resolved.config();
     let attachments = match prepare_attachments(&invocation.options.attachments) {
         Ok(attachments) => attachments,
         Err(error) => {
             output::err(&format!("automata run: {error}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     let plan = match resolve_session_plan(invocation) {
         Ok(plan) => plan,
         Err(error) => {
             output::err(&format!("automata run: {error}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     let session_mode = plan.mode;
@@ -2355,7 +2512,7 @@ fn run_with_layers(
                 "automata run: `{}` is not a session id: {error}\n",
                 invocation.session
             ));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     let events = Arc::new(Events::new(invocation.options.output));
@@ -2369,7 +2526,7 @@ fn run_with_layers(
         Ok(tree) => tree,
         Err(error) => {
             output::err(&format!("automata run: the artifact tree: {error}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     let session_dir = tree.session();
@@ -2379,54 +2536,71 @@ fn run_with_layers(
             "automata run: the session temp {}: {error}\n",
             session_tmp.display()
         ));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     // One run at a time per session, taken before the body directory is
     // touched. The lock is held until this function returns, which is after
     // the run's facts are appended, so no second run can collect this run's
     // set while this one is writing it.
-    let _lock = match run_lock(&session_dir) {
+    let lock = match run_lock(&session_dir) {
         Ok(lock) => lock,
         Err(error) => {
             output::err(&format!("automata run: {error}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
-    let live = match live_transport_with_timeout(
-        admitted.kind,
-        &invocation.provider,
-        entry,
-        &invocation.task,
-        &session_dir,
-        mode_of(invocation, &config.providers),
-        &Broker::new(),
-        config.providers.timeout_ms,
-    ) {
+    let live = match live_transport_with_timeout(LiveTransportRequest {
+        kind: admission.admitted.kind,
+        provider: &invocation.provider,
+        entry: &admission.entry,
+        task: &invocation.task,
+        session: &session_dir,
+        mode: mode_of(invocation, &config.providers),
+        broker: &Broker::new(),
+        timeout_ms: config.providers.timeout_ms,
+    }) {
         Ok(live) => live,
         Err(error) => {
             output::err(&format!("automata run: {error}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
-    let model = match model_of(invocation, entry, &live) {
+    let model = match model_of(invocation, &admission.entry, &live) {
         Ok(model) => model,
         Err(error) => {
             output::err(&format!("automata run: {error}\n"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
-    if !managed.allows_model(&model) {
-        let allowed = managed
-            .allowed_models
-            .as_ref()
-            .map_or_else(String::new, |list| list.join(", "));
-        output::err(&format!(
-            "automata run: model `{model}` is refused by {managed_label}; allowed models are [{allowed}]\n"
-        ));
-        return ExitCode::from(2);
-    }
+    check_model(&model, &admission.resolved)?;
+    let route = Route {
+        admitted: admission.admitted,
+        entry: admission.entry.clone(),
+        prices: price_table(&config.routing.models),
+    };
+    // The id is the name of the run's body directory and the id its log
+    // records; `live` minted it where the directory was created.
+    Ok(RunSession {
+        invocation: effective,
+        session,
+        session_mode,
+        session_source,
+        history: plan.history,
+        events,
+        tree,
+        live,
+        model,
+        attachments,
+        route,
+        lock,
+    })
+}
+/// Resolve the price records the budget reads for this run.
+fn price_table(
+    models: &std::collections::BTreeMap<String, automata_config::ModelRoute>,
+) -> automata_budget::PriceTable {
     let mut prices = automata_budget::PriceTable::new();
-    for (name, route) in &config.routing.models {
+    for (name, route) in models {
         let Some(price) = route.price else {
             continue;
         };
@@ -2441,60 +2615,28 @@ fn run_with_layers(
             prices.insert(model.clone(), price);
         }
     }
-    let route = Route {
-        admitted,
-        entry: entry.clone(),
-        prices,
-    };
-    // The id is the name of the run's body directory and the id its log
-    // records; `live` minted it where the directory was created.
-    let run = live.run;
-    events.emit(
-        "session",
-        serde_json::json!({
-        "session_id": session.to_string(),
-        "session_name": invocation.session,
-        "run": run.to_string(),
-        "provider": invocation.provider,
-        "model": model,
-        "mode": session_mode.label(),
-        "source": session_source,
-        "permission_profile": invocation.options.permission_profile.label(),
-                }),
-    );
-    match execute(
-        invocation,
-        &route,
-        live,
-        tree,
-        RunStart::new(session, run, &model, trust_path, Arc::clone(&events))
-            .with_surface(session_mode, session_source.clone(), plan.history)
-            .with_attachments(attachments),
-    ) {
-        Ok(report) => {
-            finish_run(
-                invocation,
-                &events,
-                &report,
-                session_mode.label(),
-                session_source.as_deref(),
-            );
-            if run_failed(&report, invocation.allow_failed_calls) {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Err(error) => finish_error(
-            invocation,
-            &events,
-            &error,
-            run,
-            session,
-            session_mode.label(),
-            session_source.as_deref(),
-        ),
+    prices
+}
+
+/// Refuse a model the managed policy does not allow.
+fn check_model(model: &str, resolved: &automata_config::Resolved) -> Result<(), ExitCode> {
+    let managed = &resolved.config().managed;
+    if managed.allows_model(model) {
+        return Ok(());
     }
+    let label = resolved.managed_source().map_or_else(
+        || String::from("managed policy"),
+        |path| format!("managed policy {}", path.display()),
+    );
+    let allowed = managed
+        .allowed_models
+        .as_ref()
+        .map_or_else(String::new, |list| list.join(", "));
+    output::err(&format!(
+        "automata run: model `{model}` is refused by {label}; allowed models are [{allowed}]
+"
+    ));
+    Err(ExitCode::from(2))
 }
 
 /// Refuse a checkout whose executable contributions nobody accepted.
@@ -2926,9 +3068,15 @@ impl Report {
 /// the model was told an error, and the digest says so. A workflow that stopped
 /// before its own end is the same kind of failure: the graph is the run's
 /// procedure, and a stopped graph did not complete it.
-fn run_failed(report: &Report, allow_failed_calls: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedCallsPolicy {
+    Disallow,
+    Allow,
+}
+
+fn run_failed(report: &Report, allow_failed_calls: FailedCallsPolicy) -> bool {
     !report.answered
-        || (!allow_failed_calls && report.failed != 0)
+        || (allow_failed_calls == FailedCallsPolicy::Disallow && report.failed != 0)
         || report
             .workflow
             .as_ref()
@@ -3001,6 +3149,13 @@ struct CellDigest {
     notices_truncated: bool,
     /// `out/<n>/`, where the cell's files are.
     artifacts: PathBuf,
+}
+
+/// Whether one dispatched call succeeded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallStatus {
+    Ok,
+    Failed,
 }
 
 /// One dispatched call, as the event log keeps it.
@@ -3165,7 +3320,7 @@ impl Tools for ReplTools {
             Err(error) => {
                 // Refused before it could run: still an attempt, and the log
                 // records it as one.
-                self.note(request.name(), raw, false, summary_of(&error));
+                self.note(request.name(), raw, CallStatus::Failed, summary_of(&error));
                 Err(error)
             }
         }
@@ -3199,21 +3354,26 @@ impl ReplTools {
                 self.note(
                     request.name(),
                     code,
-                    digest.status == "ok",
+                    if digest.status == "ok" {
+                        CallStatus::Ok
+                    } else {
+                        CallStatus::Failed
+                    },
                     cell_summary(&digest),
                 );
                 self.cells.borrow_mut().push(digest);
                 Ok(ToolOutput::text(reply))
             }
             Err(error) => {
-                self.note(request.name(), code, false, summary_of(&error));
+                self.note(request.name(), code, CallStatus::Failed, summary_of(&error));
                 Err(error)
             }
         }
     }
 
     /// Push one dispatch onto the record.
-    fn note(&self, tool: &str, arguments: &str, ok: bool, summary: String) {
+    fn note(&self, tool: &str, arguments: &str, status: CallStatus, summary: String) {
+        let ok = status == CallStatus::Ok;
         let stream_summary = self.visible(&summary);
         self.calls.borrow_mut().push(CallDigest {
             tool: tool.to_owned(),
@@ -3671,6 +3831,264 @@ fn usage_json(usage: automata_provider::Usage) -> serde_json::Value {
     })
 }
 
+/// Everything a run owns before its agent is built.
+///
+/// The agent borrows the provider stack, the tools and the sink, so those stay
+/// owned here and the agent is built from them by the caller.
+struct Assembled<'a> {
+    session_dir: SessionDir,
+    stack: ProviderStack,
+    workflow: Option<automata_workflow_host::Completed>,
+    session: SessionId,
+    run_id: RunId,
+    model: &'a str,
+    run_events: Arc<Events>,
+    attachments: PreparedAttachments,
+    history: Option<Conversation>,
+    tools: ReplTools,
+    context: Context,
+    skill_events: Arc<crate::capability::EventSink>,
+    scaffold: RunScaffold,
+}
+
+fn assemble<'a>(
+    invocation: &'a Invocation,
+    route: &Route,
+    live: Live,
+    tree: ArtifactStore,
+    start: RunStart<'a>,
+) -> Result<Assembled<'a>, RunError> {
+    // The same pin the caller walked: the tree hands back an independent
+    // `SessionDir` over the descriptor it already holds, so the stderr log and
+    // the event log are created through it either way.
+    let session_dir = tree.session();
+    let session_tmp = session_dir.path().join("tmp");
+    std::fs::create_dir_all(&session_tmp)
+        .map_err(|error| RunError::Capability(format!("the session temp: {error}")))?;
+    let redactor = context_filter(live.credential.as_deref());
+    let stack = build_provider_stack(invocation, route, live, &start, &session_tmp)?;
+    // The workflow starts after the caller's trust refusal and before the turn
+    // loop. It uses the same host type the daemon builds, and the host writes
+    // the item's `workflow:` line before its first action - this verb never
+    // writes it.
+    let workflow = start_named(
+        invocation,
+        &stack.provider,
+        &stack.ledger,
+        &stack.clock,
+        &start,
+    )?;
+    let RunStart {
+        session,
+        run: run_id,
+        model,
+        events: run_events,
+        attachments,
+        history,
+        ..
+    } = start;
+
+    // The host is built before the kernel starts: the namespaces a cell can
+    // reach are also the names a skill may not take, and a policy the broker
+    // cannot read must refuse the run rather than leave an interpreter running
+    // with no host behind it.
+    // The reserved names are the bridge's own schemas, so the catalog's
+    // collision check is asked of a bridge over this workspace. That bridge is
+    // not the one the cells answer through: `spawn_kernel` installs the skills
+    // after this, and the host below is built from the pinned overlays that
+    // install produced.
+    let SessionTools {
+        tools,
+        context,
+        skill_events,
+    } = build_session_tools(
+        invocation,
+        &stack.workspace,
+        tree,
+        &session_dir,
+        session,
+        redactor,
+    )?;
+    let tools = tools.with_stream(Arc::clone(&run_events), Arc::clone(&stack.event_filter));
+    let scaffold = build_scaffold(invocation, &run_events, &stack.event_filter, &stack.ledger);
+    Ok(Assembled {
+        session_dir,
+        stack,
+        workflow,
+        session,
+        run_id,
+        model,
+        run_events,
+        attachments,
+        history,
+        tools,
+        context,
+        skill_events,
+        scaffold,
+    })
+}
+
+/// The session facts a refused turn reports against.
+struct RefusalContext<'a> {
+    invocation: &'a Invocation,
+    session_dir: &'a SessionDir,
+    session: SessionId,
+    run_id: RunId,
+    spend: &'a [crate::spend::SpendAudit],
+    started: u64,
+    started_new: bool,
+    redactor: &'a Redactor,
+    events: &'a Arc<Events>,
+}
+
+/// The finished run a report is built from.
+struct ReportContext<'a> {
+    invocation: &'a Invocation,
+    session_dir: &'a SessionDir,
+    session: SessionId,
+    run_id: RunId,
+    model: &'a str,
+    run: automata_agent::Run,
+    conversation: &'a Conversation,
+    tools: &'a ReplTools,
+    workflow: Option<automata_workflow_host::Completed>,
+    started: u64,
+    spend: Vec<crate::spend::SpendAudit>,
+    audit: Option<AuditRecord>,
+    redactor: Redactor,
+    ledger: &'a Arc<Ledger>,
+    skill_events: Arc<crate::capability::EventSink>,
+    events: Arc<Events>,
+    attachments: PreparedAttachments,
+}
+
+/// Turn a refused turn into the error the verb returns.
+fn turn_refusal(
+    error: &automata_agent::TurnError,
+    context: &RefusalContext<'_>,
+) -> Result<RunError, RunError> {
+    let RefusalContext {
+        invocation,
+        session_dir,
+        session,
+        run_id,
+        spend,
+        started,
+        started_new,
+        redactor,
+        events,
+    } = *context;
+    let code = error.code().to_owned();
+    let message = redactor.redact(&error.to_string());
+    events.emit(
+        "error",
+        serde_json::json!({"code": code, "message": message}),
+    );
+    if matches!(
+        &error,
+        automata_agent::TurnError::Provider {
+            error: Error::Denied { .. },
+        }
+    ) {
+        record_spend_refusal(invocation, session_dir, &session, run_id, spend)?;
+    }
+    // The log was created before the call so a crash could resume. A refusal
+    // that appended no fact is not a session: remove what this run created,
+    // as the path before the start-of-run write did.
+    if started_new && log_has_only_started(session_dir, started)? {
+        discard_log(session_dir)?;
+    }
+    Ok(RunError::Turn { code, message })
+}
+
+/// Build the report, record the run and emit the summary events.
+fn report_run(context: ReportContext<'_>) -> Result<Report, RunError> {
+    let ReportContext {
+        invocation,
+        session_dir,
+        session,
+        run_id,
+        model,
+        run,
+        conversation,
+        tools,
+        workflow,
+        started,
+        spend,
+        audit,
+        redactor,
+        ledger,
+        skill_events,
+        events: report_events,
+        attachments,
+    } = context;
+    let calls = tools.calls();
+    let failed = failed_calls(&calls);
+    let totals = ledger.report().totals;
+    let report = Report {
+        session_id: session,
+        run: run_id,
+        answered: run.stop().is_answer(),
+        stop: run.code(),
+        turns: run.turn_count(),
+        usage: total_usage(&run),
+        weighted: run.weighted(),
+        cost_micros: totals.money.map(|money| money.micros),
+        priced_turns: totals.priced_turns,
+        unpriced_turns: totals.unpriced_turns,
+        text: said(conversation),
+        cells: tools.cells(),
+        calls,
+        failed,
+        events: started,
+        log: log_path(&invocation.root, &invocation.session),
+        workflow,
+        allowed: invocation.allow.clone(),
+        attachments: attachments.report,
+    };
+    let recorded = record(
+        invocation,
+        session_dir,
+        model,
+        &session,
+        &RunFacts {
+            run: run_id,
+            record: &run,
+            calls: &report.calls,
+            audit: audit.as_ref(),
+            spend: &spend,
+            conversation: Some(conversation),
+            redactor: Some(&redactor),
+            prompt_recorded: true,
+        },
+    )?;
+    // A `skills.test` that ran before the log had a root waited in the sink;
+    // the run's own facts are in the log now, so its results are written.
+    let flushed = skill_events.flush().map_err(RunError::Log)?;
+    let report = Report {
+        events: started.saturating_add(recorded).saturating_add(flushed),
+        ..report
+    };
+    report_events.emit(
+        "usage",
+        serde_json::json!({
+            "usage": usage_json(report.usage),
+            "weighted_tokens": report.weighted,
+        }),
+    );
+    report_events.emit(
+        "cost",
+        serde_json::json!({
+            "currency": "USD",
+            "amount_micros": report.cost_micros,
+            "unknown": report.cost_micros.is_none(),
+            "priced_turns": report.priced_turns,
+            "unpriced_turns": report.unpriced_turns,
+        }),
+    );
+    Ok(report)
+}
+
 /// Build, run, record and report.
 fn execute(
     invocation: &Invocation,
@@ -3679,13 +4097,142 @@ fn execute(
     tree: ArtifactStore,
     start: RunStart<'_>,
 ) -> Result<Report, RunError> {
-    // The same pin the caller walked: the tree hands back an independent
-    // `SessionDir` over the descriptor it already holds, so the stderr log and
-    // the event log are created through it either way.
-    let session_dir = tree.session();
-    let session_tmp = session_dir.path().join("tmp");
-    std::fs::create_dir_all(&session_tmp)
-        .map_err(|error| RunError::Capability(format!("the session temp: {error}")))?;
+    let assembled = assemble(invocation, route, live, tree, start)?;
+    let Assembled {
+        session_dir,
+        stack,
+        workflow,
+        session,
+        run_id,
+        model,
+        run_events,
+        attachments,
+        history,
+        tools,
+        context,
+        skill_events,
+        scaffold,
+    } = assembled;
+    let RunScaffold {
+        limits,
+        cancel,
+        cancel_thread,
+        sink,
+    } = scaffold;
+    let agent = Agent::new(
+        stack.provider.as_ref(),
+        stack.ledger.as_ref(),
+        stack.clock.as_ref(),
+        stack.who.clone(),
+        model,
+    )
+    .with_context(context)
+    .with_tools(&tools)
+    .with_sink(&sink)
+    .with_cancel(cancel)
+    .with_reasoning(invocation.effort)
+    .with_limits(limits);
+
+    // The inherited conversation (resume/continue/fork) comes first; the new
+    // prompt, with any text attachments embedded and image attachments beside
+    // it, is one user message after it.
+    let mut messages = history.unwrap_or_default().messages().to_vec();
+    let prompt = prompt_with_attachments(&invocation.task, &attachments);
+    messages.push(user_message(prompt, &attachments.images));
+    let mut conversation = Conversation::from_messages(messages);
+
+    // The log exists before the first model call. [`record`] writes the run's
+    // facts after the loop, which is too late for `--resume`: a `SIGKILL` in
+    // between left no event log at all. This commits the two facts a reader
+    // needs to know the session exists and what it was asked. It runs after
+    // the launcher and transport checks, so a run that refuses to start still
+    // leaves no log.
+    let (started, started_new) = begin_log(invocation, &session_dir, session, run_id)?;
+
+    let outcome = agent.run(&mut conversation);
+    if let Some(stop_tx) = cancel_thread {
+        let _ = stop_tx.send(());
+    }
+    tools.shutdown();
+    let spend = stack
+        .spend_gate
+        .as_ref()
+        .map_or_else(Vec::new, crate::spend::SpendGate::audit);
+    let run = match outcome {
+        Ok(run) => run,
+        Err(error) => {
+            return Err(turn_refusal(
+                &error,
+                &RefusalContext {
+                    invocation,
+                    session_dir: &session_dir,
+                    session,
+                    run_id,
+                    spend: &spend,
+                    started,
+                    started_new,
+                    redactor: &stack.save_filter,
+                    events: &run_events,
+                },
+            )?);
+        }
+    };
+    report_run(ReportContext {
+        invocation,
+        session_dir: &session_dir,
+        session,
+        run_id,
+        model,
+        run,
+        conversation: &conversation,
+        tools: &tools,
+        workflow,
+        started,
+        spend,
+        audit: stack.audit,
+        redactor: stack.save_filter,
+        ledger: &stack.ledger,
+        skill_events,
+        events: run_events,
+        attachments,
+    })
+}
+
+/// The provider stack and ledger one run reports through.
+struct ProviderStack {
+    provider: Arc<dyn Provider + Send + Sync>,
+    ledger: Arc<Ledger>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    who: Attribution,
+    spend_gate: Option<crate::spend::SpendGate>,
+    workspace: automata_tools::fs::Workspace,
+    save_filter: Redactor,
+    event_filter: Arc<Redactor>,
+    audit: Option<AuditRecord>,
+}
+
+/// The REPL tools and context one run's agent is built with.
+struct SessionTools {
+    tools: ReplTools,
+    context: Context,
+    skill_events: Arc<crate::capability::EventSink>,
+}
+
+/// The limits, cancel flag and stream sink an agent run needs.
+struct RunScaffold {
+    limits: Limits,
+    cancel: Cancel,
+    cancel_thread: Option<mpsc::Sender<()>>,
+    sink: StreamSink,
+}
+
+fn build_provider_stack(
+    invocation: &Invocation,
+    route: &Route,
+    live: Live,
+    start: &RunStart<'_>,
+    session_tmp: &Path,
+) -> Result<ProviderStack, RunError> {
     let base_url = base_url_of(&route.entry, &live);
     // The credential's audit fact is derived from the same `Resolved` the
     // transport and the Context share, before either consumes it: one
@@ -3694,7 +4241,6 @@ fn execute(
     // The redaction filter is built from the same resolved credential the
     // transport registered, before the transport is moved: one resolution, one
     // value, and the Context and the client cannot disagree about it.
-    let redactor = context_filter(live.credential.as_deref());
     let save_filter = context_filter(live.credential.as_deref());
     let event_filter = Arc::new(context_filter(live.credential.as_deref()));
     let capability = automata_provider::discovery::ModelStore::default_store()
@@ -3717,7 +4263,7 @@ fn execute(
         &invocation.allow,
         invocation.options.permission_profile,
     )?
-    .with_session_temp(&session_tmp)
+    .with_session_temp(session_tmp)
     .map_err(|refusal| crate::run::RunError::Capability(refusal.to_string()))?;
     let transport = match &invocation.options.fallback_model {
         Some(fallback) if fallback != start.model => Wire::Fallback(Box::new(FallbackWire::new(
@@ -3768,32 +4314,29 @@ fn execute(
         None,
         None,
     );
-    // The workflow starts after the caller's trust refusal and before the turn
-    // loop. It uses the same host type the daemon builds, and the host writes
-    // the item's `workflow:` line before its first action - this verb never
-    // writes it.
-    let workflow = start_named(invocation, &provider, &ledger, &clock, &start)?;
-    let RunStart {
-        session,
-        run: run_id,
-        model,
-        events: run_events,
-        attachments,
-        history,
-        ..
-    } = start;
+    Ok(ProviderStack {
+        provider,
+        ledger,
+        clock,
+        who,
+        spend_gate,
+        workspace,
+        save_filter,
+        event_filter,
+        audit,
+    })
+}
 
-    // The host is built before the kernel starts: the namespaces a cell can
-    // reach are also the names a skill may not take, and a policy the broker
-    // cannot read must refuse the run rather than leave an interpreter running
-    // with no host behind it.
-    // The reserved names are the bridge's own schemas, so the catalog's
-    // collision check is asked of a bridge over this workspace. That bridge is
-    // not the one the cells answer through: `spawn_kernel` installs the skills
-    // after this, and the host below is built from the pinned overlays that
-    // install produced.
+fn build_session_tools(
+    invocation: &Invocation,
+    workspace: &automata_tools::fs::Workspace,
+    tree: ArtifactStore,
+    session_dir: &SessionDir,
+    session: SessionId,
+    redactor: Redactor,
+) -> Result<SessionTools, RunError> {
     let (namespaces, module_prompts_env) = {
-        let bridge = crate::capability::bridge(&workspace)?;
+        let bridge = crate::capability::bridge(workspace)?;
         (
             crate::capability::reserved(&bridge),
             module_prompts_env(&bridge)?,
@@ -3802,7 +4345,7 @@ fn execute(
     let spawned = spawn_kernel(
         invocation,
         tree,
-        &session_dir,
+        session_dir,
         &namespaces,
         &module_prompts_env,
     )?;
@@ -3817,7 +4360,7 @@ fn execute(
         open_log(&log).map_err(|error| error.to_string())
     }));
     let bridge = crate::capability::bridge_with_skills(
-        &workspace,
+        workspace,
         skills.with_events(Arc::clone(&skill_events)),
     )?;
     let module_prompts = active_module_prompts(&bridge, &invocation.root);
@@ -3839,9 +4382,7 @@ fn execute(
         snapshot_path: session_dir.path().join(NAMESPACE_SNAPSHOT),
         identity: RefCell::new(None),
     };
-    let tools = ReplTools::new(spawned.kernel, bridge, spawned.skills)
-        .with_recovery(recovery)
-        .with_stream(Arc::clone(&run_events), Arc::clone(&event_filter));
+    let tools = ReplTools::new(spawned.kernel, bridge, spawned.skills).with_recovery(recovery);
     let context = Context::new()
         .with_system(INSTRUCTIONS)
         .with_module_prompts(module_prompts)
@@ -3850,6 +4391,19 @@ fn execute(
         // summarise every turn before it, but a request that dropped it would
         // be answering nothing, so an unfittable task is a typed refusal.
         .with_protect_last_user();
+    Ok(SessionTools {
+        tools,
+        context,
+        skill_events,
+    })
+}
+
+fn build_scaffold(
+    invocation: &Invocation,
+    events: &Arc<Events>,
+    event_filter: &Arc<Redactor>,
+    ledger: &Arc<Ledger>,
+) -> RunScaffold {
     let mut limits = Limits::default().with_turns(invocation.turns);
     if let Some(ms) = invocation.options.max_time_ms {
         limits = limits.with_wall_clock(Millis::from_millis(ms));
@@ -3879,141 +4433,18 @@ fn execute(
         Some(stop_tx)
     });
     let sink = StreamSink {
-        events: Arc::clone(&run_events),
-        redactor: Arc::clone(&event_filter),
-        ledger: Arc::clone(&ledger),
+        events: Arc::clone(events),
+        redactor: Arc::clone(event_filter),
+        ledger: Arc::clone(ledger),
         call: Cell::new(0),
         attempt: Cell::new(0),
     };
-    let agent = Agent::new(
-        provider.as_ref(),
-        ledger.as_ref(),
-        clock.as_ref(),
-        who,
-        model,
-    )
-    .with_context(context)
-    .with_tools(&tools)
-    .with_sink(&sink)
-    .with_cancel(cancel)
-    .with_reasoning(invocation.effort)
-    .with_limits(limits);
-
-    // The inherited conversation (resume/continue/fork) comes first; the new
-    // prompt, with any text attachments embedded and image attachments beside
-    // it, is one user message after it.
-    let mut messages = history.unwrap_or_default().messages().to_vec();
-    let prompt = prompt_with_attachments(&invocation.task, &attachments);
-    messages.push(user_message(prompt, &attachments.images));
-    let mut conversation = Conversation::from_messages(messages);
-
-    // The log exists before the first model call. [`record`] writes the run's
-    // facts after the loop, which is too late for `--resume`: a `SIGKILL` in
-    // between left no event log at all. This commits the two facts a reader
-    // needs to know the session exists and what it was asked. It runs after
-    // the launcher and transport checks, so a run that refuses to start still
-    // leaves no log.
-    let (started, started_new) = begin_log(invocation, &session_dir, start.session, start.run)?;
-
-    let outcome = agent.run(&mut conversation);
-    if let Some(stop_tx) = cancel_thread {
-        let _ = stop_tx.send(());
+    RunScaffold {
+        limits,
+        cancel,
+        cancel_thread,
+        sink,
     }
-    tools.shutdown();
-    let spend = spend_gate
-        .as_ref()
-        .map_or_else(Vec::new, crate::spend::SpendGate::audit);
-    let run = match outcome {
-        Ok(run) => run,
-        Err(error) => {
-            let code = error.code().to_owned();
-            let message = save_filter.redact(&error.to_string());
-            run_events.emit(
-                "error",
-                serde_json::json!({"code": code, "message": message}),
-            );
-            if matches!(
-                &error,
-                automata_agent::TurnError::Provider {
-                    error: Error::Denied { .. },
-                }
-            ) {
-                record_spend_refusal(invocation, &session_dir, &session, run_id, &spend)?;
-            }
-            // The log was created before the call so a crash could resume. A
-            // refusal that appended no fact is not a session: remove what this
-            // run created, as the path before the start-of-run write did.
-            if started_new && log_has_only_started(&session_dir, started)? {
-                discard_log(&session_dir)?;
-            }
-            return Err(RunError::Turn { code, message });
-        }
-    };
-    let calls = tools.calls();
-    let failed = failed_calls(&calls);
-    let totals = ledger.report().totals;
-    let report = Report {
-        session_id: session,
-        run: run_id,
-        answered: run.stop().is_answer(),
-        stop: run.code(),
-        turns: run.turn_count(),
-        usage: total_usage(&run),
-        weighted: run.weighted(),
-        cost_micros: totals.money.map(|money| money.micros),
-        priced_turns: totals.priced_turns,
-        unpriced_turns: totals.unpriced_turns,
-        text: said(&conversation),
-        cells: tools.cells(),
-        calls,
-        failed,
-        events: started,
-        log: log_path(&invocation.root, &invocation.session),
-        workflow,
-        allowed: invocation.allow.clone(),
-        attachments: attachments.report,
-    };
-    let events = record(
-        invocation,
-        &session_dir,
-        model,
-        &session,
-        &RunFacts {
-            run: run_id,
-            record: &run,
-            calls: &report.calls,
-            audit: audit.as_ref(),
-            spend: &spend,
-            conversation: Some(&conversation),
-            redactor: Some(&save_filter),
-            prompt_recorded: true,
-        },
-    )?;
-    // A `skills.test` that ran before the log had a root waited in the sink;
-    // the run's own facts are in the log now, so its results are written.
-    let flushed = skill_events.flush().map_err(RunError::Log)?;
-    let report = Report {
-        events: started.saturating_add(events).saturating_add(flushed),
-        ..report
-    };
-    run_events.emit(
-        "usage",
-        serde_json::json!({
-            "usage": usage_json(report.usage),
-            "weighted_tokens": report.weighted,
-        }),
-    );
-    run_events.emit(
-        "cost",
-        serde_json::json!({
-            "currency": "USD",
-            "amount_micros": report.cost_micros,
-            "unknown": report.cost_micros.is_none(),
-            "priced_turns": report.priced_turns,
-            "unpriced_turns": report.unpriced_turns,
-        }),
-    );
-    Ok(report)
 }
 
 /// The artifact and log paths a result reports for one session.
@@ -4030,12 +4461,18 @@ fn artifact_report(root: &Path, session: &str) -> serde_json::Value {
 
 /// The result object printed by `--output json` and nested in the stream's
 /// final `result` event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunVerdict {
+    Failed,
+    Ok,
+}
+
 fn result_document(
     invocation: &Invocation,
     report: &Report,
     session_mode: &'static str,
     session_source: Option<&str>,
-    ok: bool,
+    verdict: RunVerdict,
     exit_code: u8,
     error: &serde_json::Value,
 ) -> serde_json::Value {
@@ -4070,7 +4507,7 @@ fn result_document(
         "schema": crate::run_schema::RESULT_SCHEMA,
         "version": crate::run_schema::SCHEMA_VERSION,
         "run": report.run.to_string(),
-        "ok": ok,
+        "ok": verdict == RunVerdict::Ok,
         "exit_code": exit_code,
         "session_name": invocation.session,
         "session_id": report.session_id.to_string(),
@@ -4117,14 +4554,25 @@ fn finish_run(
     session_mode: &'static str,
     session_source: Option<&str>,
 ) {
-    let failed = run_failed(report, invocation.allow_failed_calls);
+    let failed = run_failed(
+        report,
+        if invocation.allow_failed_calls {
+            FailedCallsPolicy::Allow
+        } else {
+            FailedCallsPolicy::Disallow
+        },
+    );
     let exit_code = u8::from(failed);
     let result = result_document(
         invocation,
         report,
         session_mode,
         session_source,
-        !failed,
+        if failed {
+            RunVerdict::Failed
+        } else {
+            RunVerdict::Ok
+        },
         exit_code,
         &serde_json::Value::Null,
     );
@@ -4184,7 +4632,7 @@ fn finish_error(
             &report,
             session_mode,
             session_source,
-            false,
+            RunVerdict::Failed,
             2,
             &serde_json::json!({"code": code, "message": message}),
         );
@@ -4986,7 +5434,7 @@ fn collect_body_runs(
 /// [`automata_kernel::artifact::ArtifactError`] when the directory cannot be listed,
 /// an entry cannot be inspected, or a flat body file cannot be removed.
 fn collect_flat_bodies(http: &SessionDir) -> Result<(), automata_kernel::artifact::ArtifactError> {
-    fn failed(
+    const fn failed(
         what: &'static str,
         path: PathBuf,
         source: std::io::Error,
@@ -7290,6 +7738,12 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TailTruncation {
+        Whole,
+        Truncated,
+    }
+
     /// A cell outcome with the fields the digest renderer reads.
     fn cell_outcome(
         root: &Path,
@@ -7297,7 +7751,7 @@ mod tests {
         stdout_bytes: u64,
         tail: &str,
         tail_bytes: u64,
-        truncated: bool,
+        truncated: TailTruncation,
     ) -> Result<CellOutcome, automata_kernel::ProtocolError> {
         Ok(CellOutcome {
             id: CellId::new("cell-1")?,
@@ -7315,7 +7769,7 @@ mod tests {
             tail: Tail {
                 text: tail.to_owned(),
                 bytes: tail_bytes,
-                truncated,
+                truncated: truncated == TailTruncation::Truncated,
             },
             stderr_notices: Vec::new(),
             notices_dropped: 0,
@@ -7333,7 +7787,7 @@ mod tests {
     #[test]
     fn the_cell_reply_carries_the_tail_the_byte_counts_and_the_artifact() -> Fallible {
         let root = Path::new("/tmp/opencode/p137/session");
-        let outcome = cell_outcome(root, "3", 6, "hello\n", 6, false)?;
+        let outcome = cell_outcome(root, "3", 6, "hello\n", 6, TailTruncation::Whole)?;
         let rendered = render_cell(&digest_of(&outcome));
         for expected in [
             "cell cell-1 ok",
@@ -7359,7 +7813,14 @@ mod tests {
         // What the kernel hands the dispatcher for a 200 KiB stdout: the real
         // file length, and at most TAIL_CAP_BYTES of text.
         let tail = "x".repeat(automata_kernel::TAIL_CAP_BYTES);
-        let outcome = cell_outcome(root, "<no value>", 204_800, &tail, 204_800, true)?;
+        let outcome = cell_outcome(
+            root,
+            "<no value>",
+            204_800,
+            &tail,
+            204_800,
+            TailTruncation::Truncated,
+        )?;
         let rendered = render_cell(&digest_of(&outcome));
         assert!(
             rendered.len() <= DIGEST_BOUND_BYTES,
@@ -7530,7 +7991,7 @@ mod tests {
         let long_path = "/a".repeat(2_000);
         let root = Path::new(&long_path);
         let value = "v".repeat(automata_kernel::protocol::RESULT_INLINE_CAP_CHARS);
-        let outcome = cell_outcome(root, &value, 0, "", 0, false)?;
+        let outcome = cell_outcome(root, &value, 0, "", 0, TailTruncation::Whole)?;
         let rendered = render_cell(&digest_of(&outcome));
         assert!(
             rendered.len() > DIGEST_BOUND_BYTES,
@@ -7563,7 +8024,7 @@ mod tests {
     fn a_sixteen_kib_of_four_byte_characters_is_clipped_to_the_value_budget() -> Fallible {
         let root = Path::new("/tmp/opencode/p137/session");
         let value = "😀".repeat(16_384);
-        let outcome = cell_outcome(root, &value, 0, "", 0, false)?;
+        let outcome = cell_outcome(root, &value, 0, "", 0, TailTruncation::Whole)?;
         let rendered = render_cell(&digest_of(&outcome));
         assert!(
             rendered.contains("value clipped: "),

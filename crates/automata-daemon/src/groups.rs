@@ -256,7 +256,7 @@ impl GroupSpec {
 /// refusal that repeats the existing declaration must speak seconds too. The
 /// internal `Millis` value is an implementation detail and printing it would
 /// tell a caller who wrote `0.5` that the group has a 500 ms window.
-fn timeout_seconds(timeout: Millis) -> f64 {
+const fn timeout_seconds(timeout: Millis) -> f64 {
     Duration::from_millis(timeout.as_millis()).as_secs_f64()
 }
 
@@ -386,7 +386,7 @@ impl CallStrategy {
     }
 
     /// The policy for one terminal class.
-    fn policy(&self, terminal: Terminal) -> Policy {
+    const fn policy(&self, terminal: Terminal) -> Policy {
         match terminal {
             Terminal::Success => match self.on_success {
                 // A success never interrupts. The value is in the closed set,
@@ -457,7 +457,7 @@ impl FlushReason {
     /// ran out, or one a failure stopped. A cancellation is the interrupt
     /// class's second member and records as `error`, which is the same class
     /// the wake turn's stop reason draws from.
-    pub fn record(self) -> &'static str {
+    pub const fn record(self) -> &'static str {
         match self {
             Self::Instant | Self::AllDone => "all_done",
             Self::Timeout => "timeout",
@@ -841,7 +841,17 @@ impl GroupBook {
             }
             return None;
         };
-        flush_group(jobs, &spec.name, reason, interrupts, Some(call))
+        flush_group(
+            jobs,
+            &spec.name,
+            reason,
+            if interrupts {
+                FlushMode::Interrupt
+            } else {
+                FlushMode::Ordinary
+            },
+            Some(call),
+        )
     }
 
     /// Put an unstarted batch back before the session's waiting results.
@@ -978,7 +988,7 @@ impl GroupBook {
             } else {
                 FlushReason::Timeout
             };
-            if let Some(mut flush) = flush_group(jobs, &name, reason, false, None) {
+            if let Some(mut flush) = flush_group(jobs, &name, reason, FlushMode::Ordinary, None) {
                 if let Some(record) = flush.record.take() {
                     records.push(record);
                 }
@@ -1056,6 +1066,13 @@ fn prune(jobs: &mut SessionJobs) {
         .retain(|_, window| !window.waiting.is_empty() || !window.ready.is_empty());
 }
 
+/// Whether a flush was asked for by an interrupt or by ordinary completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushMode {
+    Ordinary,
+    Interrupt,
+}
+
 /// Take one group's flush, split at its batch cap.
 ///
 /// `trigger` is the call whose terminal state asked for the flush. An
@@ -1072,9 +1089,10 @@ fn flush_group(
     jobs: &mut SessionJobs,
     name: &str,
     reason: FlushReason,
-    interrupt: bool,
+    mode: FlushMode,
     trigger: Option<&str>,
 ) -> Option<Flush> {
+    let interrupt = matches!(mode, FlushMode::Interrupt);
     let window = jobs.groups.get_mut(name)?;
     let cap = window.spec.batch_cap.max(1);
     // Completion order is taken before the interrupt moves its trigger: the
