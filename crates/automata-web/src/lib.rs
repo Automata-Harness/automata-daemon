@@ -52,7 +52,6 @@
     clippy::nonminimal_bool,
     clippy::option_if_let_else,
     clippy::or_fun_call,
-    clippy::redundant_clone,
     clippy::semicolon_if_nothing_returned,
     clippy::significant_drop_in_scrutinee,
     clippy::significant_drop_tightening,
@@ -614,7 +613,7 @@ impl WebState {
         )));
         let background = Arc::new(Mutex::new(open_background_manager(&workspace)));
         let delegation = Arc::new(Mutex::new(open_delegation_manager(&workspace)));
-        let runtime = DaemonRuntime::attach(workspace.clone(), socket.clone(), signals.clone())?;
+        let runtime = DaemonRuntime::attach(workspace, socket, signals.clone())?;
         let control = Arc::new(StaticControl::new(WorkspaceEndpoint {
             root: runtime.workspace().to_path_buf(),
             socket: runtime.socket().to_path_buf(),
@@ -7001,7 +7000,7 @@ impl WebState {
                     .unwrap_or_else(|| root_workspace.clone());
                 let workspace_binding = match scope {
                     MemoryScope::Global => None,
-                    MemoryScope::Session | MemoryScope::Workspace => Some(workspace.clone()),
+                    MemoryScope::Session | MemoryScope::Workspace => Some(workspace),
                 };
                 let session_id = action
                     .get("session_id")
@@ -7910,7 +7909,7 @@ mod tests {
             created["sessions"][0]["title"], "Appended tab",
             "sidebar living-session order stays newest first while tabs append right"
         );
-        let mut expected = initial.clone();
+        let mut expected = initial;
         expected.push(String::from("sess_new_2"));
         assert_eq!(
             tab_ids(&created),
@@ -8099,7 +8098,7 @@ mod tests {
     #[test]
     fn actions_validate_prompt_and_permission() {
         let web = WebState::new(0);
-        let state = web.clone();
+        let state = web;
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             assert!(state.apply(&json!({"type": "submit", "text": "   "})).await.is_err());

@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(claim.prompt.text, "first");
         assert!(claim.prompt.claim.is_some());
         // A fresh instance must see the write-ahead claim, not a queued item.
-        let reopened = PromptQueue::open(path.clone()).expect("reopen");
+        let reopened = PromptQueue::open(path).expect("reopen");
         let (items, paused) = reopened.list().expect("list");
         assert_eq!(paused, None);
         assert!(items[0].claim.is_some());
@@ -799,7 +799,7 @@ mod tests {
         queue
             .annotate_dispatch(&claim.claim, settings.clone())
             .expect("annotate");
-        let reopened = PromptQueue::open(path.clone()).expect("reopen");
+        let reopened = PromptQueue::open(path).expect("reopen");
         let (items, _) = reopened.list().expect("list");
         assert_eq!(items[0].dispatch.as_ref(), Some(&settings));
         reopened

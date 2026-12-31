@@ -643,7 +643,7 @@ pub fn build_workspace(
     let web_port = web_port
         .or_else(|| std::env::var("AUTOMATA_PORT").ok()?.parse().ok())
         .unwrap_or(DEFAULT_WEB_PORT);
-    let config_cache = Arc::new(Mutex::new(Some(resolved.clone())));
+    let config_cache = Arc::new(Mutex::new(Some(resolved)));
     let plugin_runtime = Arc::new(automata_plugins::PluginRuntime::load_with_options(
         root,
         Some(&state_dir),
@@ -680,7 +680,7 @@ pub fn build_workspace(
         layers: layers.clone(),
         config_cache: Arc::clone(&config_cache),
         plugin_runtime,
-        state_dir: state_dir.clone(),
+        state_dir,
         generations: Arc::clone(&generations),
     };
     // The production launcher starts `python3 -m automata_runtime` in the workspace

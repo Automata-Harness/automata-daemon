@@ -50,7 +50,6 @@
     clippy::nonminimal_bool,
     clippy::option_if_let_else,
     clippy::or_fun_call,
-    clippy::redundant_clone,
     clippy::semicolon_if_nothing_returned,
     clippy::significant_drop_in_scrutinee,
     clippy::significant_drop_tightening,
@@ -725,7 +724,7 @@ fn accept_snapshot(snapshot: Snapshot) -> bool {
                 if snapshot.presence == current.presence {
                     return None;
                 }
-                let presence = snapshot.presence.clone();
+                let presence = snapshot.presence;
                 if let Some(snapshot) = app.snapshot.as_mut() {
                     snapshot.presence = presence.clone();
                 }
@@ -809,7 +808,7 @@ pub fn start() -> Result<(), JsValue> {
     install_listeners(&window, &document)?;
     with_app(|app| app.pinned_sessions = read_pinned_sessions());
     render_loading(&document);
-    let window_clone = window.clone();
+    let window_clone = window;
     spawn_local(async move {
         if let Ok(value) = fetch_json(&window_clone, "/api/state", None).await {
             if let Ok(snapshot) = serde_json::from_value::<Snapshot>(value) {
@@ -929,7 +928,7 @@ fn connect_stream(window: Window) {
     });
     source.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     on_open.forget();
-    let window_for_error = window.clone();
+    let window_for_error = window;
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
         let changed = with_app(|app| {
             let was = app.connected;
@@ -1468,7 +1467,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
         let testid = target.get_attribute("data-testid").unwrap_or_default();
         match testid.as_str() {
             "composer-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlTextAreaElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlTextAreaElement>() {
                     let value = input.value();
                     with_app(|app| {
                         let was_empty = app.draft.is_empty();
@@ -1482,7 +1481,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                 }
             }
             "palette-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     let value = input.value();
                     with_app(|app| {
                         app.palette_query = value;
@@ -1494,7 +1493,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                 }
             }
             "search-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     let value = input.value();
                     with_app(|app| {
                         app.search_query = value;
@@ -1506,7 +1505,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                 }
             }
             "graph-filter" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     let value = input.value();
                     with_app(|app| app.graph_filter = value);
                     if let Some(document) = input_window.document() {
@@ -1515,7 +1514,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                 }
             }
             "session-filter" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     let value = input.value();
                     with_app(|app| app.session_filter = value);
                     if let Some(document) = input_window.document() {
@@ -1524,7 +1523,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                 }
             }
             "subagent-filter" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     let value = input.value();
                     with_app(|app| app.subagent_filter = value);
                     if let Some(document) = input_window.document() {
@@ -1536,7 +1535,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
             | "goal-tokens-input"
             | "goal-turns-input"
             | "goal-evidence-input" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     let value = input.value();
                     with_app(|app| match testid.as_str() {
                         "goal-objective-input" => app.goal_objective = value,
@@ -1564,24 +1563,24 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
         let testid = target.get_attribute("data-testid").unwrap_or_default();
         match testid.as_str() {
             "style-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
                     let style = select.value();
                     save_style_preference(&style);
                     post_action(json!({"type": "set_style", "style": style}));
                 }
             }
             "theme-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
                     post_action(json!({"type": "set_theme", "theme": select.value()}));
                 }
             }
             "effort-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
                     post_action(json!({"type": "set_effort", "level": select.value()}));
                 }
             }
             "agent-select" => {
-                if let Ok(select) = target.clone().dyn_into::<HtmlSelectElement>() {
+                if let Ok(select) = target.dyn_into::<HtmlSelectElement>() {
                     with_app(|app| {
                         if let Some(snapshot) = app.snapshot.as_mut() {
                             let _ = snapshot;
@@ -1592,7 +1591,7 @@ fn install_listeners(window: &Window, document: &Document) -> Result<(), JsValue
                 }
             }
             "attachment-file" => {
-                if let Ok(input) = target.clone().dyn_into::<HtmlInputElement>() {
+                if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
                     if let Some(files) = input.files() {
                         for index in 0..files.length() {
                             let Some(file) = files.get(index) else {
@@ -8601,7 +8600,7 @@ mod tests {
         use automata_ui::regions::{DISPLAYED_REGIONS, merge_overlay, overlay_from_nodes};
         let default_value: Value = serde_json::from_str(automata_ui::document::fixtures::REGIONS)
             .expect("regions fixture");
-        let snapshot = document_snapshot(Some(default_value.clone()));
+        let snapshot = document_snapshot(Some(default_value));
         let html = render_ui_document(&snapshot);
         for spec in DISPLAYED_REGIONS {
             assert!(

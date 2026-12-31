@@ -5609,7 +5609,7 @@ impl Backend for Registry {
             let row = sessions
                 .get_mut(&params.session)
                 .ok_or_else(|| Refusal::unknown_session(params.session))?;
-            row.model = Some(key.clone());
+            row.model = Some(key);
             if let Some(effort) = row.effort
                 && !offered_efforts.iter().any(|level| level == effort.label())
             {
@@ -6448,7 +6448,7 @@ impl Backend for Registry {
                     ctx,
                     SessionCreate {
                         title: Some(title),
-                        agent: source_agent.clone(),
+                        agent: source_agent,
                     },
                 )?;
                 let new_session = created.session;
@@ -12881,7 +12881,7 @@ fn agents_spawn_handler(ctx: AgentCapabilityContext) -> NativeHandler {
                 }
             };
             let task_owned = format!("{role_brief}\n\n{task}");
-            let model_owned = model.clone();
+            let model_owned = model;
             let parent_session = ctx.events.session;
             {
                 let mut sessions = lock(&ctx.events.sessions);
@@ -12926,7 +12926,7 @@ fn agents_spawn_handler(ctx: AgentCapabilityContext) -> NativeHandler {
             let root = ctx.workspace.root().display().to_string();
             let mut args = vec![
                 String::from("run"),
-                task_owned.clone(),
+                task_owned,
                 String::from("--root"),
                 root,
                 String::from("--output"),
@@ -14197,7 +14197,7 @@ mod tests {
             "a continuation with no tool call is suppressed"
         );
 
-        set_goal(&continuation, goal.clone());
+        set_goal(&continuation, goal);
         update_goal_after_run(&continuation, StopReason::Answer, 2, 1500, 1);
         let limited = read_goal(&continuation).ok_or("goal missing")?;
         assert_eq!(limited.status, "budget_limited");
@@ -29369,7 +29369,7 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
                 .with_reserve(1)
                 .with_limits(Limits::default().with_turns(2)),
         );
-        let acceptor = listen(&socket, backend.clone(), 2)?;
+        let acceptor = listen(&socket, backend, 2)?;
         let mut alice = connect(&socket)?;
         hello(&mut alice)?;
         let mut bob = connect(&socket)?;
@@ -29820,7 +29820,7 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
                 action: String::from("get"),
                 name: None,
                 data: None,
-                id: Some(uploaded.id.clone()),
+                id: Some(uploaded.id),
                 upload_id: None,
                 offset: None,
                 expected_id: None,
@@ -29855,7 +29855,7 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         let directory = scratch("attachment-chunked")?;
         let workspace = directory.join("workspace");
         fs::create_dir_all(&workspace)?;
-        let registry = Registry::with_root(Arc::new(NoKernels), workspace.clone());
+        let registry = Registry::with_root(Arc::new(NoKernels), workspace);
         let ctx = CallContext {
             events: Arc::new(Silent),
             client: None,
@@ -29933,7 +29933,7 @@ on_enter = [{{ command = "slow.py {ready}", output = "ran" }}]
         let directory = scratch("attachment-gc")?;
         let workspace = directory.join("workspace");
         fs::create_dir_all(&workspace)?;
-        let registry = Registry::with_root(Arc::new(NoKernels), workspace.clone());
+        let registry = Registry::with_root(Arc::new(NoKernels), workspace);
         let ctx = CallContext {
             events: Arc::new(Silent),
             client: None,

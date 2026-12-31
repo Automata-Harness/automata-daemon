@@ -13,7 +13,6 @@
     clippy::manual_let_else,
     clippy::match_same_arms,
     clippy::needless_borrows_for_generic_args,
-    clippy::redundant_clone,
     clippy::significant_drop_tightening,
     clippy::single_match_else,
     clippy::too_many_lines

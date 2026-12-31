@@ -1171,7 +1171,7 @@ impl DaemonRuntime {
             ) {
                 ui.models = model_options_json(&model_view);
                 if let Some(session) = ui.sessions.get_mut(&ui.active) {
-                    session.model = model_view.model.clone();
+                    session.model = model_view.model;
                 }
             }
             if let Ok(agent_view) = client.call::<_, SessionAgentView>(
@@ -1183,7 +1183,7 @@ impl DaemonRuntime {
             ) {
                 ui.agents = agent_options_json(&agent_view);
                 if let Some(session) = ui.sessions.get_mut(&ui.active) {
-                    session.agent = agent_view.agent.clone();
+                    session.agent = agent_view.agent;
                 }
             }
             if let Ok(card) = client.call::<_, AgentCardView>(
@@ -1199,8 +1199,8 @@ impl DaemonRuntime {
         }
         let pid = child.as_ref().map(Child::id);
         let runtime = Arc::new(Self {
-            workspace: workspace.clone(),
-            socket: socket.clone(),
+            workspace,
+            socket,
             command: Mutex::new(client),
             state: Arc::new(Mutex::new(ui)),
             signals,

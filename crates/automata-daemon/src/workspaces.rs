@@ -129,7 +129,7 @@ impl WorkspaceSupervisor {
         self.endpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(root.clone(), endpoint.clone());
+            .insert(root, endpoint.clone());
         self.save_registry();
         Ok(endpoint)
     }

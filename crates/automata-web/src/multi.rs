@@ -740,7 +740,7 @@ impl MultiRuntime {
         let this = Arc::new(Self {
             control,
             primary: root.clone(),
-            workspaces: Mutex::new(BTreeMap::from([(root.clone(), runtime)])),
+            workspaces: Mutex::new(BTreeMap::from([(root, runtime)])),
             session_workspace: Mutex::new(BTreeMap::new()),
             active: Mutex::new(None),
             multi: false,
