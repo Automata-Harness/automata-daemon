@@ -364,29 +364,7 @@ pub fn import_archive(root: &Path, archive: &SessionArchive) -> Result<ImportSum
     std::fs::create_dir_all(&temp)
         .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
     let result = (|| -> Result<ImportSummary, String> {
-        let log_path = temp.join("events.sqlite");
-        let mut store =
-            Store::open(&log_path).map_err(|error| format!("cannot create import log: {error}"))?;
-        let mut previous: Option<Seq> = None;
-        let mut events = 0u64;
-        for event in &archive.events {
-            let actor =
-                Actor::parse(&event.actor).map_err(|error| format!("event actor: {error}"))?;
-            let payload = Payload::decode(&event.kind, &event.body)
-                .map_err(|error| format!("event {} {}: {error}", event.seq, event.kind))?;
-            let mut draft = EventDraft::new(Timestamp::from_millis(event.ts_ms), actor, payload);
-            if let Some(previous) = previous {
-                draft = draft.caused_by(previous);
-            }
-            let receipt = store
-                .append(&draft)
-                .map_err(|error| format!("event {} append: {error}", event.seq))?;
-            previous = Some(receipt.seq);
-            events = events.saturating_add(1);
-        }
-        store
-            .close()
-            .map_err(|error| format!("cannot close import log: {error}"))?;
+        let events = write_imported_events(&temp.join("events.sqlite"), &archive.events)?;
         let mut attachments = 0u64;
         let mut skipped_attachments = 0u64;
         if !archive.attachments.is_empty() {
@@ -398,53 +376,7 @@ pub fn import_archive(root: &Path, archive: &SessionArchive) -> Result<ImportSum
                     skipped_attachments = skipped_attachments.saturating_add(1);
                     continue;
                 };
-                let bytes = B64
-                    .decode(encoded.as_bytes())
-                    .map_err(|error| format!("attachment {} data: {error}", attachment.id))?;
-                let digest = blake3::hash(&bytes).to_hex().to_string();
-                if digest != attachment.id {
-                    return Err(format!(
-                        "attachment {} digest does not match archived bytes",
-                        attachment.id
-                    ));
-                }
-                if bytes.len() as u64 != attachment.bytes {
-                    return Err(format!(
-                        "attachment {} length {} does not match declared {}",
-                        attachment.id,
-                        bytes.len(),
-                        attachment.bytes
-                    ));
-                }
-                let blob = directory.join(format!("{}.blob", attachment.id));
-                std::fs::write(&blob, &bytes)
-                    .map_err(|error| format!("cannot write {}: {error}", blob.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444));
-                }
-                let mut meta = json!({
-                    "version": 1,
-                    "id": attachment.id,
-                    "name": attachment.name,
-                    "mime": attachment.mime,
-                    "kind": attachment.kind,
-                    "bytes": attachment.bytes,
-                    "created_at_ms": attachment.created_at_ms,
-                });
-                if let Some(width) = attachment.width {
-                    meta["width"] = json!(width);
-                }
-                if let Some(height) = attachment.height {
-                    meta["height"] = json!(height);
-                }
-                if let Some(duration_ms) = attachment.duration_ms {
-                    meta["duration_ms"] = json!(duration_ms);
-                }
-                let meta_path = directory.join(format!("{}.json", attachment.id));
-                std::fs::write(&meta_path, meta.to_string())
-                    .map_err(|error| format!("cannot write {}: {error}", meta_path.display()))?;
+                write_imported_attachment(&directory, attachment, encoded)?;
                 attachments = attachments.saturating_add(1);
             }
         }
@@ -469,6 +401,86 @@ pub fn import_archive(root: &Path, archive: &SessionArchive) -> Result<ImportSum
             Err(error)
         }
     }
+}
+
+fn write_imported_events(log_path: &Path, events: &[ArchiveEvent]) -> Result<u64, String> {
+    let mut store =
+        Store::open(log_path).map_err(|error| format!("cannot create import log: {error}"))?;
+    let mut previous: Option<Seq> = None;
+    let mut written = 0u64;
+    for event in events {
+        let actor = Actor::parse(&event.actor).map_err(|error| format!("event actor: {error}"))?;
+        let payload = Payload::decode(&event.kind, &event.body)
+            .map_err(|error| format!("event {} {}: {error}", event.seq, event.kind))?;
+        let mut draft = EventDraft::new(Timestamp::from_millis(event.ts_ms), actor, payload);
+        if let Some(previous) = previous {
+            draft = draft.caused_by(previous);
+        }
+        let receipt = store
+            .append(&draft)
+            .map_err(|error| format!("event {} append: {error}", event.seq))?;
+        previous = Some(receipt.seq);
+        written = written.saturating_add(1);
+    }
+    store
+        .close()
+        .map_err(|error| format!("cannot close import log: {error}"))?;
+    Ok(written)
+}
+
+fn write_imported_attachment(
+    directory: &Path,
+    attachment: &ArchiveAttachment,
+    encoded: &str,
+) -> Result<(), String> {
+    let bytes = B64
+        .decode(encoded.as_bytes())
+        .map_err(|error| format!("attachment {} data: {error}", attachment.id))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    if digest != attachment.id {
+        return Err(format!(
+            "attachment {} digest does not match archived bytes",
+            attachment.id
+        ));
+    }
+    if bytes.len() as u64 != attachment.bytes {
+        return Err(format!(
+            "attachment {} length {} does not match declared {}",
+            attachment.id,
+            bytes.len(),
+            attachment.bytes
+        ));
+    }
+    let blob = directory.join(format!("{}.blob", attachment.id));
+    std::fs::write(&blob, &bytes)
+        .map_err(|error| format!("cannot write {}: {error}", blob.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444));
+    }
+    let mut meta = json!({
+        "version": 1,
+        "id": attachment.id,
+        "name": attachment.name,
+        "mime": attachment.mime,
+        "kind": attachment.kind,
+        "bytes": attachment.bytes,
+        "created_at_ms": attachment.created_at_ms,
+    });
+    if let Some(width) = attachment.width {
+        meta["width"] = json!(width);
+    }
+    if let Some(height) = attachment.height {
+        meta["height"] = json!(height);
+    }
+    if let Some(duration_ms) = attachment.duration_ms {
+        meta["duration_ms"] = json!(duration_ms);
+    }
+    let meta_path = directory.join(format!("{}.json", attachment.id));
+    std::fs::write(&meta_path, meta.to_string())
+        .map_err(|error| format!("cannot write {}: {error}", meta_path.display()))?;
+    Ok(())
 }
 
 fn import_archive_memory(
@@ -881,7 +893,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_memory::MemoryService;
     use automata_events::{EventDraft, Payload};
+    use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
     use std::fmt::Write as _;
     use std::fs;
 
@@ -1093,105 +1107,9 @@ mod tests {
     #[test]
     fn archive_export_import_scopes_memory_and_respects_target_opt_in()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::session_memory::MemoryService;
-        use automata_session::memory::{MemoryEntry, MemoryProvenance, MemoryScope};
-
-        let source = scratch("memory-source")?;
         let session = "sess_0000000000000000000000000a";
-        fixture_session(&source, session, "archive memory cleanly")?;
-        let workspace = source.display().to_string();
-        let memory = MemoryService::new(&source);
-        memory
-            .configure(true, None)
-            .map_err(std::io::Error::other)?;
-        let entry = |id: &str,
-                     scope: MemoryScope,
-                     workspace: Option<&str>,
-                     session_id: Option<&str>,
-                     text: &str| MemoryEntry {
-            id: id.to_owned(),
-            scope,
-            workspace: workspace.map(str::to_owned),
-            session_id: session_id.map(str::to_owned),
-            text: text.to_owned(),
-            tags: vec![String::from("archive")],
-            provenance: MemoryProvenance {
-                session_id: session_id.unwrap_or("seed").to_owned(),
-                seq: 7,
-                created_at_ms: 1_000,
-                confidence: 80,
-            },
-            redacted: false,
-        };
-        memory
-            .remember(
-                entry(
-                    "m1",
-                    MemoryScope::Session,
-                    Some(&workspace),
-                    Some(session),
-                    "session memory content",
-                ),
-                1_000,
-            )
-            .map_err(std::io::Error::other)?;
-        memory
-            .remember(
-                entry(
-                    "m2",
-                    MemoryScope::Workspace,
-                    Some(&workspace),
-                    None,
-                    "workspace memory content",
-                ),
-                1_000,
-            )
-            .map_err(std::io::Error::other)?;
-        memory
-            .remember(
-                entry(
-                    "m3",
-                    MemoryScope::Workspace,
-                    Some("other-workspace"),
-                    None,
-                    "other workspace memory",
-                ),
-                1_000,
-            )
-            .map_err(std::io::Error::other)?;
-        memory
-            .remember(
-                entry(
-                    "m4",
-                    MemoryScope::Global,
-                    None,
-                    None,
-                    "global memory content",
-                ),
-                1_000,
-            )
-            .map_err(std::io::Error::other)?;
-        let archive = build_archive(
-            &source,
-            session,
-            RedactionPolicy {
-                redact_secrets: true,
-                include_attachments: false,
-            },
-            1_700_000_002_000,
-        )?;
-        assert_eq!(archive.memory.len(), 2);
-        assert!(
-            archive
-                .memory
-                .iter()
-                .all(|item| item.id != "m3" && item.id != "m4")
-        );
-        let plain = ArchiveFile::plain(archive.clone())?;
-        let bytes = plain.to_bytes()?;
-        let opened = ArchiveFile::from_bytes(&bytes)?.open(None)?;
-        assert_eq!(opened.memory, archive.memory);
 
+        let (source, archive) = scoped_memory_archive()?;
         let target = scratch("memory-target")?;
         MemoryService::new(&target)
             .configure(true, None)
@@ -1213,34 +1131,7 @@ mod tests {
             .map_err(std::io::Error::other)?;
         assert_eq!(other_hits.len(), 0);
 
-        let source2 = scratch("memory-disabled-source")?;
-        fixture_session(&source2, session, "disabled target source")?;
-        let source2_workspace = source2.display().to_string();
-        let memory2 = MemoryService::new(&source2);
-        memory2
-            .configure(true, None)
-            .map_err(std::io::Error::other)?;
-        memory2
-            .remember(
-                entry(
-                    "m5",
-                    MemoryScope::Workspace,
-                    Some(&source2_workspace),
-                    None,
-                    "workspace memory disabled",
-                ),
-                1_000,
-            )
-            .map_err(std::io::Error::other)?;
-        let archive2 = build_archive(
-            &source2,
-            session,
-            RedactionPolicy {
-                redact_secrets: true,
-                include_attachments: false,
-            },
-            1_700_000_002_000,
-        )?;
+        let (source2, archive2) = disabled_target_archive()?;
         let target2 = scratch("memory-disabled-target")?;
         let summary2 = import_archive(&target2, &archive2)?;
         assert_eq!(summary2.memory_imported, 0);
@@ -1250,5 +1141,136 @@ mod tests {
         let _ = fs::remove_dir_all(source2);
         let _ = fs::remove_dir_all(target2);
         Ok(())
+    }
+
+    fn memory_entry(
+        id: &str,
+        scope: MemoryScope,
+        workspace: Option<&str>,
+        session_id: Option<&str>,
+        text: &str,
+    ) -> MemoryEntry {
+        MemoryEntry {
+            id: id.to_owned(),
+            scope,
+            workspace: workspace.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
+            text: text.to_owned(),
+            tags: vec![String::from("archive")],
+            provenance: MemoryProvenance {
+                session_id: session_id.unwrap_or("seed").to_owned(),
+                seq: 7,
+                created_at_ms: 1_000,
+                confidence: 80,
+            },
+            redacted: false,
+        }
+    }
+
+    fn seed_scoped_memory(source: &Path, session: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = source.display().to_string();
+        let memory = MemoryService::new(source);
+        memory
+            .configure(true, None)
+            .map_err(std::io::Error::other)?;
+        for (id, scope, entry_workspace, entry_session, text) in [
+            (
+                "m1",
+                MemoryScope::Session,
+                Some(workspace.as_str()),
+                Some(session),
+                "session memory content",
+            ),
+            (
+                "m2",
+                MemoryScope::Workspace,
+                Some(workspace.as_str()),
+                None,
+                "workspace memory content",
+            ),
+            (
+                "m3",
+                MemoryScope::Workspace,
+                Some("other-workspace"),
+                None,
+                "other workspace memory",
+            ),
+            (
+                "m4",
+                MemoryScope::Global,
+                None,
+                None,
+                "global memory content",
+            ),
+        ] {
+            memory
+                .remember(
+                    memory_entry(id, scope, entry_workspace, entry_session, text),
+                    1_000,
+                )
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn scoped_memory_archive() -> Result<(PathBuf, SessionArchive), Box<dyn std::error::Error>> {
+        let source = scratch("memory-source")?;
+        let session = "sess_0000000000000000000000000a";
+        fixture_session(&source, session, "archive memory cleanly")?;
+        seed_scoped_memory(&source, session)?;
+        let archive = build_archive(
+            &source,
+            session,
+            RedactionPolicy {
+                redact_secrets: true,
+                include_attachments: false,
+            },
+            1_700_000_002_000,
+        )?;
+        assert_eq!(archive.memory.len(), 2);
+        assert!(
+            archive
+                .memory
+                .iter()
+                .all(|item| item.id != "m3" && item.id != "m4")
+        );
+        let plain = ArchiveFile::plain(archive.clone())?;
+        let bytes = plain.to_bytes()?;
+        let opened = ArchiveFile::from_bytes(&bytes)?.open(None)?;
+        assert_eq!(opened.memory, archive.memory);
+        Ok((source, archive))
+    }
+
+    fn disabled_target_archive() -> Result<(PathBuf, SessionArchive), Box<dyn std::error::Error>> {
+        let source = scratch("memory-disabled-source")?;
+        let session = "sess_0000000000000000000000000a";
+        fixture_session(&source, session, "disabled target source")?;
+        let workspace = source.display().to_string();
+        let memory = MemoryService::new(&source);
+        memory
+            .configure(true, None)
+            .map_err(std::io::Error::other)?;
+        memory
+            .remember(
+                memory_entry(
+                    "m5",
+                    MemoryScope::Workspace,
+                    Some(&workspace),
+                    None,
+                    "workspace memory disabled",
+                ),
+                1_000,
+            )
+            .map_err(std::io::Error::other)?;
+        let archive = build_archive(
+            &source,
+            session,
+            RedactionPolicy {
+                redact_secrets: true,
+                include_attachments: false,
+            },
+            1_700_000_002_000,
+        )?;
+        Ok((source, archive))
     }
 }

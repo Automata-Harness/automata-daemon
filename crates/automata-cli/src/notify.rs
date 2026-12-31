@@ -180,6 +180,63 @@ fn load_file(path: &Path) -> Result<NotificationSettings, String> {
     NotificationSettings::from_toml(&text).map_err(|error| error.to_string())
 }
 
+fn run_test(dir: &Path, options: &Options) -> Result<(String, u8), String> {
+    let settings = load_settings(dir).map_err(|error| error.to_string())?;
+    let dispatcher = Dispatcher::new(settings, dir).map_err(|error| error.to_string())?;
+    let kind = match options.event.as_deref() {
+        Some(value) => parse_event(value)?,
+        None => EventKind::Test,
+    };
+    let severity = match options.severity.as_deref() {
+        Some(value) => parse_severity(value)?,
+        None => Severity::Info,
+    };
+    let session = options
+        .session
+        .clone()
+        .unwrap_or_else(|| String::from("test-session"));
+    let deep_link = options
+        .deep_link
+        .clone()
+        .unwrap_or_else(|| format!("http://127.0.0.1:8787/?session={session}"));
+    let event = NotificationEvent::new(
+        kind,
+        severity,
+        session,
+        options
+            .title
+            .clone()
+            .unwrap_or_else(|| String::from("Automata test notification")),
+        options
+            .summary
+            .clone()
+            .unwrap_or_else(|| String::from("synthetic notification test")),
+        deep_link,
+        now_ms(),
+    );
+    let report = dispatcher.dispatch(&event, &resolve_channel_credential);
+    print_json(&serde_json::to_value(&report).map_err(|error| error.to_string())?)?;
+    let delivered = report.enabled
+        && !report.deliveries.is_empty()
+        && report
+            .deliveries
+            .iter()
+            .all(|delivery| delivery.outcome == "delivered");
+    let code = u8::from(!delivered);
+    let message = if !report.enabled {
+        String::from("notify test: notifications are disabled")
+    } else if report.deliveries.is_empty() {
+        String::from("notify test: no rule matched the event")
+    } else if delivered {
+        format!(
+            "notify test: delivered {} notification(s)",
+            report.deliveries.len()
+        )
+    } else {
+        String::from("notify test: one or more deliveries were refused")
+    };
+    Ok((message, code))
+}
 fn run_verb(verb: &str, args: &[String]) -> Result<(String, u8), String> {
     let options = parse_options(args)?;
     let root = options.root.clone().unwrap_or_else(default_root);
@@ -236,59 +293,7 @@ fn run_verb(verb: &str, args: &[String]) -> Result<(String, u8), String> {
             save_settings(&dir, &settings).map_err(|error| error.to_string())?;
             Ok((String::from("notify quiet: saved"), 0))
         }
-        "test" => {
-            let settings = load_settings(&dir).map_err(|error| error.to_string())?;
-            let dispatcher = Dispatcher::new(settings, &dir).map_err(|error| error.to_string())?;
-            let kind = match options.event.as_deref() {
-                Some(value) => parse_event(value)?,
-                None => EventKind::Test,
-            };
-            let severity = match options.severity.as_deref() {
-                Some(value) => parse_severity(value)?,
-                None => Severity::Info,
-            };
-            let session = options
-                .session
-                .unwrap_or_else(|| String::from("test-session"));
-            let deep_link = options
-                .deep_link
-                .unwrap_or_else(|| format!("http://127.0.0.1:8787/?session={session}"));
-            let event = NotificationEvent::new(
-                kind,
-                severity,
-                session,
-                options
-                    .title
-                    .unwrap_or_else(|| String::from("Automata test notification")),
-                options
-                    .summary
-                    .unwrap_or_else(|| String::from("synthetic notification test")),
-                deep_link,
-                now_ms(),
-            );
-            let report = dispatcher.dispatch(&event, &resolve_channel_credential);
-            print_json(&serde_json::to_value(&report).map_err(|error| error.to_string())?)?;
-            let delivered = report.enabled
-                && !report.deliveries.is_empty()
-                && report
-                    .deliveries
-                    .iter()
-                    .all(|delivery| delivery.outcome == "delivered");
-            let code = u8::from(!delivered);
-            let message = if !report.enabled {
-                String::from("notify test: notifications are disabled")
-            } else if report.deliveries.is_empty() {
-                String::from("notify test: no rule matched the event")
-            } else if delivered {
-                format!(
-                    "notify test: delivered {} notification(s)",
-                    report.deliveries.len()
-                )
-            } else {
-                String::from("notify test: one or more deliveries were refused")
-            };
-            Ok((message, code))
-        }
+        "test" => run_test(&dir, &options),
         "audit" => {
             let limit = options.limit.unwrap_or(20);
             let entries = read_audit(&dir, limit).map_err(|error| error.to_string())?;

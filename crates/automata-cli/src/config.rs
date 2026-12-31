@@ -215,67 +215,19 @@ where
         }
     }
 
-    let command = match verb.as_deref() {
-        Some("explain") => {
-            let key = positional.into_iter().next().ok_or_else(|| {
-                UsageError("explain needs a key, for example `git.history`".to_owned())
-            })?;
-            Command::Explain { key }
-        }
-        Some("check" | "validate" | "doctor") => Command::Check { unknown_key_fails },
-        Some("set") => set_command(positional, project.as_ref(), &flags, global)?,
-        Some("generate") => {
-            if !positional.is_empty() {
-                return Err(UsageError(
-                    "generate takes no positional arguments".to_owned(),
-                ));
-            }
-            Command::Generate { global }
-        }
-        Some("migrate") => {
-            if !positional.is_empty() {
-                return Err(UsageError(
-                    "migrate takes no positional arguments".to_owned(),
-                ));
-            }
-            Command::Migrate {
-                global,
-                legacy_global,
-            }
-        }
-        Some("diff") => {
-            if !positional.is_empty() {
-                return Err(UsageError("diff takes no positional arguments".to_owned()));
-            }
-            Command::Diff
-        }
-        Some("schema") => {
-            if !positional.is_empty() {
-                return Err(UsageError(
-                    "schema takes no positional arguments".to_owned(),
-                ));
-            }
-            if !json_out {
-                return Err(UsageError(
-                    "schema needs --json (JSON is only for schemas and machine output)".to_owned(),
-                ));
-            }
-            Command::Schema {
-                permissions: permissions_schema,
-            }
-        }
-        Some("-h" | "--help") => Command::Help,
-        Some(other) => return Err(UsageError(format!("unknown verb `{other}`"))),
-        // A verb that was named without its subcommand did nothing, so it must
-        // not exit 0: `automata config` alone printed a help screen and reported
-        // success, which reads as "the configuration is fine".
-        None => {
-            return Err(UsageError(
-                "config needs a verb: `automata config explain <key>` or `automata config check`"
-                    .to_owned(),
-            ));
-        }
+    let modes = Modes {
+        unknown_key_fails,
+        global,
+        legacy_global,
+        schema: SchemaOutput::new(json_out, permissions_schema),
     };
+    let command = resolve_verb(
+        verb.as_deref(),
+        positional,
+        project.as_ref(),
+        &flags,
+        &modes,
+    )?;
 
     if legacy_global && !matches!(command, Command::Migrate { .. }) {
         return Err(UsageError(
@@ -290,6 +242,114 @@ where
     })
 }
 
+/// The switches collected by `parse` that change what a verb means.
+struct Modes {
+    unknown_key_fails: bool,
+    global: bool,
+    legacy_global: bool,
+    schema: SchemaOutput,
+}
+
+/// The schema output the `--json` and `--permissions` flags select.
+#[derive(Clone, Copy)]
+enum SchemaOutput {
+    None,
+    Json,
+    Permissions,
+    JsonPermissions,
+}
+
+impl SchemaOutput {
+    fn new(json: bool, permissions: bool) -> Self {
+        match (json, permissions) {
+            (true, true) => Self::JsonPermissions,
+            (true, false) => Self::Json,
+            (false, true) => Self::Permissions,
+            (false, false) => Self::None,
+        }
+    }
+
+    fn json(self) -> bool {
+        matches!(self, Self::Json | Self::JsonPermissions)
+    }
+
+    fn permissions(self) -> bool {
+        matches!(self, Self::Permissions | Self::JsonPermissions)
+    }
+}
+
+/// Turn the verb and the words collected for it into one [`Command`].
+fn resolve_verb(
+    verb: Option<&str>,
+    positional: Vec<String>,
+    project: Option<&String>,
+    flags: &[(String, String)],
+    modes: &Modes,
+) -> Result<Command, UsageError> {
+    match verb {
+        Some("explain") => {
+            let key = positional.into_iter().next().ok_or_else(|| {
+                UsageError("explain needs a key, for example `git.history`".to_owned())
+            })?;
+            Ok(Command::Explain { key })
+        }
+        Some("check" | "validate" | "doctor") => Ok(Command::Check {
+            unknown_key_fails: modes.unknown_key_fails,
+        }),
+        Some("set") => set_command(positional, project, flags, modes.global),
+        Some("generate") => {
+            if !positional.is_empty() {
+                return Err(UsageError(
+                    "generate takes no positional arguments".to_owned(),
+                ));
+            }
+            Ok(Command::Generate {
+                global: modes.global,
+            })
+        }
+        Some("migrate") => {
+            if !positional.is_empty() {
+                return Err(UsageError(
+                    "migrate takes no positional arguments".to_owned(),
+                ));
+            }
+            Ok(Command::Migrate {
+                global: modes.global,
+                legacy_global: modes.legacy_global,
+            })
+        }
+        Some("diff") => {
+            if !positional.is_empty() {
+                return Err(UsageError("diff takes no positional arguments".to_owned()));
+            }
+            Ok(Command::Diff)
+        }
+        Some("schema") => {
+            if !positional.is_empty() {
+                return Err(UsageError(
+                    "schema takes no positional arguments".to_owned(),
+                ));
+            }
+            if !modes.schema.json() {
+                return Err(UsageError(
+                    "schema needs --json (JSON is only for schemas and machine output)".to_owned(),
+                ));
+            }
+            Ok(Command::Schema {
+                permissions: modes.schema.permissions(),
+            })
+        }
+        Some("-h" | "--help") => Ok(Command::Help),
+        Some(other) => Err(UsageError(format!("unknown verb `{other}`"))),
+        // A verb that was named without its subcommand did nothing, so it must
+        // not exit 0: `automata config` alone printed a help screen and reported
+        // success, which reads as "the configuration is fine".
+        None => Err(UsageError(
+            "config needs a verb: `automata config explain <key>` or `automata config check`"
+                .to_owned(),
+        )),
+    }
+}
 /// Build the `set` command from its positionals and flags.
 fn set_command(
     positional: Vec<String>,

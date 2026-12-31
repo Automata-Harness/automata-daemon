@@ -255,14 +255,13 @@ fn load_metadata(provider: &str) -> Result<Option<StoredOAuth>, String> {
     let scopes = value
         .get("scopes")
         .and_then(serde_json::Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let config = OAuthConfig {
         client_id: required("client_id")?,
         authorization_endpoint: optional_text(&value, "authorize_url").unwrap_or_default(),

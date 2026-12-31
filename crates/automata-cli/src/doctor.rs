@@ -871,6 +871,48 @@ impl Sandbox {
 /// profile says, and it is a failure even though the launcher exited 0 - the
 /// defect class the escape tests had when they asserted a substring of a path
 /// instead of the outcome.
+/// Ask the launcher to explain the profile, mapping its exit status to a
+/// verdict. A report is read for its grants, so the stdout is returned.
+fn explain_profile(launcher: &Path, profile: &Profile) -> Result<String, Sandbox> {
+    let output = match Command::new(launcher).args(explain_args(profile)).output() {
+        Ok(output) => output,
+        Err(error) => {
+            return Err(Sandbox::fail(format!(
+                "cannot run {}: {error}; build it with `cargo build -p automata-sandbox-exec`",
+                launcher.display()
+            )));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let first = stderr.lines().next().unwrap_or_default().trim();
+    match output.status.code() {
+        Some(0) => {}
+        Some(2) if host_cannot_confine(&stderr) => {
+            return Err(Sandbox::skipped(format!(
+                "this host cannot confine a process: {first}; the profile is not honoured here, \
+                 so run this check on a host with landlock (`docs/permissions.md` says what the \
+                 boundary is)"
+            )));
+        }
+        Some(code) => {
+            return Err(Sandbox::fail(format!(
+                "{} exited {code}: {first}; the profile it was given is written in \
+                 `crates/automata-sandbox/src/profile.rs`",
+                launcher.display()
+            )));
+        }
+        None => {
+            return Err(Sandbox::fail(format!(
+                "{} was killed by a signal before it reported; run it under the same profile by \
+                 hand and read its stderr",
+                launcher.display()
+            )));
+        }
+    }
+    Ok(stdout)
+}
+
 fn check_sandbox(root: &Path) -> Sandbox {
     let root = match root.canonicalize() {
         Ok(root) => root,
@@ -931,45 +973,10 @@ fn check_sandbox(root: &Path) -> Sandbox {
         Ok(launcher) => launcher,
         Err(refusal) => return refusal,
     };
-    let output = match Command::new(&launcher)
-        .args(explain_args(&profile))
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) => {
-            return Sandbox::fail(format!(
-                "cannot run {}: {error}; build it with `cargo build -p automata-sandbox-exec`",
-                launcher.display()
-            ));
-        }
+    let stdout = match explain_profile(&launcher, &profile) {
+        Ok(stdout) => stdout,
+        Err(refusal) => return refusal,
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let first = stderr.lines().next().unwrap_or_default().trim();
-    match output.status.code() {
-        Some(0) => {}
-        Some(2) if host_cannot_confine(&stderr) => {
-            return Sandbox::skipped(format!(
-                "this host cannot confine a process: {first}; the profile is not honoured here, \
-                 so run this check on a host with landlock (`docs/permissions.md` says what the \
-                 boundary is)"
-            ));
-        }
-        Some(code) => {
-            return Sandbox::fail(format!(
-                "{} exited {code}: {first}; the profile it was given is written in \
-                 `crates/automata-sandbox/src/profile.rs`",
-                launcher.display()
-            ));
-        }
-        None => {
-            return Sandbox::fail(format!(
-                "{} was killed by a signal before it reported; run it under the same profile by \
-                 hand and read its stderr",
-                launcher.display()
-            ));
-        }
-    }
     if let Some(refusal) = report_refusals(&profile, &stdout) {
         return refusal;
     }

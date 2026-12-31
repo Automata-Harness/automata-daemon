@@ -315,6 +315,57 @@ fn write_file_checked(
     Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX), digest))
 }
 
+/// Collect the workspace and, when asked, the global configuration files that
+/// a backup covers.
+fn collect_backup_sources(
+    root: &Path,
+    marker: &Path,
+    include_global: bool,
+    global_dir: Option<&Path>,
+) -> Result<Vec<(String, String, PathBuf, u32)>, String> {
+    let mut sources = Vec::new();
+    collect_tree(root, marker, true, "workspace", &mut sources)?;
+    if include_global {
+        let global = global_dir.map(absolute_path).ok_or_else(|| {
+            String::from("--include-global requested but no global config directory exists")
+        })?;
+        if !global.is_dir() {
+            return Err(format!(
+                "global config directory does not exist: {}",
+                global.display()
+            ));
+        }
+        collect_tree(&global, &global, true, "global", &mut sources)?;
+    }
+    Ok(sources)
+}
+
+/// Copy every collected file into the staging tree and describe what landed.
+fn write_backup_entries(
+    temp: &Path,
+    sources: &[(String, String, PathBuf, u32)],
+    fail_after: Option<usize>,
+) -> Result<(Vec<BackupEntry>, Option<String>), String> {
+    let mut written = 0usize;
+    let mut entries = Vec::new();
+    let mut event_log_digest = None;
+    for (scope, path, source, mode) in sources {
+        let destination = temp.join("files").join(scope).join(path);
+        let (size, digest) =
+            write_file_checked(source, &destination, *mode, &mut written, fail_after)?;
+        if scope == "workspace" && path.ends_with("/events.sqlite") && event_log_digest.is_none() {
+            event_log_digest = Some(digest.clone());
+        }
+        entries.push(BackupEntry {
+            scope: scope.clone(),
+            path: path.clone(),
+            size,
+            mode: *mode,
+            blake3: digest,
+        });
+    }
+    Ok((entries, event_log_digest))
+}
 #[allow(clippy::too_many_arguments)]
 fn create_backup_at(
     root: &Path,
@@ -357,41 +408,8 @@ fn create_backup_at(
         .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
     set_private_dir(&temp)?;
     let result = (|| -> Result<BackupReport, String> {
-        let mut sources = Vec::new();
-        collect_tree(&root, &marker, true, "workspace", &mut sources)?;
-        if include_global {
-            let global = global_dir.map(absolute_path).ok_or_else(|| {
-                String::from("--include-global requested but no global config directory exists")
-            })?;
-            if !global.is_dir() {
-                return Err(format!(
-                    "global config directory does not exist: {}",
-                    global.display()
-                ));
-            }
-            collect_tree(&global, &global, true, "global", &mut sources)?;
-        }
-        let mut written = 0usize;
-        let mut entries = Vec::new();
-        let mut event_log_digest = None;
-        for (scope, path, source, mode) in &sources {
-            let destination = temp.join("files").join(scope).join(path);
-            let (size, digest) =
-                write_file_checked(source, &destination, *mode, &mut written, fail_after)?;
-            if scope == "workspace"
-                && path.ends_with("/events.sqlite")
-                && event_log_digest.is_none()
-            {
-                event_log_digest = Some(digest.clone());
-            }
-            entries.push(BackupEntry {
-                scope: scope.clone(),
-                path: path.clone(),
-                size,
-                mode: *mode,
-                blake3: digest,
-            });
-        }
+        let sources = collect_backup_sources(&root, &marker, include_global, global_dir)?;
+        let (mut entries, event_log_digest) = write_backup_entries(&temp, &sources, fail_after)?;
         entries.sort_by(|left, right| (&left.scope, &left.path).cmp(&(&right.scope, &right.path)));
         let manifest = BackupManifest {
             schema_version: BACKUP_SCHEMA_VERSION,

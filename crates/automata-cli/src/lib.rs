@@ -25,17 +25,6 @@
 //! is still open, which the module's own test checks against the real board.
 //! That test reads `skills`' own subverb table too, so a subverb this build
 //! cannot do is held to the same rule as a verb here.
-// Recovered CLI and extension code carries some pedantic/nursery findings that
-// are not behaviour defects; keep the strict gate on the rest of the crate.
-#![allow(
-    clippy::collapsible_str_replace,
-    clippy::inconsistent_struct_constructor,
-    clippy::map_unwrap_or,
-    clippy::single_match_else,
-    clippy::too_many_lines,
-    clippy::uninlined_format_args
-)]
-
 pub mod addons;
 pub mod admin;
 mod auth;

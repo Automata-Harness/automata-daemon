@@ -123,9 +123,9 @@ impl RemoteConfig {
         }
         for (label, path) in [("cert", &self.cert), ("key", &self.key)] {
             let metadata = std::fs::metadata(path)
-                .map_err(|error| format!("remote {label} {} is not readable: {error}", path))?;
+                .map_err(|error| format!("remote {label} {path} is not readable: {error}"))?;
             if !metadata.is_file() {
-                return Err(format!("remote {label} {} is not a regular file", path));
+                return Err(format!("remote {label} {path} is not a regular file"));
             }
         }
         if self.max_connections_per_minute == 0 {
@@ -624,55 +624,89 @@ where
     }
 }
 
+fn show_status(state_dir: &Path) -> Result<(), String> {
+    let config = RemoteConfig::load(state_dir)?;
+    let store = TokenFile::load(state_dir)?;
+    match config {
+        Some(config) => output::out(&format!(
+            "remote {} bind={} cert={} key={} allow_remote={} tokens={} revoked={} pairing={}\n",
+            if config.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            config.bind,
+            config.cert,
+            config.key,
+            config.allow_remote,
+            store.tokens.len(),
+            store.tokens.iter().filter(|token| token.revoked).count(),
+            store.pairing.len(),
+        )),
+        None => output::out(&format!(
+            "remote disabled (no {}); default loopback Unix socket only\n",
+            state_dir.join(CONFIG_FILE).display()
+        )),
+    }
+    Ok(())
+}
+
+fn configure_remote(parsed: &CliArgs, state_dir: &Path) -> Result<(), String> {
+    if parsed.cert.is_empty() || parsed.key.is_empty() {
+        return Err(String::from(
+            "configure requires --cert <pem> and --key <pem>; TLS is required",
+        ));
+    }
+    let config = RemoteConfig {
+        enabled: true,
+        bind: parsed.bind.clone(),
+        cert: parsed.cert.clone(),
+        key: parsed.key.clone(),
+        allow_remote: parsed.allow_remote,
+        max_connections_per_minute: parsed.max_connections.unwrap_or(60),
+    };
+    let addr = config.validate()?;
+    config.save(state_dir)?;
+    output::out(&format!(
+        "remote enabled bind={addr} tls=required allow_remote={} max_connections_per_minute={}; restart automatad serve to listen\n",
+        config.allow_remote, config.max_connections_per_minute
+    ));
+    Ok(())
+}
+
+fn list_tokens(state_dir: &Path) -> Result<(), String> {
+    let store = TokenFile::load(state_dir)?;
+    for token in &store.tokens {
+        output::out(&format!(
+            "{} name={} scopes={} created={} expires={} revoked={}\n",
+            token.id,
+            token.name,
+            token.scopes.join(","),
+            token.created_unix,
+            token
+                .expires_unix
+                .map_or_else(|| String::from("never"), |value| value.to_string()),
+            token.revoked
+        ));
+    }
+    for pairing in &store.pairing {
+        output::out(&format!(
+            "{} name={} scopes={} pairing_expires={} used={}\n",
+            pairing.id,
+            pairing.name,
+            pairing.scopes.join(","),
+            pairing.expires_unix,
+            pairing.used
+        ));
+    }
+    Ok(())
+}
+
 fn run_verb(parsed: &CliArgs, verb: &str, state_dir: &Path) -> Result<(), String> {
     let now = now_unix();
     match verb {
-        "status" => {
-            let config = RemoteConfig::load(state_dir)?;
-            let store = TokenFile::load(state_dir)?;
-            match config {
-                Some(config) => output::out(&format!(
-                    "remote {} bind={} cert={} key={} allow_remote={} tokens={} revoked={} pairing={}\n",
-                    if config.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    config.bind,
-                    config.cert,
-                    config.key,
-                    config.allow_remote,
-                    store.tokens.len(),
-                    store.tokens.iter().filter(|token| token.revoked).count(),
-                    store.pairing.len(),
-                )),
-                None => output::out(&format!(
-                    "remote disabled (no {}); default loopback Unix socket only\n",
-                    state_dir.join(CONFIG_FILE).display()
-                )),
-            }
-        }
-        "configure" => {
-            if parsed.cert.is_empty() || parsed.key.is_empty() {
-                return Err(String::from(
-                    "configure requires --cert <pem> and --key <pem>; TLS is required",
-                ));
-            }
-            let config = RemoteConfig {
-                enabled: true,
-                bind: parsed.bind.clone(),
-                cert: parsed.cert.clone(),
-                key: parsed.key.clone(),
-                allow_remote: parsed.allow_remote,
-                max_connections_per_minute: parsed.max_connections.unwrap_or(60),
-            };
-            let addr = config.validate()?;
-            config.save(state_dir)?;
-            output::out(&format!(
-                "remote enabled bind={addr} tls=required allow_remote={} max_connections_per_minute={}; restart automatad serve to listen\n",
-                config.allow_remote, config.max_connections_per_minute
-            ));
-        }
+        "status" => show_status(state_dir)?,
+        "configure" => configure_remote(parsed, state_dir)?,
         "disable" => {
             let mut config = RemoteConfig::load(state_dir)?.unwrap_or_else(|| RemoteConfig {
                 enabled: false,
@@ -735,32 +769,7 @@ fn run_verb(parsed: &CliArgs, verb: &str, state_dir: &Path) -> Result<(), String
             store.revoke(state_dir, id)?;
             output::out(&format!("revoked token id={id}\n"));
         }
-        "list" => {
-            let store = TokenFile::load(state_dir)?;
-            for token in &store.tokens {
-                output::out(&format!(
-                    "{} name={} scopes={} created={} expires={} revoked={}\n",
-                    token.id,
-                    token.name,
-                    token.scopes.join(","),
-                    token.created_unix,
-                    token
-                        .expires_unix
-                        .map_or_else(|| String::from("never"), |value| value.to_string()),
-                    token.revoked
-                ));
-            }
-            for pairing in &store.pairing {
-                output::out(&format!(
-                    "{} name={} scopes={} pairing_expires={} used={}\n",
-                    pairing.id,
-                    pairing.name,
-                    pairing.scopes.join(","),
-                    pairing.expires_unix,
-                    pairing.used
-                ));
-            }
-        }
+        "list" => list_tokens(state_dir)?,
         "pair" => {
             let name = parsed
                 .positional

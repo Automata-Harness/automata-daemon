@@ -2745,7 +2745,7 @@ fn mcp_lifecycle(workspace: &Workspace, server: &str, transport: &str, event: &s
         server.replace('"', ""),
         transport,
         event,
-        detail.replace('"', " ").replace('\n', " ")
+        detail.replace(['"', '\n'], " ")
     );
     let _ = std::fs::OpenOptions::new()
         .create(true)
@@ -2775,214 +2775,222 @@ fn mount_repl_mcp(
         }
         match server.transport() {
             automata_repl_mcp::Transport::Stdio => {
-                let command = server.command().ok_or_else(|| {
-                    RunError::Capability(format!(
-                        "repl-mcp server `{}` has no command",
-                        server.name()
-                    ))
-                })?;
-                let program = resolve_mcp_program(workspace.root(), command).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                let mut profile = automata_sandbox::Profile::new("mcp-server", workspace.root())
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                for path in ["/usr", "/etc"] {
-                    profile = profile
-                        .grant_if_present(path, automata_sandbox::Access::Read)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                for path in [
-                    "/usr/bin",
-                    "/usr/sbin",
-                    "/usr/local",
-                    "/bin",
-                    "/sbin",
-                    "/usr/lib",
-                    "/usr/lib64",
-                    "/lib64",
-                    "/lib",
-                ] {
-                    profile = profile
-                        .grant_if_present(path, automata_sandbox::Access::ReadExecute)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
-                    profile = profile
-                        .grant_if_present(path, automata_sandbox::Access::ReadWrite)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                profile = profile
-                    .grant(workspace.root(), automata_sandbox::Access::Read)
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                if let Some(parent) = program.parent() {
-                    profile = profile
-                        .grant(parent, automata_sandbox::Access::Read)
-                        .map_err(|error| {
-                            RunError::Capability(format!("the MCP profile: {error}"))
-                        })?;
-                }
-                profile = profile
-                    .grant(&program, automata_sandbox::Access::ReadExecute)
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                let log_dir = workspace.root().join(".automata").join("mcp");
-                std::fs::create_dir_all(&log_dir).map_err(|error| {
-                    RunError::Capability(format!("the MCP log directory: {error}"))
-                })?;
-                profile = profile
-                    .grant(&log_dir, automata_sandbox::Access::ReadWrite)
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                profile
-                    .validate()
-                    .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
-                let stderr = log_dir.join(format!("{}.stderr.log", server.name()));
-                let args: Vec<std::ffi::OsString> =
-                    server.args().iter().map(std::ffi::OsString::from).collect();
-                let env_names: Vec<&str> = server.env().iter().map(String::as_str).collect();
-                let plan = automata_mcp::Plan::stdio(
-                    server.name(),
-                    &launcher,
-                    profile.launcher_args(),
-                    program.as_os_str().to_owned(),
-                )
-                .and_then(|plan| plan.with_args(args))
-                .and_then(|plan| plan.with_env(&env_names))
-                .and_then(|plan| plan.with_stderr(&stderr))
-                .and_then(|plan| plan.with_cwd(workspace.root()))
-                .map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                let transport = plan.transport(None, None).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                mcp.attach(automata_tools::mcp::Route::Stdio { stderr }, transport)
-                    .map_err(|error| {
-                        mcp_lifecycle(
-                            workspace,
-                            server.name(),
-                            "stdio",
-                            "failed",
-                            &error.to_string(),
-                        );
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                mcp_lifecycle(workspace, server.name(), "stdio", "mounted", "");
+                mount_stdio_server(mcp, workspace, server, &launcher)?;
             }
             automata_repl_mcp::Transport::Http => {
-                let url = server.url().ok_or_else(|| {
-                    RunError::Capability(format!("repl-mcp server `{}` has no url", server.name()))
-                })?;
-                let target = automata_net::Target::parse(url).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                let rule = automata_net::AllowRule::host(target.host())
-                    .map_err(|error| {
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?
-                    .port(target.port());
-                let mut policy = automata_net::Policy::deny_all()
-                    .allow_method(automata_net::Method::Post)
-                    .allow(rule);
-                if target.scheme() == "http" {
-                    policy = policy.allow_http();
-                }
-                let mode = if workspace
-                    .broker()
-                    .decide(
-                        &automata_permissions::Request::parse(
-                            "net.http",
-                            &format!(
-                                "{}://{}:{}{}",
-                                target.scheme(),
-                                target.host(),
-                                target.port(),
-                                target.path()
-                            ),
-                            workspace.root(),
-                        )
-                        .map_err(|error| {
-                            RunError::Capability(format!(
-                                "repl-mcp server `{}`: {error}",
-                                server.name()
-                            ))
-                        })?,
-                    )
-                    .decision()
-                    == automata_permissions::Decision::Allow
-                {
-                    automata_net::NetworkMode::On
-                } else {
-                    automata_net::NetworkMode::Off
-                };
-                let artifacts = workspace
-                    .root()
-                    .join(".automata")
-                    .join("mcp")
-                    .join("http")
-                    .join(server.name());
-                let mut client =
-                    automata_net::Client::new(policy, mode, &artifacts).map_err(|error| {
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                if target.host() == "127.0.0.1" || target.host() == "localhost" {
-                    client = client.with_ip_policy(automata_net::IpPolicy::with_loopback());
-                }
-                let mut plan = automata_mcp::Plan::http(server.name(), url).map_err(|error| {
-                    RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
-                })?;
-                if let Some(key) = server.credential() {
-                    plan = plan
-                        .with_credential(automata_mcp::Credential::new(key))
-                        .map_err(|error| {
-                            RunError::Capability(format!(
-                                "repl-mcp server `{}`: {error}",
-                                server.name()
-                            ))
-                        })?;
-                }
-                let broker = Box::new(automata_mcp::SecretStore::new(
-                    automata_secrets::Broker::new(),
-                ));
-                let transport = plan
-                    .transport(Some(Box::new(client)), Some(broker))
-                    .map_err(|error| {
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                mcp.attach(automata_tools::mcp::Route::Http, transport)
-                    .map_err(|error| {
-                        mcp_lifecycle(
-                            workspace,
-                            server.name(),
-                            "http",
-                            "failed",
-                            &error.to_string(),
-                        );
-                        RunError::Capability(format!(
-                            "repl-mcp server `{}`: {error}",
-                            server.name()
-                        ))
-                    })?;
-                mcp_lifecycle(workspace, server.name(), "http", "mounted", "");
+                mount_http_server(mcp, workspace, server)?;
             }
         }
     }
+    Ok(())
+}
+
+/// Build the sandbox profile an MCP server process runs under.
+fn mcp_profile(
+    workspace: &Workspace,
+    program: &Path,
+    log_dir: &Path,
+) -> Result<automata_sandbox::Profile, RunError> {
+    let mut profile = automata_sandbox::Profile::new("mcp-server", workspace.root())
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    for path in ["/usr", "/etc"] {
+        profile = profile
+            .grant_if_present(path, automata_sandbox::Access::Read)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    for path in [
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib64",
+        "/lib",
+    ] {
+        profile = profile
+            .grant_if_present(path, automata_sandbox::Access::ReadExecute)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+        profile = profile
+            .grant_if_present(path, automata_sandbox::Access::ReadWrite)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    profile = profile
+        .grant(workspace.root(), automata_sandbox::Access::Read)
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    if let Some(parent) = program.parent() {
+        profile = profile
+            .grant(parent, automata_sandbox::Access::Read)
+            .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    }
+    profile = profile
+        .grant(program, automata_sandbox::Access::ReadExecute)
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    profile = profile
+        .grant(log_dir, automata_sandbox::Access::ReadWrite)
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    profile
+        .validate()
+        .map_err(|error| RunError::Capability(format!("the MCP profile: {error}")))?;
+    Ok(profile)
+}
+
+fn mount_stdio_server(
+    mcp: &automata_tools::mcp::Mcp,
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+    launcher: &automata_mcp::Launcher,
+) -> Result<(), RunError> {
+    let command = server.command().ok_or_else(|| {
+        RunError::Capability(format!(
+            "repl-mcp server `{}` has no command",
+            server.name()
+        ))
+    })?;
+    let program = resolve_mcp_program(workspace.root(), command).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    let log_dir = workspace.root().join(".automata").join("mcp");
+    std::fs::create_dir_all(&log_dir)
+        .map_err(|error| RunError::Capability(format!("the MCP log directory: {error}")))?;
+    let profile = mcp_profile(workspace, &program, &log_dir)?;
+    let stderr = log_dir.join(format!("{}.stderr.log", server.name()));
+    let args: Vec<std::ffi::OsString> =
+        server.args().iter().map(std::ffi::OsString::from).collect();
+    let env_names: Vec<&str> = server.env().iter().map(String::as_str).collect();
+    let plan = automata_mcp::Plan::stdio(
+        server.name(),
+        launcher,
+        profile.launcher_args(),
+        program.as_os_str().to_owned(),
+    )
+    .and_then(|plan| plan.with_args(args))
+    .and_then(|plan| plan.with_env(&env_names))
+    .and_then(|plan| plan.with_stderr(&stderr))
+    .and_then(|plan| plan.with_cwd(workspace.root()))
+    .map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    let transport = plan.transport(None, None).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    mcp.attach(automata_tools::mcp::Route::Stdio { stderr }, transport)
+        .map_err(|error| {
+            mcp_lifecycle(
+                workspace,
+                server.name(),
+                "stdio",
+                "failed",
+                &error.to_string(),
+            );
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?;
+    mcp_lifecycle(workspace, server.name(), "stdio", "mounted", "");
+    Ok(())
+}
+
+/// Ask the permission broker whether an MCP HTTP server may use the network.
+fn http_network_mode(
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+    target: &automata_net::Target,
+) -> Result<automata_net::NetworkMode, RunError> {
+    let mode = if workspace
+        .broker()
+        .decide(
+            &automata_permissions::Request::parse(
+                "net.http",
+                &format!(
+                    "{}://{}:{}{}",
+                    target.scheme(),
+                    target.host(),
+                    target.port(),
+                    target.path()
+                ),
+                workspace.root(),
+            )
+            .map_err(|error| {
+                RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+            })?,
+        )
+        .decision()
+        == automata_permissions::Decision::Allow
+    {
+        automata_net::NetworkMode::On
+    } else {
+        automata_net::NetworkMode::Off
+    };
+    Ok(mode)
+}
+
+fn mount_http_server(
+    mcp: &automata_tools::mcp::Mcp,
+    workspace: &Workspace,
+    server: &automata_repl_mcp::Server,
+) -> Result<(), RunError> {
+    let url = server.url().ok_or_else(|| {
+        RunError::Capability(format!("repl-mcp server `{}` has no url", server.name()))
+    })?;
+    let target = automata_net::Target::parse(url).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    let rule = automata_net::AllowRule::host(target.host())
+        .map_err(|error| {
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?
+        .port(target.port());
+    let mut policy = automata_net::Policy::deny_all()
+        .allow_method(automata_net::Method::Post)
+        .allow(rule);
+    if target.scheme() == "http" {
+        policy = policy.allow_http();
+    }
+    let mode = http_network_mode(workspace, server, &target)?;
+    let artifacts = workspace
+        .root()
+        .join(".automata")
+        .join("mcp")
+        .join("http")
+        .join(server.name());
+    let mut client = automata_net::Client::new(policy, mode, &artifacts).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    if target.host() == "127.0.0.1" || target.host() == "localhost" {
+        client = client.with_ip_policy(automata_net::IpPolicy::with_loopback());
+    }
+    let mut plan = automata_mcp::Plan::http(server.name(), url).map_err(|error| {
+        RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+    })?;
+    if let Some(key) = server.credential() {
+        plan = plan
+            .with_credential(automata_mcp::Credential::new(key))
+            .map_err(|error| {
+                RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+            })?;
+    }
+    let broker = Box::new(automata_mcp::SecretStore::new(
+        automata_secrets::Broker::new(),
+    ));
+    let transport = plan
+        .transport(Some(Box::new(client)), Some(broker))
+        .map_err(|error| {
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?;
+    mcp.attach(automata_tools::mcp::Route::Http, transport)
+        .map_err(|error| {
+            mcp_lifecycle(
+                workspace,
+                server.name(),
+                "http",
+                "failed",
+                &error.to_string(),
+            );
+            RunError::Capability(format!("repl-mcp server `{}`: {error}", server.name()))
+        })?;
+    mcp_lifecycle(workspace, server.name(), "http", "mounted", "");
     Ok(())
 }
 

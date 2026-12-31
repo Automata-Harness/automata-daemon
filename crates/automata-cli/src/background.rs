@@ -471,41 +471,7 @@ impl BackgroundManager {
                 spec.worker
             ));
         }
-        let depth = if let Some(parent) = &spec.parent {
-            let parent_task = self
-                .tasks
-                .get(parent)
-                .ok_or_else(|| format!("unknown parent task {parent}"))?;
-            parent_task.depth.saturating_add(1)
-        } else {
-            0
-        };
-        if depth > self.limits.max_depth {
-            return Err(format!(
-                "delegation depth {depth} exceeds max_depth {}",
-                self.limits.max_depth
-            ));
-        }
-        let active = self
-            .tasks
-            .values()
-            .filter(|task| task.status.is_active())
-            .count();
-        if active >= self.limits.queue_capacity {
-            return Err(format!(
-                "background queue is full at {} active/queued tasks",
-                self.limits.queue_capacity
-            ));
-        }
-        let budget = spec
-            .budget_tokens
-            .unwrap_or(self.limits.budget_tokens_per_task);
-        if budget == 0 || budget > self.limits.budget_tokens_total {
-            return Err(format!(
-                "task budget {budget} must be within 1..={}",
-                self.limits.budget_tokens_total
-            ));
-        }
+        let (depth, budget) = self.admit(&spec)?;
         let id = self.next_id();
         let base_commit = run_git(&self.root, &["rev-parse", "HEAD"])?;
         let worktree = self.worktree_path(&id);
@@ -595,6 +561,46 @@ impl BackgroundManager {
                 Err(error)
             }
         }
+    }
+
+    /// Check the delegation depth, queue capacity and budget of one task.
+    fn admit(&self, spec: &TaskSpec) -> Result<(u32, u64), String> {
+        let depth = if let Some(parent) = &spec.parent {
+            let parent_task = self
+                .tasks
+                .get(parent)
+                .ok_or_else(|| format!("unknown parent task {parent}"))?;
+            parent_task.depth.saturating_add(1)
+        } else {
+            0
+        };
+        if depth > self.limits.max_depth {
+            return Err(format!(
+                "delegation depth {depth} exceeds max_depth {}",
+                self.limits.max_depth
+            ));
+        }
+        let active = self
+            .tasks
+            .values()
+            .filter(|task| task.status.is_active())
+            .count();
+        if active >= self.limits.queue_capacity {
+            return Err(format!(
+                "background queue is full at {} active/queued tasks",
+                self.limits.queue_capacity
+            ));
+        }
+        let budget = spec
+            .budget_tokens
+            .unwrap_or(self.limits.budget_tokens_per_task);
+        if budget == 0 || budget > self.limits.budget_tokens_total {
+            return Err(format!(
+                "task budget {budget} must be within 1..={}",
+                self.limits.budget_tokens_total
+            ));
+        }
+        Ok((depth, budget))
     }
 }
 fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
@@ -1187,13 +1193,13 @@ impl BackgroundManager {
                 continue;
             }
             let file_path = worktree.join(relative);
-            let preview = fs::read(&file_path)
-                .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]).to_string())
-                .unwrap_or_default();
+            let preview = fs::read(&file_path).map_or_default(|bytes| {
+                String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]).to_string()
+            });
             untracked.push(serde_json::json!({
                 "path": relative,
                 "preview": preview,
-                "truncated": fs::metadata(&file_path).map(|meta| meta.len() > 16_384).unwrap_or(true),
+                "truncated": fs::metadata(&file_path).map_or(true, |meta| meta.len() > 16_384),
             }));
         }
         Ok(serde_json::json!({
@@ -1458,6 +1464,38 @@ fn required_id(options: &CliOptions, verb: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{verb} requires --id <id>"))
 }
 
+fn apply_limits(manager: &mut BackgroundManager, options: &CliOptions) -> Result<(), String> {
+    let update = options.max_concurrency.is_some()
+        || options.max_depth.is_some()
+        || options.queue_capacity.is_some()
+        || options.rate_limit.is_some()
+        || options.budget_total.is_some()
+        || options.budget_task.is_some();
+    if update {
+        let mut limits = manager.limits().clone();
+        if let Some(value) = options.max_concurrency {
+            limits.max_concurrency = value;
+        }
+        if let Some(value) = options.max_depth {
+            limits.max_depth = value;
+        }
+        if let Some(value) = options.queue_capacity {
+            limits.queue_capacity = value;
+        }
+        if let Some(value) = options.rate_limit {
+            limits.rate_limit_per_minute = value;
+        }
+        if let Some(value) = options.budget_total {
+            limits.budget_tokens_total = value;
+        }
+        if let Some(value) = options.budget_task {
+            limits.budget_tokens_per_task = value;
+        }
+        manager.set_limits(limits)?;
+    }
+    Ok(())
+}
+
 fn run_bg_verb(verb: &str, args: &[String]) -> Result<(serde_json::Value, i64), String> {
     let options = parse_bg_options(args)?;
     let root = options
@@ -1537,34 +1575,7 @@ fn run_bg_verb(verb: &str, args: &[String]) -> Result<(serde_json::Value, i64), 
         }
         "recover" => serde_json::to_value(manager.recover()?).map_err(|error| error.to_string())?,
         "limits" => {
-            let update = options.max_concurrency.is_some()
-                || options.max_depth.is_some()
-                || options.queue_capacity.is_some()
-                || options.rate_limit.is_some()
-                || options.budget_total.is_some()
-                || options.budget_task.is_some();
-            if update {
-                let mut limits = manager.limits().clone();
-                if let Some(value) = options.max_concurrency {
-                    limits.max_concurrency = value;
-                }
-                if let Some(value) = options.max_depth {
-                    limits.max_depth = value;
-                }
-                if let Some(value) = options.queue_capacity {
-                    limits.queue_capacity = value;
-                }
-                if let Some(value) = options.rate_limit {
-                    limits.rate_limit_per_minute = value;
-                }
-                if let Some(value) = options.budget_total {
-                    limits.budget_tokens_total = value;
-                }
-                if let Some(value) = options.budget_task {
-                    limits.budget_tokens_per_task = value;
-                }
-                manager.set_limits(limits)?;
-            }
+            apply_limits(&mut manager, &options)?;
             serde_json::to_value(manager.limits()).map_err(|error| error.to_string())?
         }
         other => return Err(format!("unknown bg verb {other}")),

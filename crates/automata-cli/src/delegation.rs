@@ -697,98 +697,8 @@ impl DelegationManager {
     pub fn start(&mut self, spec: SubagentSpec) -> Result<SubagentRun, String> {
         self.refresh()?;
         let (title, task) = validate_spec(&spec)?;
-        let parent = if let Some(parent_id) = &spec.parent_run {
-            let parent = self
-                .runs
-                .get(parent_id)
-                .cloned()
-                .ok_or_else(|| format!("unknown parent run {parent_id}"))?;
-            if matches!(parent.status, RunStatus::Cancelled | RunStatus::Failed) {
-                return Err(format!(
-                    "parent run {parent_id} is {} and cannot spawn children",
-                    parent.status.as_str()
-                ));
-            }
-            if !parent.permissions.contains(&Permission::Delegate) {
-                return Err(String::from(
-                    "permission.escalation: parent run does not hold delegate",
-                ));
-            }
-            Some(parent)
-        } else {
-            None
-        };
-        let depth = parent.as_ref().map_or(0, |run| run.depth.saturating_add(1));
-        if depth > self.limits.max_depth {
-            return Err(format!(
-                "delegation depth {depth} exceeds max_depth {}",
-                self.limits.max_depth
-            ));
-        }
-        if let Some(parent) = &parent {
-            let children = u32::try_from(
-                self.runs
-                    .values()
-                    .filter(|run| {
-                        run.parent_run.as_deref() == Some(parent.id.as_str())
-                            && run.status.is_active()
-                    })
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            if children >= self.limits.max_children_per_parent {
-                return Err(format!(
-                    "parent {} already has {} children (max {})",
-                    parent.id, children, self.limits.max_children_per_parent
-                ));
-            }
-        }
-        let role_defaults = spec.role.default_permissions();
-        let mut allowed = role_defaults.clone();
-        if let Some(parent) = &parent {
-            let parent_set: BTreeSet<Permission> = parent.permissions.iter().copied().collect();
-            allowed = allowed.intersection(&parent_set).copied().collect();
-        }
-        if let Some(requested) = &spec.permissions {
-            let requested: BTreeSet<Permission> = requested.iter().copied().collect();
-            if !requested.is_subset(&role_defaults) {
-                return Err(String::from(
-                    "permission.escalation: requested permission is outside role defaults",
-                ));
-            }
-            if !requested.is_subset(&allowed) {
-                return Err(String::from(
-                    "permission.escalation: requested permission is outside parent grant",
-                ));
-            }
-            allowed = requested;
-        }
-        let max_tokens = spec.max_tokens.unwrap_or(self.limits.budget_tokens_per_run);
-        if max_tokens == 0
-            || max_tokens > self.limits.budget_tokens_per_run
-            || max_tokens > self.limits.budget_tokens_total
-        {
-            return Err(format!(
-                "subagent budget {max_tokens} must be within 1..={}",
-                self.limits.budget_tokens_per_run
-            ));
-        }
-        let active_budget: u64 = self
-            .runs
-            .values()
-            .filter(|run| run.status.is_active())
-            .map(|run| run.max_tokens)
-            .fold(0u64, u64::saturating_add);
-        if active_budget.saturating_add(max_tokens) > self.limits.budget_tokens_total {
-            return Err(format!(
-                "budget_exceeded: active reservations {active_budget} + {max_tokens} exceed {}",
-                self.limits.budget_tokens_total
-            ));
-        }
-        let max_duration_ms = spec.max_duration_ms.unwrap_or(self.limits.max_duration_ms);
-        if max_duration_ms == 0 {
-            return Err(String::from("max_duration_ms must be greater than zero"));
-        }
+        let (parent, depth) = self.admit_parent(&spec)?;
+        let (allowed, max_tokens, max_duration_ms) = self.admit_grants(&spec, parent.as_ref())?;
         let id = self.next_id();
         let scratch = self.state_dir.join("runs").join(&id);
         let context_dir = scratch.join("context");
@@ -861,6 +771,112 @@ impl DelegationManager {
             .get(&id)
             .cloned()
             .ok_or_else(|| String::from("started subagent disappeared"))
+    }
+
+    /// Resolve the parent run and enforce the delegation depth and child limits.
+    fn admit_parent(&self, spec: &SubagentSpec) -> Result<(Option<SubagentRun>, u32), String> {
+        let parent = if let Some(parent_id) = &spec.parent_run {
+            let parent = self
+                .runs
+                .get(parent_id)
+                .cloned()
+                .ok_or_else(|| format!("unknown parent run {parent_id}"))?;
+            if matches!(parent.status, RunStatus::Cancelled | RunStatus::Failed) {
+                return Err(format!(
+                    "parent run {parent_id} is {} and cannot spawn children",
+                    parent.status.as_str()
+                ));
+            }
+            if !parent.permissions.contains(&Permission::Delegate) {
+                return Err(String::from(
+                    "permission.escalation: parent run does not hold delegate",
+                ));
+            }
+            Some(parent)
+        } else {
+            None
+        };
+        let depth = parent.as_ref().map_or(0, |run| run.depth.saturating_add(1));
+        if depth > self.limits.max_depth {
+            return Err(format!(
+                "delegation depth {depth} exceeds max_depth {}",
+                self.limits.max_depth
+            ));
+        }
+        if let Some(parent) = &parent {
+            let children = u32::try_from(
+                self.runs
+                    .values()
+                    .filter(|run| {
+                        run.parent_run.as_deref() == Some(parent.id.as_str())
+                            && run.status.is_active()
+                    })
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+            if children >= self.limits.max_children_per_parent {
+                return Err(format!(
+                    "parent {} already has {} children (max {})",
+                    parent.id, children, self.limits.max_children_per_parent
+                ));
+            }
+        }
+        Ok((parent, depth))
+    }
+
+    /// Narrow the role grants by the parent grant, and enforce the run budget.
+    fn admit_grants(
+        &self,
+        spec: &SubagentSpec,
+        parent: Option<&SubagentRun>,
+    ) -> Result<(BTreeSet<Permission>, u64, u64), String> {
+        let role_defaults = spec.role.default_permissions();
+        let mut allowed = role_defaults.clone();
+        if let Some(parent) = &parent {
+            let parent_set: BTreeSet<Permission> = parent.permissions.iter().copied().collect();
+            allowed = allowed.intersection(&parent_set).copied().collect();
+        }
+        if let Some(requested) = &spec.permissions {
+            let requested: BTreeSet<Permission> = requested.iter().copied().collect();
+            if !requested.is_subset(&role_defaults) {
+                return Err(String::from(
+                    "permission.escalation: requested permission is outside role defaults",
+                ));
+            }
+            if !requested.is_subset(&allowed) {
+                return Err(String::from(
+                    "permission.escalation: requested permission is outside parent grant",
+                ));
+            }
+            allowed = requested;
+        }
+        let max_tokens = spec.max_tokens.unwrap_or(self.limits.budget_tokens_per_run);
+        if max_tokens == 0
+            || max_tokens > self.limits.budget_tokens_per_run
+            || max_tokens > self.limits.budget_tokens_total
+        {
+            return Err(format!(
+                "subagent budget {max_tokens} must be within 1..={}",
+                self.limits.budget_tokens_per_run
+            ));
+        }
+        let active_budget: u64 = self
+            .runs
+            .values()
+            .filter(|run| run.status.is_active())
+            .map(|run| run.max_tokens)
+            .fold(0u64, u64::saturating_add);
+        if active_budget.saturating_add(max_tokens) > self.limits.budget_tokens_total {
+            return Err(format!(
+                "budget_exceeded: active reservations {active_budget} + {max_tokens} exceed {}",
+                self.limits.budget_tokens_total
+            ));
+        }
+        let max_duration_ms = spec.max_duration_ms.unwrap_or(self.limits.max_duration_ms);
+        if max_duration_ms == 0 {
+            return Err(String::from("max_duration_ms must be greater than zero"));
+        }
+        Ok((allowed, max_tokens, max_duration_ms))
     }
 }
 
@@ -995,98 +1011,7 @@ impl DelegationManager {
         let now = now_ms();
         let mut changed = false;
         for id in ids {
-            let Some(run) = self.runs.get(&id).cloned() else {
-                continue;
-            };
-            if !matches!(run.status, RunStatus::Running | RunStatus::Paused) {
-                continue;
-            }
-            let tokens = read_tokens(&run.tokens_path).unwrap_or(run.used_tokens);
-            if tokens > run.max_tokens {
-                if let Some(pid) = run.pid {
-                    let _ = signal_group(pid, Signal::SIGKILL);
-                }
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.status = RunStatus::Failed;
-                    record.reason = String::from("budget_exceeded");
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(&id, "failed", "budget_exceeded")?;
-                changed = true;
-                continue;
-            }
-            if let Some(started) = run.started_at_ms
-                && now.saturating_sub(started)
-                    > i64::try_from(run.max_duration_ms).unwrap_or(i64::MAX)
-            {
-                if let Some(pid) = run.pid {
-                    let _ = signal_group(pid, Signal::SIGKILL);
-                }
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.status = RunStatus::Failed;
-                    record.reason = String::from("time_cap_exceeded");
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(&id, "failed", "time_cap_exceeded")?;
-                changed = true;
-                continue;
-            }
-            if let Some(code) = read_outcome(&run.exit_path) {
-                let summary = fs::read_to_string(&run.summary_path)
-                    .ok()
-                    .map(|text| sanitize_text(&text, 4000))
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| {
-                        if code == 0 {
-                            String::from("completed")
-                        } else {
-                            format!("failed with exit {code}")
-                        }
-                    });
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.exit_code = Some(code);
-                    record.summary = summary;
-                    record.status = if code == 0 {
-                        RunStatus::Done
-                    } else {
-                        RunStatus::Failed
-                    };
-                    record.reason = if code == 0 {
-                        String::from("exit_0")
-                    } else {
-                        format!("exit_{code}")
-                    };
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(
-                    &id,
-                    if code == 0 { "completed" } else { "failed" },
-                    &format!("exit={code}"),
-                )?;
-                changed = true;
-                continue;
-            }
-            if let Some(pid) = run.pid
-                && !process_alive(pid)
-            {
-                if let Some(record) = self.runs.get_mut(&id) {
-                    record.used_tokens = tokens;
-                    record.status = RunStatus::Failed;
-                    record.reason = String::from("process_missing");
-                    record.finished_at_ms = Some(now);
-                    record.updated_at_ms = now;
-                    record.pid = None;
-                }
-                self.append_trace(&id, "failed", "process_missing")?;
+            if self.refresh_run(&id, now)? {
                 changed = true;
             }
         }
@@ -1094,6 +1019,102 @@ impl DelegationManager {
             self.save_runs()?;
         }
         self.schedule()
+    }
+
+    /// Reap one run: enforce the token and time caps, and record a finished
+    /// process before the scheduler starts the next queued run.
+    fn refresh_run(&mut self, id: &str, now: i64) -> Result<bool, String> {
+        let Some(run) = self.runs.get(id).cloned() else {
+            return Ok(false);
+        };
+        if !matches!(run.status, RunStatus::Running | RunStatus::Paused) {
+            return Ok(false);
+        }
+        let tokens = read_tokens(&run.tokens_path).unwrap_or(run.used_tokens);
+        if tokens > run.max_tokens {
+            if let Some(pid) = run.pid {
+                let _ = signal_group(pid, Signal::SIGKILL);
+            }
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.status = RunStatus::Failed;
+                record.reason = String::from("budget_exceeded");
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(id, "failed", "budget_exceeded")?;
+            return Ok(true);
+        }
+        if let Some(started) = run.started_at_ms
+            && now.saturating_sub(started) > i64::try_from(run.max_duration_ms).unwrap_or(i64::MAX)
+        {
+            if let Some(pid) = run.pid {
+                let _ = signal_group(pid, Signal::SIGKILL);
+            }
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.status = RunStatus::Failed;
+                record.reason = String::from("time_cap_exceeded");
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(id, "failed", "time_cap_exceeded")?;
+            return Ok(true);
+        }
+        if let Some(code) = read_outcome(&run.exit_path) {
+            let summary = fs::read_to_string(&run.summary_path)
+                .ok()
+                .map(|text| sanitize_text(&text, 4000))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| {
+                    if code == 0 {
+                        String::from("completed")
+                    } else {
+                        format!("failed with exit {code}")
+                    }
+                });
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.exit_code = Some(code);
+                record.summary = summary;
+                record.status = if code == 0 {
+                    RunStatus::Done
+                } else {
+                    RunStatus::Failed
+                };
+                record.reason = if code == 0 {
+                    String::from("exit_0")
+                } else {
+                    format!("exit_{code}")
+                };
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(
+                id,
+                if code == 0 { "completed" } else { "failed" },
+                &format!("exit={code}"),
+            )?;
+            return Ok(true);
+        }
+        if let Some(pid) = run.pid
+            && !process_alive(pid)
+        {
+            if let Some(record) = self.runs.get_mut(id) {
+                record.used_tokens = tokens;
+                record.status = RunStatus::Failed;
+                record.reason = String::from("process_missing");
+                record.finished_at_ms = Some(now);
+                record.updated_at_ms = now;
+                record.pid = None;
+            }
+            self.append_trace(id, "failed", "process_missing")?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// List runs after refreshing state.
@@ -2400,34 +2421,7 @@ fn run_delegate_verb(verb: &str, args: &[String]) -> Result<serde_json::Value, S
                 .map_err(|error| error.to_string())?,
         ),
         "limits" => {
-            let mut limits = manager.limits().clone();
-            let changed = options.max_concurrent.is_some()
-                || options.max_depth.is_some()
-                || options.max_children.is_some()
-                || options.budget_total.is_some()
-                || options.budget_run.is_some()
-                || options.duration_ms.is_some();
-            if let Some(value) = options.max_concurrent {
-                limits.max_concurrent = value;
-            }
-            if let Some(value) = options.max_depth {
-                limits.max_depth = value;
-            }
-            if let Some(value) = options.max_children {
-                limits.max_children_per_parent = value;
-            }
-            if let Some(value) = options.budget_total {
-                limits.budget_tokens_total = value;
-            }
-            if let Some(value) = options.budget_run {
-                limits.budget_tokens_per_run = value;
-            }
-            if let Some(value) = options.duration_ms {
-                limits.max_duration_ms = value;
-            }
-            if changed {
-                manager.set_limits(limits)?;
-            }
+            apply_limits(&mut manager, &options)?;
             Ok(serde_json::to_value(manager.limits()).map_err(|error| error.to_string())?)
         }
         "message-send" => {
@@ -2447,26 +2441,7 @@ fn run_delegate_verb(verb: &str, args: &[String]) -> Result<serde_json::Value, S
             )
         }
         "message-policy" => {
-            let mut policy = manager.message_policy()?;
-            let changed = options.allow_cross_session.is_some()
-                || options.allowed_sessions.is_some()
-                || options.max_messages.is_some()
-                || options.max_body.is_some();
-            if let Some(value) = options.allow_cross_session {
-                policy.allow_cross_session = value;
-            }
-            if let Some(value) = options.allowed_sessions {
-                policy.allowed_sessions = value;
-            }
-            if let Some(value) = options.max_messages {
-                policy.max_messages_per_minute = value;
-            }
-            if let Some(value) = options.max_body {
-                policy.max_body_chars = value;
-            }
-            if changed {
-                policy = manager.set_message_policy(policy)?;
-            }
+            let policy = apply_message_policy(&mut manager, &options)?;
             Ok(serde_json::to_value(policy).map_err(|error| error.to_string())?)
         }
         "message-audit" => Ok(serde_json::to_value(
@@ -2501,6 +2476,64 @@ fn run_delegate_verb(verb: &str, args: &[String]) -> Result<serde_json::Value, S
     }
 }
 
+fn apply_limits(manager: &mut DelegationManager, options: &DelegateOptions) -> Result<(), String> {
+    let mut limits = manager.limits().clone();
+    let changed = options.max_concurrent.is_some()
+        || options.max_depth.is_some()
+        || options.max_children.is_some()
+        || options.budget_total.is_some()
+        || options.budget_run.is_some()
+        || options.duration_ms.is_some();
+    if let Some(value) = options.max_concurrent {
+        limits.max_concurrent = value;
+    }
+    if let Some(value) = options.max_depth {
+        limits.max_depth = value;
+    }
+    if let Some(value) = options.max_children {
+        limits.max_children_per_parent = value;
+    }
+    if let Some(value) = options.budget_total {
+        limits.budget_tokens_total = value;
+    }
+    if let Some(value) = options.budget_run {
+        limits.budget_tokens_per_run = value;
+    }
+    if let Some(value) = options.duration_ms {
+        limits.max_duration_ms = value;
+    }
+    if changed {
+        manager.set_limits(limits)?;
+    }
+    Ok(())
+}
+
+fn apply_message_policy(
+    manager: &mut DelegationManager,
+    options: &DelegateOptions,
+) -> Result<MessagePolicy, String> {
+    let mut policy = manager.message_policy()?;
+    let changed = options.allow_cross_session.is_some()
+        || options.allowed_sessions.is_some()
+        || options.max_messages.is_some()
+        || options.max_body.is_some();
+    if let Some(value) = options.allow_cross_session {
+        policy.allow_cross_session = value;
+    }
+    if let Some(value) = &options.allowed_sessions {
+        policy.allowed_sessions.clone_from(value);
+    }
+    if let Some(value) = options.max_messages {
+        policy.max_messages_per_minute = value;
+    }
+    if let Some(value) = options.max_body {
+        policy.max_body_chars = value;
+    }
+    if changed {
+        policy = manager.set_message_policy(policy)?;
+    }
+    Ok(policy)
+}
 /// Run the delegation subcommand.
 pub fn main<I, S>(args: I) -> std::process::ExitCode
 where
@@ -2576,19 +2609,9 @@ mod tests {
         panic!("condition was not reached");
     }
 
-    #[test]
-    fn permissions_budget_isolation_summary_redaction_and_cancel_propagate()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = scratch("contract")?;
-        let mut manager = DelegationManager::open(&root)?;
-        manager.set_limits(DelegationLimits {
-            max_concurrent: 2,
-            max_depth: 2,
-            max_children_per_parent: 2,
-            budget_tokens_total: 4_000,
-            budget_tokens_per_run: 2_000,
-            max_duration_ms: 10_000,
-        })?;
+    fn start_parent_and_refusals(
+        manager: &mut DelegationManager,
+    ) -> Result<SubagentRun, Box<dyn std::error::Error>> {
         let (program, args) = shell("i=0; while [ ! -f stop.txt ]; do i=$((i+1)); done");
         let parent = manager.start(SubagentSpec {
             task: Some(String::from("parent coordinator")),
@@ -2670,7 +2693,13 @@ mod tests {
             .err()
             .ok_or("child of reviewer must fail")?;
         assert!(error.contains("delegate"), "{error}");
+        Ok(parent)
+    }
 
+    fn finish_child_and_check_redaction(
+        manager: &mut DelegationManager,
+        parent: &SubagentRun,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (program, args) = shell(
             "printf 'summary sk-canary-0123456789' > \"$AUTOMATA_SUBAGENT_SUMMARY\"; printf 120 > \"$AUTOMATA_SUBAGENT_TOKENS\"; env > env.txt; printf child > child.txt",
         );
@@ -2728,7 +2757,13 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(events, vec!["spawned", "started", "completed"]);
+        Ok(())
+    }
 
+    fn cancel_parent_stops_children(
+        manager: &mut DelegationManager,
+        parent: &SubagentRun,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (program, args) = shell("i=0; while [ ! -f stop.txt ]; do i=$((i+1)); done");
         let long_child = SubagentSpec {
             task: Some(String::from("long child")),
@@ -2761,6 +2796,25 @@ mod tests {
             ..SubagentSpec::default()
         };
         assert!(manager.start(over).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_budget_isolation_summary_redaction_and_cancel_propagate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch("contract")?;
+        let mut manager = DelegationManager::open(&root)?;
+        manager.set_limits(DelegationLimits {
+            max_concurrent: 2,
+            max_depth: 2,
+            max_children_per_parent: 2,
+            budget_tokens_total: 4_000,
+            budget_tokens_per_run: 2_000,
+            max_duration_ms: 10_000,
+        })?;
+        let parent = start_parent_and_refusals(&mut manager)?;
+        finish_child_and_check_redaction(&mut manager, &parent)?;
+        cancel_parent_stops_children(&mut manager, &parent)?;
         let _ = fs::remove_dir_all(root);
         Ok(())
     }
