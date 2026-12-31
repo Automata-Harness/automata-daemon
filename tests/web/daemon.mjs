@@ -46,7 +46,7 @@ function makeFixture() {
         'Cache-Control': 'no-cache',
         Connection: 'close',
       });
-      const send = (obj) => res.write('data: ' + JSON.stringify(obj) + '\n\n');
+      const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
       if (!toolResult) {
         const code = permission
           ? "result = ai.fs.write(path='allowed.txt', text='ok')\nshow(str(result.get('bytes')))\nresult"
@@ -59,7 +59,7 @@ function makeFixture() {
                 tool_calls: [
                   {
                     index: 0,
-                    id: 'call_daemon_' + Date.now(),
+                    id: `call_daemon_${Date.now()}`,
                     type: 'function',
                     function: { name: 'repl', arguments: '' },
                   },
@@ -180,15 +180,15 @@ server.stderr.on('data', (d) => {
 async function waitHealth() {
   for (let i = 0; i < 300; i++) {
     try {
-      const res = await fetch(base + '/api/health');
+      const res = await fetch(`${base}/api/health`);
       if (res.ok) return await res.json();
     } catch {}
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error('daemon-backed service did not start: ' + serverLog);
+  throw new Error(`daemon-backed service did not start: ${serverLog}`);
 }
 async function post(body) {
-  const res = await fetch(base + '/api/action', {
+  const res = await fetch(`${base}/api/action`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Automata-UI': '1' },
     body: JSON.stringify(body),
@@ -201,10 +201,10 @@ async function test(name, fn) {
   try {
     await fn();
     passed += 1;
-    console.log('ok ' + passed + ' - ' + name);
+    console.log(`ok ${passed} - ${name}`);
   } catch (error) {
     failures.push({ name, error: error?.stack || String(error) });
-    console.log('not ok - ' + name + ': ' + (error?.message || error));
+    console.log(`not ok - ${name}: ${error?.message || error}`);
   }
 }
 function assert(cond, msg) {
@@ -226,7 +226,7 @@ try {
   const health = await waitHealth();
   assert(
     health.daemon && health.daemon.workspace === ws,
-    'health reports daemon workspace: ' + JSON.stringify(health),
+    `health reports daemon workspace: ${JSON.stringify(health)}`,
   );
   const daemonPid = health.daemon.pid;
   browser = await chromium.launch({
@@ -256,14 +256,14 @@ try {
         'Embedded scene unavailable',
       'shared document fallback rendered',
     );
-    assert(errors.length === 0, 'console errors: ' + errors.join('; '));
+    assert(errors.length === 0, `console errors: ${errors.join('; ')}`);
     await page.screenshot({ path: path.join(artifacts, 'daemon-showcase.png') });
   });
 
   const sessionId = await page.evaluate(
     async () => (await (await fetch('/api/state')).json()).session.id,
   );
-  assert(sessionId.startsWith('sess_'), 'real daemon session id ' + sessionId);
+  assert(sessionId.startsWith('sess_'), `real daemon session id ${sessionId}`);
 
   await test('prompt through Rust daemon runs kernel cell and projects final answer', async () => {
     await page.getByTestId('composer-input').fill('Compute through the real daemon');
@@ -291,7 +291,7 @@ try {
     const terminalText = await page.getByTestId('terminals-view').innerText();
     assert(
       terminalText.includes('fixture ran'),
-      'kernel stdout projected: ' + terminalText.slice(0, 400),
+      `kernel stdout projected: ${terminalText.slice(0, 400)}`,
     );
     assert(terminalText.includes('42'), 'kernel result projected');
     const run = page.getByTestId('terminal-run-0');
@@ -332,10 +332,10 @@ try {
     const result = await post({ type: 'replay' });
     assert(
       result.replay && result.replay.identical === true,
-      'replay result: ' + JSON.stringify(result),
+      `replay result: ${JSON.stringify(result)}`,
     );
-    assert(result.replay.events >= 5, 'events recorded: ' + JSON.stringify(result.replay));
-    const state = await (await fetch(base + '/api/state')).json();
+    assert(result.replay.events >= 5, `events recorded: ${JSON.stringify(result.replay)}`);
+    const state = await (await fetch(`${base}/api/state`)).json();
     assert(state.style === 'pulse', 'style still exposed');
     await page.screenshot({ path: path.join(artifacts, 'daemon-permission-complete.png') });
   });
@@ -447,7 +447,7 @@ try {
   });
 
   await test('daemon E2E recorded no console or page errors', async () => {
-    assert(errors.length === 0, 'console errors: ' + errors.join('; '));
+    assert(errors.length === 0, `console errors: ${errors.join('; ')}`);
   });
 
   await browser.close();
@@ -462,9 +462,9 @@ try {
   fs.rmSync(ws, { recursive: true, force: true });
   fs.rmSync(stateDir, { recursive: true, force: true });
   fs.rmSync(homeDir, { recursive: true, force: true });
-  console.log('\n' + passed + ' passed, ' + failures.length + ' failed');
+  console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length) {
-    for (const f of failures) console.log('\n--- ' + f.name + ' ---\n' + f.error);
+    for (const f of failures) console.log(`\n--- ${f.name} ---\n${f.error}`);
     process.exit(1);
   }
 } catch (error) {

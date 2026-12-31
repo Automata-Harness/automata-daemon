@@ -726,15 +726,16 @@ await test('prompt streams thought, cell and answer; Enter submits; stop cancels
 });
 
 await test('oversized prompt keeps draft and shows dismissible error banner', async () => {
-  await reset('empty');
+  await fresh('empty');
   const errorsBeforeInvalidPrompt = consoleErrors.length;
-  await page.waitForFunction(
-    () => document.querySelector('[data-testid="session-title"]')?.textContent === 'New session',
-  );
   const long = 'a'.repeat(20005);
   await page.getByTestId('composer-input').fill(long);
+  assert(
+    (await page.getByTestId('composer-input').inputValue()).length === 20005,
+    'long draft filled',
+  );
   await page.getByTestId('composer-submit').click();
-  await page.getByTestId('error-banner').waitFor();
+  await page.getByTestId('error-banner').waitFor({ timeout: 15000 });
   assert((await page.getByTestId('error-banner').innerText()).includes('exceed'), 'error message');
   assert(
     (await page.getByTestId('composer-input').inputValue()).length === 20005,
@@ -975,6 +976,7 @@ await test('rewind, undo rewind and fork use confirmed conversation boundaries',
   );
   await page.screenshot({ path: path.join(artifacts, 'rewind-dialog.png') });
   await page.getByTestId('rewind-confirm').click();
+  await page.getByTestId('rewind-undo').waitFor({ timeout: 10000 });
   await page.waitForFunction(() =>
     document
       .querySelector('[data-testid="block-note"]')
