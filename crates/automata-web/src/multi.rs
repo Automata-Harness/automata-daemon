@@ -249,13 +249,13 @@ impl MultiRuntime {
     }
 
     fn workspace_for_session(&self, session: &str) -> Option<PathBuf> {
-        if let Some(root) = self
+        let known = self
             .session_workspace
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session)
-            .cloned()
-        {
+            .cloned();
+        if let Some(root) = known {
             return Some(root);
         }
         for (root, runtime) in self.runtimes() {
@@ -324,8 +324,7 @@ impl MultiRuntime {
         }
         let root = self
             .active_pair()
-            .map(|(root, _)| root)
-            .unwrap_or_else(|| self.primary.clone());
+            .map_or_else(|| self.primary.clone(), |(root, _)| root);
         let runtime = self
             .runtime_for(&root)
             .ok_or_else(|| ActionError::new("invalid_state", "no workspace is attached"))?;
@@ -392,6 +391,9 @@ impl MultiRuntime {
     ///
     /// `open_rewind` reads `{"revision": ...}` from the response; the merged
     /// snapshot has no such member, so this one action is answered directly.
+    /// # Errors
+    ///
+    /// Returns an invalid-state action error when no workspace is active.
     pub fn rewind_revision(&self) -> Result<Value, ActionError> {
         let runtime = self
             .active_runtime()
@@ -433,8 +435,7 @@ impl MultiRuntime {
     #[must_use]
     pub fn workspace(&self) -> PathBuf {
         self.active_pair()
-            .map(|(root, _)| root)
-            .unwrap_or_else(|| self.primary.clone())
+            .map_or_else(|| self.primary.clone(), |(root, _)| root)
     }
 
     /// The socket of the active workspace.
@@ -442,8 +443,7 @@ impl MultiRuntime {
     pub fn socket(&self) -> PathBuf {
         let root = self.workspace();
         self.runtime_for(&root)
-            .map(|runtime| runtime.socket().to_path_buf())
-            .unwrap_or_default()
+            .map_or_default(|runtime| runtime.socket().to_path_buf())
     }
 
     /// Whether this projection owns a daemon child. The process owns it.
@@ -487,8 +487,7 @@ impl MultiRuntime {
     #[must_use]
     pub fn context_rounds(&self) -> Vec<Value> {
         self.active_runtime()
-            .map(|runtime| runtime.context_rounds())
-            .unwrap_or_default()
+            .map_or_default(|runtime| runtime.context_rounds())
     }
 
     /// One captured context round from the active session.
@@ -544,32 +543,14 @@ impl MultiRuntime {
         }
         let focus = focus.map(canonical);
         let active = self.active_pair();
-        // Pick the workspace whose projection becomes the base snapshot once,
-        // before the loop, so the other workspaces only contribute session rows
-        // and no full snapshot is cloned from one candidate into another.
-        let base_root = focus
-            .as_ref()
-            .filter(|root| runtimes.iter().any(|(candidate, _)| candidate == *root))
-            .cloned()
-            .or_else(|| {
-                active
-                    .as_ref()
-                    .map(|(root, _)| root.clone())
-                    .filter(|root| runtimes.iter().any(|(candidate, _)| candidate == root))
-            })
-            .or_else(|| {
-                runtimes
-                    .iter()
-                    .any(|(candidate, _)| candidate == &self.primary)
-                    .then(|| self.primary.clone())
-            })
-            .unwrap_or_else(|| runtimes[0].0.clone());
+        let base_root =
+            select_base_root(&runtimes, focus.as_deref(), active.as_ref(), &self.primary);
         let mut rows: Vec<Value> = Vec::new();
         let mut open_rows: Vec<Value> = Vec::new();
         let mut workspace_rows: Vec<Value> = Vec::new();
         let mut revision = 0u64;
         let mut epoch = 0u64;
-        let mut base_snapshot: Option<Value> = None;
+        let mut snapshot = Value::Null;
         for (root, runtime) in &runtimes {
             let runtime_snapshot = if lean {
                 runtime.snapshot_tui()
@@ -610,10 +591,9 @@ impl MultiRuntime {
             rows.extend(sessions);
             open_rows.extend(open);
             if root == &base_root {
-                base_snapshot = Some(runtime_snapshot);
+                snapshot = runtime_snapshot;
             }
         }
-        let mut snapshot = base_snapshot.expect("base workspace is in runtimes");
         if let Some(focus) = &focus {
             rows.retain(|row| row_workspace(row) == Some(focus.as_path()));
             open_rows.retain(|row| row_workspace(row) == Some(focus.as_path()));
@@ -624,16 +604,7 @@ impl MultiRuntime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        for row in &mut rows {
-            let is_active = row.get("id").and_then(Value::as_str) == Some(active_id.as_str())
-                && row_workspace(row) == Some(base_root.as_path());
-            row["active"] = json!(is_active);
-        }
-        for row in &mut open_rows {
-            let is_active = row.get("id").and_then(Value::as_str) == Some(active_id.as_str())
-                && row_workspace(row) == Some(base_root.as_path());
-            row["active"] = json!(is_active);
-        }
+        mark_active_rows(&mut rows, &mut open_rows, &active_id, &base_root);
         rows.sort_by(|left, right| {
             let left = left.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
             let right = right.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
@@ -656,6 +627,50 @@ impl MultiRuntime {
         }
         snapshot
     }
+}
+
+fn mark_active_rows(
+    rows: &mut [Value],
+    open_rows: &mut [Value],
+    active_id: &str,
+    base_root: &Path,
+) {
+    for row in rows {
+        let is_active = row.get("id").and_then(Value::as_str) == Some(active_id)
+            && row_workspace(row) == Some(base_root);
+        row["active"] = json!(is_active);
+    }
+    for row in open_rows {
+        let is_active = row.get("id").and_then(Value::as_str) == Some(active_id)
+            && row_workspace(row) == Some(base_root);
+        row["active"] = json!(is_active);
+    }
+}
+
+fn select_base_root(
+    runtimes: &[(PathBuf, Arc<DaemonRuntime>)],
+    focus: Option<&Path>,
+    active: Option<&(PathBuf, String)>,
+    primary: &Path,
+) -> PathBuf {
+    // Pick the workspace whose projection becomes the base snapshot once,
+    // before the loop, so the other workspaces only contribute session rows
+    // and no full snapshot is cloned from one candidate into another.
+    focus
+        .filter(|root| runtimes.iter().any(|(candidate, _)| candidate == *root))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            active
+                .map(|(root, _)| root.clone())
+                .filter(|root| runtimes.iter().any(|(candidate, _)| candidate == root))
+        })
+        .or_else(|| {
+            runtimes
+                .iter()
+                .any(|(candidate, _)| candidate == primary)
+                .then(|| primary.to_path_buf())
+        })
+        .unwrap_or_else(|| runtimes[0].0.clone())
 }
 
 fn copy_missing(snapshot: &mut Value, result: &Value) {

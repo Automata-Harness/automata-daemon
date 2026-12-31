@@ -46,7 +46,9 @@ type SocketClient = Client<BufReader<UnixStream>, UnixStream>;
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 const DEFAULT_NAMING_TEMPLATE: &str = "{workspace} - {topic}";
@@ -130,6 +132,10 @@ fn transcript_page_value(
     })
 }
 
+fn template_placeholder(name: &str) -> String {
+    format!("{{{name}}}")
+}
+
 fn generated_session_title_with_template(workspace: &str, topic: &str, template: &str) -> String {
     let name = std::path::Path::new(workspace)
         .file_name()
@@ -137,19 +143,19 @@ fn generated_session_title_with_template(workspace: &str, topic: &str, template:
         .unwrap_or("workspace");
     let now = now_ms();
     let secs = now / 1000;
-    let days = (secs / 86_400) as i64;
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
     let time_of_day = secs % 86_400;
     let hh = time_of_day / 3600;
     let mm = (time_of_day % 3600) / 60;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    let y = i64::try_from(yoe).unwrap_or(i64::MAX) + era * 400 + i64::from(m <= 2);
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
     let lengths = [
         31,
@@ -165,17 +171,21 @@ fn generated_session_title_with_template(workspace: &str, topic: &str, template:
         30,
         31,
     ];
-    let day_of_year = lengths.iter().take((m - 1) as usize).sum::<u64>() + d;
+    let day_of_year = lengths
+        .iter()
+        .take(usize::try_from(m - 1).unwrap_or(0))
+        .sum::<u64>()
+        + d;
     let clean = if topic.trim().is_empty() {
         "New session"
     } else {
         topic.trim()
     };
     template
-        .replace("{workspace}", name)
+        .replace(&template_placeholder("workspace"), name)
         .replace("{day}", &format!("{day_of_year:03}"))
         .replace("{time}", &format!("{hh:02}:{mm:02}"))
-        .replace("{topic}", clean)
+        .replace(&template_placeholder("topic"), clean)
 }
 
 /// A backend connected to one `automatad` workspace daemon.
@@ -186,7 +196,6 @@ pub struct DaemonRuntime {
     state: Arc<Mutex<DaemonUi>>,
     signals: broadcast::Sender<crate::ChangeSignal>,
     child: Mutex<Option<Child>>,
-    pid: Option<u32>,
 }
 
 impl std::fmt::Debug for DaemonRuntime {
@@ -217,6 +226,22 @@ fn valid_theme_name(theme: &str) -> bool {
             }))
 }
 
+struct QueueActionMode<'a> {
+    session_id: &'a str,
+    action: &'a str,
+    text: Option<String>,
+    id: Option<String>,
+    reason: Option<String>,
+    finished: Option<String>,
+    mode: Option<String>,
+}
+
+#[derive(Default)]
+struct EventOutcome {
+    dispatch_stop: Option<String>,
+    error: Option<String>,
+}
+
 struct DaemonUi {
     epoch: u64,
     revision: u64,
@@ -237,7 +262,7 @@ struct DaemonUi {
     error: Option<String>,
     /// Latest kernel status for the active session, polled from the daemon.
     kernel: Option<Value>,
-    /// Models returned by the latest provider_connect discovery.
+    /// Models returned by the latest `provider_connect` discovery.
     provider_models: Vec<String>,
     provider_connected: Option<String>,
     workspace_path: String,
@@ -274,7 +299,7 @@ struct DaemonSession {
     /// Replayed events never set this: a durable log without a terminal event
     /// is an interrupted run, not a live spinner.
     run_active: bool,
-    /// Live phase of the active run: waiting_model, streaming, tool or permission.
+    /// Live phase of the active run: `waiting_model`, streaming, tool or permission.
     run_phase: String,
     /// Wall-clock milliseconds when the live run started and last made progress.
     run_started_ms: u64,
@@ -479,7 +504,7 @@ fn unmeasured_context() -> Value {
 /// title, identity, branch, model, agent, status, cell count and context.
 fn session_summary(session: &DaemonSession, active: bool, workspace: &str) -> Value {
     let context = &session.context;
-    let window = context.get("window").cloned().unwrap_or(json!(0));
+    let window = context.get("window").cloned().unwrap_or_else(|| json!(0));
     let measured = context
         .get("measured")
         .and_then(Value::as_bool)
@@ -582,14 +607,12 @@ impl DaemonUi {
     }
 
     fn ensure_session(&mut self, id: &str) -> &mut DaemonSession {
-        if !self.sessions.contains_key(id) {
-            self.order.push(id.to_owned());
-            self.sessions.insert(
-                id.to_owned(),
-                DaemonSession::new(id.to_owned(), String::from("Session"), &self.effort.model),
-            );
-        }
-        self.sessions.get_mut(id).expect("session inserted")
+        let order = &mut self.order;
+        let model = &self.effort.model;
+        self.sessions.entry(id.to_owned()).or_insert_with(|| {
+            order.push(id.to_owned());
+            DaemonSession::new(id.to_owned(), String::from("Session"), model)
+        })
     }
 
     fn snapshot(&self) -> Value {
@@ -604,42 +627,8 @@ impl DaemonUi {
         #[cfg(test)]
         SNAPSHOT_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
         let active = self.sessions.get(&self.active);
-        let sessions: Vec<Value> = self
-            .order
-            .iter()
-            .filter_map(|id| self.sessions.get(id))
-            .map(|session| {
-                session_summary(session, session.id == self.active, &self.workspace_path)
-            })
-            .collect();
-        let open_sessions: Vec<Value> = self
-            .open_sessions
-            .iter()
-            .filter_map(|id| self.sessions.get(id))
-            .map(|session| {
-                session_summary(session, session.id == self.active, &self.workspace_path)
-            })
-            .collect();
-        let raw_status = active.map_or("idle", |session| session.status.as_str());
-        let status = if let Some(session) = active {
-            if session.run_active {
-                if session.run_phase == "permission" {
-                    "permission"
-                } else {
-                    // Keep the wire's busy status for clients; the truthful
-                    // phase (waiting_model / streaming / tool) rides run_state.
-                    "streaming"
-                }
-            } else if raw_status == "streaming" {
-                // A replayed run with no live owner is interrupted, never a
-                // spinner with nothing behind it.
-                "interrupted"
-            } else {
-                raw_status
-            }
-        } else {
-            raw_status
-        };
+        let parts = self.snapshot_parts(active, lean);
+        let status = snapshot_status(active);
         let run_state = active.map_or(Value::Null, |session| {
             json!({
                 "active": session.run_active,
@@ -651,109 +640,16 @@ impl DaemonUi {
         let title = active.map_or("New session", |session| session.title.as_str());
         let model = active.map_or(self.effort.model.as_str(), |session| session.model.as_str());
         let agent = active.map_or("implementer", |session| session.agent.as_str());
-        let context =
-            active.map_or_else(unmeasured_context, |session| lean_context(&session.context));
         let provider = self
             .models
             .iter()
             .find(|item| item.get("id").and_then(Value::as_str) == Some(model))
             .and_then(|item| item.get("provider").and_then(Value::as_str))
             .unwrap_or("configured");
-        let run_events = if lean {
-            Vec::new()
-        } else {
-            active.map_or_else(Vec::new, |session| session.run_events.clone())
-        };
-        let transcript_slice = active.map_or(&[][..], |session| session.transcript.as_slice());
-        let transcript_total = transcript_slice.len();
-        let (transcript_start, transcript_blocks) = if lean {
-            tui_transcript_window(transcript_slice)
-        } else {
-            (0, transcript_slice)
-        };
-        // Annotations ride the loaded window in the lean snapshot: the TUI
-        // renders annotations from cells inside that window, and scanning the
-        // whole transcript on every poll made snapshot cost grow with session
-        // length.
-        let annotation_source: &[Value] = transcript_blocks;
-        let mut annotations: Vec<Value> = annotation_source
-            .iter()
-            .filter(|block| block.get("type") == Some(&json!("cell")))
-            .flat_map(|block| {
-                block
-                    .get("annotations")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-            })
-            .collect();
-        let repl_cells: Vec<Value> = if lean {
-            Vec::new()
-        } else {
-            transcript_slice
-                .iter()
-                .filter(|block| block.get("type") == Some(&json!("cell")))
-                .cloned()
-                .collect()
-        };
-        let mut repl = serde_json::Map::new();
-        repl.insert(
-            String::from("count"),
-            json!(active.map_or(0, |session| session.cells)),
-        );
-        repl.insert(
-            String::from("annotations"),
-            Value::Array(std::mem::take(&mut annotations)),
-        );
-        if !lean {
-            repl.insert(String::from("cells"), Value::Array(repl_cells));
-        }
-        let repl = Value::Object(repl);
-        let instructions = active.map_or_else(Vec::new, |session| {
-            if lean {
-                lean_instructions(&session.instructions)
-            } else {
-                session.instructions.clone()
-            }
-        });
         let workspace_name = Path::new(&self.workspace_path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("workspace");
-        let active_id = active.map_or("", |session| session.id.as_str());
-        // Project terminals once from the live transcript slice. Building a
-        // detached transcript clone first made every REPL/terminal snapshot pay
-        // for two full history copies before serialisation. The lean snapshot
-        // keeps only a bounded event tail and drops the redundant runs list.
-        let (terminal_projection, terminal_deltas) = if lean {
-            (
-                crate::terminal::project_terminals_lean(
-                    transcript_slice,
-                    active_id,
-                    false,
-                    self.revision,
-                ),
-                Vec::new(),
-            )
-        } else {
-            crate::terminal::project_terminals(transcript_slice, active_id, false, self.revision)
-        };
-        let symbols: Vec<Value> = active.map_or_else(Vec::new, |session| {
-            session
-                .symbols
-                .values()
-                .flat_map(|rows| rows.iter().cloned())
-                .collect()
-        });
-        let subagents: Vec<Value> =
-            active.map_or_else(Vec::new, |session| session.subagents.clone());
-        let queue: Vec<Value> = active.map_or_else(Vec::new, |session| session.queue.clone());
-        let hidden_transcript: Vec<Value> = if lean {
-            Vec::new()
-        } else {
-            active.map_or_else(Vec::new, |session| session.hidden_transcript.clone())
-        };
         let mut snapshot = json!({
             "epoch": self.epoch,
             "revision": self.revision,
@@ -770,11 +666,7 @@ impl DaemonUi {
             "run_state": run_state,
             "queue_paused": active.and_then(|session| session.queue_paused.as_deref()),
             "paused": active.is_some_and(|session| session.paused),
-            "run": if lean {
-                json!({"model": model, "turns": 0u64, "events": Vec::<Value>::new()})
-            } else {
-                json!({"model": model, "turns": 0u64, "events": Vec::<Value>::new()})
-            },
+            "run": json!({"model": model, "turns": 0u64, "events": Vec::<Value>::new()}),
             "effort": {"level": self.effort.level, "model": self.effort.model, "offered": self.effort.offered},
             "models": self.models,
             "agents": self.agents,
@@ -788,71 +680,96 @@ impl DaemonUi {
             "provider_models": self.provider_models,
             "provider_connected": self.provider_connected,
         });
-        if let Some(object) = snapshot.as_object_mut() {
-            object.insert(
-                String::from("goal"),
-                active.map_or(Value::Null, |session| session.goal.clone()),
-            );
-            object.insert(
-                String::from("graph"),
-                active.map_or(Value::Null, |session| session.graph.clone()),
-            );
-            object.insert(String::from("sessions"), Value::Array(sessions));
-            object.insert(String::from("open_sessions"), Value::Array(open_sessions));
-            object.insert(
-                String::from("transcript"),
-                Value::Array(transcript_blocks.to_vec()),
-            );
-            object.insert(String::from("queue"), Value::Array(queue));
-            object.insert(String::from("context"), context);
-            let mut active_budget = active.map_or(Value::Null, |session| session.budget.clone());
-            let pending = active.is_some_and(|session| {
-                session.run_active
-                    && matches!(session.run_phase.as_str(), "waiting_model" | "streaming")
-            });
-            if let Some(budget) = active_budget.as_object_mut() {
-                budget.insert(String::from("pending"), json!(pending));
-            } else if pending {
-                active_budget = json!({"pending": true});
-            }
-            object.insert(String::from("budget"), active_budget);
-            object.insert(String::from("repl"), repl);
-            object.insert(String::from("instructions"), Value::Array(instructions));
-            object.insert(String::from("symbols"), Value::Array(symbols));
-            object.insert(String::from("subagents"), Value::Array(subagents));
-            if !lean {
-                object.insert(
-                    String::from("hidden_transcript"),
-                    Value::Array(hidden_transcript),
-                );
-                if let Some(run) = object.get_mut("run").and_then(Value::as_object_mut) {
-                    run.insert(String::from("events"), Value::Array(run_events));
-                }
-            }
-        }
-        if lean {
-            // The TUI reads `terminals`, never the legacy web snapshot/delta
-            // envelope. Omitting the duplicate envelope keeps a running REPL
-            // cell's output from being serialised twice on every fetch.
-            snapshot["terminals"] = json!(terminal_projection);
-            snapshot["read_only"] = json!(false);
-            snapshot["transcript_start"] = json!(transcript_start);
-            snapshot["transcript_total"] = json!(transcript_total);
-            snapshot["transcript_windowed"] = json!(true);
-            if let Some(object) = snapshot.as_object_mut() {
-                object.remove("hidden_transcript");
-            }
-        } else {
-            crate::terminal::attach_terminal_values(
-                &mut snapshot,
-                terminal_projection,
-                terminal_deltas,
-                active_id,
-                false,
-                self.revision,
-            );
-        }
+        finish_snapshot(
+            &mut snapshot,
+            active,
+            lean,
+            parts,
+            self.workspace_path.as_str(),
+            self.revision,
+        );
         snapshot
+    }
+
+    fn session_rows(&self, ids: &[String]) -> Vec<Value> {
+        ids.iter()
+            .filter_map(|id| self.sessions.get(id))
+            .map(|session| {
+                session_summary(session, session.id == self.active, &self.workspace_path)
+            })
+            .collect()
+    }
+
+    fn snapshot_parts(&self, active: Option<&DaemonSession>, lean: bool) -> SnapshotParts {
+        let sessions = self.session_rows(&self.order);
+        let open_sessions = self.session_rows(&self.open_sessions);
+        let transcript_slice = active.map_or(&[][..], |session| session.transcript.as_slice());
+        let transcript_total = transcript_slice.len();
+        let (transcript_start, transcript_blocks) = if lean {
+            tui_transcript_window(transcript_slice)
+        } else {
+            (0, transcript_slice)
+        };
+        let repl = snapshot_repl_payload(active, lean, transcript_slice, transcript_blocks);
+        let instructions = snapshot_instructions(active, lean);
+        let active_id = active.map_or("", |session| session.id.as_str()).to_owned();
+        // Project terminals once from the live transcript slice. Building a
+        // detached transcript clone first made every REPL/terminal snapshot pay
+        // for two full history copies before serialisation. The lean snapshot
+        // keeps only a bounded event tail and drops the redundant runs list.
+        let (terminal_projection, terminal_deltas) = if lean {
+            (
+                crate::terminal::project_terminals_lean(
+                    transcript_slice,
+                    &active_id,
+                    false,
+                    self.revision,
+                ),
+                Vec::new(),
+            )
+        } else {
+            crate::terminal::project_terminals(transcript_slice, &active_id, false, self.revision)
+        };
+        let symbols: Vec<Value> = active.map_or_else(Vec::new, |session| {
+            session
+                .symbols
+                .values()
+                .flat_map(|rows| rows.iter().cloned())
+                .collect()
+        });
+        let subagents: Vec<Value> =
+            active.map_or_else(Vec::new, |session| session.subagents.clone());
+        let queue: Vec<Value> = active.map_or_else(Vec::new, |session| session.queue.clone());
+        let hidden_transcript: Vec<Value> = if lean {
+            Vec::new()
+        } else {
+            active.map_or_else(Vec::new, |session| session.hidden_transcript.clone())
+        };
+        let run_events = if lean {
+            Vec::new()
+        } else {
+            active.map_or_else(Vec::new, |session| session.run_events.clone())
+        };
+        let context =
+            active.map_or_else(unmeasured_context, |session| lean_context(&session.context));
+        SnapshotParts {
+            sessions,
+            open_sessions,
+            transcript_blocks: transcript_blocks.to_vec(),
+            queue,
+            context,
+            repl,
+            instructions,
+            symbols,
+            subagents,
+            hidden_transcript,
+            run_events,
+            terminal_projection,
+            terminal_deltas,
+            transcript_start,
+            transcript_total,
+            active_id,
+        }
     }
 }
 
@@ -866,26 +783,23 @@ fn lean_context(context: &Value) -> Value {
     let mut out = serde_json::Map::with_capacity(object.len());
     for (key, value) in object {
         if key == "rounds" {
-            let rounds: Vec<Value> = value
-                .as_array()
-                .map(|rounds| {
-                    rounds
-                        .iter()
-                        .map(|round| {
-                            let Some(fields) = round.as_object() else {
-                                return round.clone();
-                            };
-                            let mut item = serde_json::Map::with_capacity(fields.len());
-                            for (field, content) in fields {
-                                if field != "messages" && field != "outline" {
-                                    item.insert(field.clone(), content.clone());
-                                }
+            let rounds: Vec<Value> = value.as_array().map_or_default(|rounds| {
+                rounds
+                    .iter()
+                    .map(|round| {
+                        let Some(fields) = round.as_object() else {
+                            return round.clone();
+                        };
+                        let mut item = serde_json::Map::with_capacity(fields.len());
+                        for (field, content) in fields {
+                            if field != "messages" && field != "outline" {
+                                item.insert(field.clone(), content.clone());
                             }
-                            Value::Object(item)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                        }
+                        Value::Object(item)
+                    })
+                    .collect()
+            });
             out.insert(key.clone(), Value::Array(rounds));
         } else {
             out.insert(key.clone(), value.clone());
@@ -1064,6 +978,154 @@ fn agent_options_json(view: &SessionAgentView) -> Vec<Value> {
         .collect()
 }
 
+fn provider_presence_map(report: &BudgetReport) -> std::collections::BTreeMap<String, String> {
+    report
+        .providers
+        .iter()
+        .map(|provider| {
+            let state = match &provider.key {
+                automata_proto::method::KeyPresence::Present { .. } => "present",
+                automata_proto::method::KeyPresence::Absent => "absent",
+                automata_proto::method::KeyPresence::Unknown { .. }
+                | automata_proto::method::KeyPresence::NotReported => "unknown",
+            };
+            (provider.name.clone(), state.to_owned())
+        })
+        .collect()
+}
+
+fn parse_rewind_request(action: &Value) -> Result<(String, usize, bool), ActionError> {
+    let expected_revision = action
+        .get("expected_revision")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ActionError::new(
+                "invalid_request",
+                "rewind needs the conversation revision the confirmation was based on",
+            )
+        })?;
+    let index = action
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| ActionError::new("invalid_request", "`index` is required"))?;
+    let restore_workspace = action
+        .get("restore_workspace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((expected_revision, index, restore_workspace))
+}
+
+fn prepare_rewind_target(
+    session: &DaemonSession,
+    index: usize,
+    restore_workspace: bool,
+) -> Result<
+    (
+        String,
+        usize,
+        Option<crate::checkpoint::WorkspaceCheckpoint>,
+    ),
+    ActionError,
+> {
+    let Some((kind, kept_id)) = session.transcript.get(index).and_then(|target| {
+        target.get("type").and_then(Value::as_str).map(|kind| {
+            (
+                kind.to_owned(),
+                target.get("id").and_then(Value::as_str).map(str::to_owned),
+            )
+        })
+    }) else {
+        return Err(ActionError::new(
+            "invalid_request",
+            "message no longer exists",
+        ));
+    };
+    if !matches!(kind.as_str(), "user" | "say" | "closing" | "thought") {
+        return Err(ActionError::new(
+            "unsafe_boundary",
+            "rewind only at a completed message boundary",
+        ));
+    }
+    let Some(kept_id) = kept_id else {
+        return Err(ActionError::new(
+            "invalid_request",
+            "a rewind target needs an id",
+        ));
+    };
+    let hidden = session.transcript.len().saturating_sub(index + 1);
+    let restore_checkpoint = if restore_workspace {
+        let checkpoint = session
+            .workspace_checkpoints
+            .get(&kept_id)
+            .cloned()
+            .ok_or_else(|| {
+                ActionError::new(
+                    "workspace_checkpoint_missing",
+                    "no Git workspace checkpoint was recorded for this message; workspace was not restored",
+                )
+            })?;
+        Some(checkpoint)
+    } else {
+        None
+    };
+    Ok((kept_id, hidden, restore_checkpoint))
+}
+
+fn hydrate_bootstrap_ui(ui: &mut DaemonUi, client: &mut SocketClient) {
+    if let Ok(active) = SessionId::parse(&ui.active)
+        && let Ok(view) = client.call::<_, SessionEffortView>(
+            Method::Effort,
+            &SessionEffort {
+                session: active,
+                level: None,
+            },
+        )
+    {
+        ui.effort.model = view.model;
+        ui.effort.offered = view.offered;
+        ui.effort.level = view.level.unwrap_or_default();
+        if let Some(session) = ui.sessions.get_mut(&ui.active) {
+            session.model.clone_from(&ui.effort.model);
+        }
+        if let Ok(model_view) = client.call::<_, SessionModelView>(
+            Method::SessionModel,
+            &SessionModel {
+                session: active,
+                model: None,
+            },
+        ) {
+            ui.models = model_options_json(&model_view);
+            if let Some(session) = ui.sessions.get_mut(&ui.active) {
+                session.model = model_view.model;
+            }
+        }
+        if let Ok(agent_view) = client.call::<_, SessionAgentView>(
+            Method::SessionAgent,
+            &SessionAgent {
+                session: active,
+                agent: None,
+            },
+        ) {
+            ui.agents = agent_options_json(&agent_view);
+            if let Some(session) = ui.sessions.get_mut(&ui.active) {
+                session.agent = agent_view.agent;
+            }
+        }
+        if let Ok(card) = client.call::<_, AgentCardView>(
+            Method::AgentCard,
+            &AgentCard {
+                session: active,
+                role: None,
+            },
+        ) && let Some(session) = ui.sessions.get_mut(&ui.active)
+        {
+            session.instructions = instructions_from_card(&card);
+        }
+    }
+}
+
 impl DaemonRuntime {
     /// Start or attach to `automatad serve` for `workspace`.
     ///
@@ -1073,14 +1135,13 @@ impl DaemonRuntime {
     pub fn start(
         workspace: PathBuf,
         binary: Option<PathBuf>,
-        trust_record: Option<PathBuf>,
+        trust_record: Option<&std::path::Path>,
         signals: broadcast::Sender<crate::ChangeSignal>,
     ) -> Result<Arc<Self>, String> {
         fs::create_dir_all(&workspace)
             .map_err(|error| format!("cannot create workspace: {error}"))?;
         let socket = workspace.join("automata.sock");
-        let (client, child) =
-            attach_or_spawn(&workspace, &socket, binary, trust_record.as_deref())?;
+        let (client, child) = attach_or_spawn(&workspace, &socket, binary, trust_record)?;
         Self::bootstrap(workspace, socket, client, child, signals)
     }
 
@@ -1139,7 +1200,7 @@ impl DaemonRuntime {
                 )
                 .map_err(|error| format!("session.create: {error}"))?;
             let id = created.session.to_string();
-            ui.active = id.clone();
+            id.clone_into(&mut ui.active);
             ui.order.push(id.clone());
             ui.open_sessions.push(id.clone());
             ui.sessions.insert(
@@ -1147,57 +1208,7 @@ impl DaemonRuntime {
                 DaemonSession::new(id, initial_title, &ui.effort.model),
             );
         }
-        if let Ok(active) = SessionId::parse(&ui.active)
-            && let Ok(view) = client.call::<_, SessionEffortView>(
-                Method::Effort,
-                &SessionEffort {
-                    session: active,
-                    level: None,
-                },
-            )
-        {
-            ui.effort.model = view.model;
-            ui.effort.offered = view.offered;
-            ui.effort.level = view.level.unwrap_or_default();
-            if let Some(session) = ui.sessions.get_mut(&ui.active) {
-                session.model = ui.effort.model.clone();
-            }
-            if let Ok(model_view) = client.call::<_, SessionModelView>(
-                Method::SessionModel,
-                &SessionModel {
-                    session: active,
-                    model: None,
-                },
-            ) {
-                ui.models = model_options_json(&model_view);
-                if let Some(session) = ui.sessions.get_mut(&ui.active) {
-                    session.model = model_view.model;
-                }
-            }
-            if let Ok(agent_view) = client.call::<_, SessionAgentView>(
-                Method::SessionAgent,
-                &SessionAgent {
-                    session: active,
-                    agent: None,
-                },
-            ) {
-                ui.agents = agent_options_json(&agent_view);
-                if let Some(session) = ui.sessions.get_mut(&ui.active) {
-                    session.agent = agent_view.agent;
-                }
-            }
-            if let Ok(card) = client.call::<_, AgentCardView>(
-                Method::AgentCard,
-                &AgentCard {
-                    session: active,
-                    role: None,
-                },
-            ) && let Some(session) = ui.sessions.get_mut(&ui.active)
-            {
-                session.instructions = instructions_from_card(&card);
-            }
-        }
-        let pid = child.as_ref().map(Child::id);
+        hydrate_bootstrap_ui(&mut ui, &mut client);
         let runtime = Arc::new(Self {
             workspace,
             socket,
@@ -1205,7 +1216,6 @@ impl DaemonRuntime {
             state: Arc::new(Mutex::new(ui)),
             signals,
             child: Mutex::new(child),
-            pid,
         });
         // Hydrate every listed session before the first snapshot: reopening
         // the TUI must show the persisted context fill and budget without
@@ -1319,7 +1329,7 @@ impl DaemonRuntime {
                                     cursor = event.seq;
                                 }
                                 let replay = event.seq <= page_end;
-                                runtime.apply_event(event, replay);
+                                runtime.apply_event(&event, replay);
                                 if more && cursor >= page_end {
                                     break;
                                 }
@@ -1329,7 +1339,6 @@ impl DaemonRuntime {
                                     break;
                                 }
                             }
-                            Err(ClientError::Closed) => break,
                             Err(_) => break,
                         }
                     }
@@ -1439,7 +1448,10 @@ impl DaemonRuntime {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            (session.id.clone(), metadata, session.context_runs.clone())
+            let session_id = session.id.clone();
+            let runs = session.context_runs.clone();
+            drop(ui);
+            (session_id, metadata, runs)
         };
         metadata
             .iter()
@@ -1463,7 +1475,10 @@ impl DaemonRuntime {
                         && item.get("round").and_then(Value::as_u64) == Some(round)
                 })?
                 .clone();
-            (session.id.clone(), metadata, session.context_runs.clone())
+            let session_id = session.id.clone();
+            let runs = session.context_runs.clone();
+            drop(ui);
+            (session_id, metadata, runs)
         };
         Some(self.expand_context_round(&session_id, &metadata, &runs))
     }
@@ -1476,20 +1491,8 @@ impl DaemonRuntime {
         else {
             return;
         };
+        let presence = provider_presence_map(&report);
         let mut context = context_from_view(report.context);
-        let presence: std::collections::BTreeMap<String, String> = report
-            .providers
-            .iter()
-            .map(|provider| {
-                let state = match &provider.key {
-                    automata_proto::method::KeyPresence::Present { .. } => "present",
-                    automata_proto::method::KeyPresence::Absent => "absent",
-                    automata_proto::method::KeyPresence::Unknown { .. }
-                    | automata_proto::method::KeyPresence::NotReported => "unknown",
-                };
-                (provider.name.clone(), state.to_owned())
-            })
-            .collect();
         let money = report.money.map(|money| {
             json!({
                 "currency": money.currency,
@@ -1631,7 +1634,7 @@ impl DaemonRuntime {
             let mut ui = lock(&self.state);
             if let Some(view) = model_view {
                 ui.models = model_options_json(&view);
-                ui.effort.model = view.model.clone();
+                ui.effort.model.clone_from(&view.model);
                 if let Some(active) = ui.sessions.get_mut(&id) {
                     active.model = view.model;
                 }
@@ -1656,7 +1659,7 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    fn apply_event(&self, event: EventEnvelope, replay: bool) {
+    fn apply_event(&self, event: &EventEnvelope, replay: bool) {
         {
             let mut ui = lock(&self.state);
             if event.seq <= ui.last_seq {
@@ -1670,7 +1673,7 @@ impl DaemonRuntime {
         let session_key = session_id.to_string();
         if event.kind == "run.finished" || event.kind == "turn.settled" {
             // Refresh before the status or mid-run cost is visible: a reader
-            // that polls on `status == complete` must already see provider usage,
+            // that polls on status complete must already see provider usage,
             // and a running session shows exact cost after each settled call.
             {
                 let mut ui = lock(&self.state);
@@ -1678,8 +1681,7 @@ impl DaemonRuntime {
             }
             self.refresh_context(&session_key);
         }
-        let mut dispatch_stop: Option<String> = None;
-        {
+        let outcome = {
             let mut ui = lock(&self.state);
             let pending_checkpoint = if event.kind == "prompt.submitted" {
                 ui.pending_checkpoints.pop_front()
@@ -1689,655 +1691,14 @@ impl DaemonRuntime {
             ui.revision = ui.revision.saturating_add(1);
             let session = ui.ensure_session(&session_key);
             session.updated_at = now_ms();
-            let data = &event.data;
-            match event.kind.as_str() {
-                "prompt.submitted" => {
-                    session.status = String::from("streaming");
-                    session.run_active = !replay;
-                    session.run_phase = if replay {
-                        String::new()
-                    } else {
-                        String::from("waiting_model")
-                    };
-                    session.run_started_ms = now_ms();
-                    session.last_activity_ms = session.run_started_ms;
-                    session.section_open = false;
-                    let message_id = format!("user-{}", event.seq);
-                    let text = data.get("text").and_then(Value::as_str).unwrap_or("");
-                    let origin = data.get("origin").and_then(Value::as_str).unwrap_or("user");
-                    if origin == "user" {
-                        if let Some(pending) = session.transcript.iter_mut().rev().find(|block| {
-                            block.get("type") == Some(&json!("user"))
-                                && block.get("pending") == Some(&json!(true))
-                                && block.get("text").and_then(Value::as_str) == Some(text)
-                        }) {
-                            pending["id"] = json!(message_id);
-                            pending["origin"] = json!(origin);
-                            if let Some(object) = pending.as_object_mut() {
-                                object.remove("pending");
-                            }
-                        } else {
-                            session.transcript.push(json!({
-                                "type": "user", "id": message_id,
-                                "text": text, "origin": origin
-                            }));
-                        }
-                    } else {
-                        let kind = data
-                            .get("system_kind")
-                            .and_then(Value::as_str)
-                            .filter(|kind| !kind.is_empty())
-                            .unwrap_or(origin);
-                        let summary = text
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(160)
-                            .collect::<String>();
-                        let title = match kind {
-                            "goal" => "Goal continuation",
-                            "wake" => "Harness wake",
-                            "notification" => "Notification",
-                            "wait" => "Wait signal",
-                            other => other,
-                        };
-                        session.transcript.push(json!({
-                            "type": "system",
-                            "id": format!("system-{}", event.seq),
-                            "system_kind": kind,
-                            "title": title,
-                            "summary": summary,
-                            "text": text,
-                            "collapsed": true,
-                        }));
-                    }
-                    if let Some(checkpoint) = pending_checkpoint {
-                        session.workspace_checkpoints.insert(message_id, checkpoint);
-                    }
-                    session.run_events.push(json!({"label": "Prompt submitted", "detail": format!("seq {}", event.seq)}));
-                }
-                "notify.raised" => {
-                    let message = data.get("message").and_then(Value::as_str).unwrap_or("");
-                    if !message.is_empty() {
-                        let severity = data
-                            .get("severity")
-                            .and_then(Value::as_str)
-                            .unwrap_or("info");
-                        session.transcript.push(json!({
-                            "type": "system",
-                            "id": format!("system-notify-{}", event.seq),
-                            "system_kind": "notification",
-                            "title": severity,
-                            "summary": message.lines().next().unwrap_or("").chars().take(160).collect::<String>(),
-                            "text": message,
-                            "severity": severity,
-                            "collapsed": true,
-                        }));
-                    }
-                }
-                "prompt.injected" => {
-                    session.status = String::from("streaming");
-                    session.section_open = false;
-                    let text = data.get("text").and_then(Value::as_str).unwrap_or("");
-                    let origin = data
-                        .get("origin")
-                        .and_then(Value::as_str)
-                        .unwrap_or("steer");
-                    if !text.is_empty() {
-                        if let Some(position) = session
-                            .queue
-                            .iter()
-                            .position(|item| item.get("text").and_then(Value::as_str) == Some(text))
-                        {
-                            session.queue.remove(position);
-                        }
-                        let injected_kind = data
-                            .get("system_kind")
-                            .and_then(Value::as_str)
-                            .filter(|kind| !kind.is_empty());
-                        if origin == "harness" || injected_kind.is_some() {
-                            if origin == "harness" {
-                                ensure_section(session, event.seq);
-                            }
-                            let kind = injected_kind.unwrap_or("harness");
-                            let title = data
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .filter(|title| !title.is_empty())
-                                .unwrap_or(match kind {
-                                    "agent_switch" => "Agent switch",
-                                    "harness" => "Harness continuation",
-                                    other => other,
-                                });
-                            push_injected_system_block(session, event.seq, kind, title, text);
-                        } else {
-                            session.transcript.push(json!({
-                                "type": "user",
-                                "id": format!("user-injected-{}", event.seq),
-                                "text": text,
-                                "origin": origin,
-                            }));
-                        }
-                    }
-                }
-                "run.started" => {
-                    session.status = String::from("streaming");
-                    session.run_active = !replay;
-                    session.run_phase = if replay {
-                        String::new()
-                    } else {
-                        String::from("waiting_model")
-                    };
-                    session.run_started_ms = now_ms();
-                    session.last_activity_ms = session.run_started_ms;
-                    session.current_run =
-                        data.get("run").and_then(Value::as_str).map(str::to_owned);
-                    session.delta_block = None;
-                    session.section_open = false;
-                }
-                "turn.delta" => {
-                    let text = data.get("text").and_then(Value::as_str).unwrap_or("");
-                    if !text.is_empty() {
-                        if !replay {
-                            session.run_active = true;
-                            session.run_phase = String::from("streaming");
-                            session.last_activity_ms = now_ms();
-                        }
-                        ensure_section(session, event.seq);
-                        let key = stream_key(data);
-                        let contiguous = session
-                            .delta_block
-                            .is_some_and(|index| index + 1 == session.transcript.len());
-                        if session.current_run.as_deref() != Some(key.as_str()) || !contiguous {
-                            session.current_run = Some(key);
-                            session.delta_block = None;
-                        }
-                        if let Some(index) = session.delta_block {
-                            if let Some(block) = session.transcript.get_mut(index) {
-                                let old = block.get("text").and_then(Value::as_str).unwrap_or("");
-                                block["text"] = json!(format!("{old}{text}"));
-                            }
-                        } else {
-                            let index = session.transcript.len();
-                            session.transcript.push(json!({
-                                "type": "say", "id": format!("delta-{}", event.seq),
-                                "say_kind": "markdown", "title": "", "text": text
-                            }));
-                            session.delta_block = Some(index);
-                        }
-                    }
-                }
-                "reasoning.delta" => {
-                    if !replay {
-                        session.run_active = true;
-                        session.run_phase = String::from("streaming");
-                        session.last_activity_ms = now_ms();
-                    }
-                    ensure_section(session, event.seq);
-                    apply_reasoning_delta(
-                        &mut session.transcript,
-                        &mut session.thought_block,
-                        &mut session.reasoning_run,
-                        &event.data,
-                    );
-                }
-                "reasoning.block" => {
-                    ensure_section(session, event.seq);
-                    apply_reasoning_block(
-                        &mut session.transcript,
-                        &mut session.thought_block,
-                        &mut session.reasoning_run,
-                        &event.data,
-                    );
-                }
-                "reasoning.finished" => {
-                    apply_reasoning_finished(
-                        &mut session.transcript,
-                        &mut session.thought_block,
-                        &mut session.reasoning_run,
-                        &event.data,
-                    );
-                }
-                "section" => {
-                    let title = data.get("title").and_then(Value::as_str).unwrap_or("");
-                    let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
-                    apply_section_event(session, event.seq, title, summary);
-                }
-                "say" => {
-                    ensure_section(session, event.seq);
-                    let kind = data
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("markdown");
-                    let text = data.get("text").and_then(Value::as_str).unwrap_or("");
-                    let title = data.get("title").and_then(Value::as_str).unwrap_or("");
-                    if kind == "diagram" {
-                        session.transcript.push(json!({
-                            "type": "say", "id": format!("say-{}", event.seq), "say_kind": "diagram",
-                            "title": title, "text": text, "labels": [text]
-                        }));
-                    } else {
-                        session.transcript.push(json!({
-                            "type": "say", "id": format!("say-{}", event.seq), "say_kind": kind,
-                            "title": title, "text": text
-                        }));
-                    }
-                }
-                "display" => {
-                    let display_kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
-                    if display_kind == "closing"
-                        && let Some(fact) = data.get("data").and_then(Value::as_object)
-                    {
-                        ensure_section(session, event.seq);
-                        apply_closing_display(
-                            &mut session.transcript,
-                            &mut session.delta_block,
-                            event.seq,
-                            fact,
-                        );
-                    }
-                    if display_kind == "graph_view" {
-                        session.graph = data.get("data").cloned().unwrap_or(Value::Null);
-                    }
-                    if display_kind == "delegate" {
-                        let agents = data
-                            .get("data")
-                            .and_then(|data| data.get("agents"))
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        session.subagents = agents
-                            .into_iter()
-                            .map(|agent| {
-                                let role = agent
-                                    .get("role")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("implementer");
-                                let state = agent
-                                    .get("state")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("queued");
-                                let id = agent
-                                    .get("id")
-                                    .or_else(|| agent.get("transcript"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let summary =
-                                    agent.get("summary").and_then(Value::as_str).unwrap_or("");
-                                let error =
-                                    agent.get("error").and_then(Value::as_str).unwrap_or("");
-                                let elapsed = agent
-                                    .get("elapsed")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .or_else(|| {
-                                        agent
-                                            .get("elapsed_ms")
-                                            .and_then(Value::as_u64)
-                                            .filter(|ms| *ms > 0)
-                                            .map(|ms| {
-                                                let tenths = ms.saturating_add(50) / 100;
-                                                format!("{}.{}s", tenths / 10, tenths % 10)
-                                            })
-                                    })
-                                    .unwrap_or_default();
-                                let mut trace = Vec::new();
-                                if !summary.is_empty() {
-                                    trace.push(summary.to_owned());
-                                }
-                                if !error.is_empty() {
-                                    trace.push(error.to_owned());
-                                }
-                                json!({
-                                    "kind": "delegate",
-                                    "id": id,
-                                    "name": id,
-                                    "role": role,
-                                    "status": state,
-                                    "state": state,
-                                    "task": agent.get("task").cloned().unwrap_or(Value::Null),
-                                    "model": agent.get("model").cloned().unwrap_or(Value::Null),
-                                    "effort": "",
-                                    "tokens": agent.get("tokens").cloned().unwrap_or(Value::Null),
-                                    "elapsed": elapsed,
-                                    "cost": agent.get("cost").cloned().unwrap_or(Value::Null),
-                                    "lane": agent.get("lane").cloned().unwrap_or(Value::Null),
-                                    "result": summary,
-                                    "error": error,
-                                    "finding": "",
-                                    "last_event": if !error.is_empty() { error } else { summary },
-                                    "trace": trace,
-                                })
-                            })
-                            .collect();
-                    }
-                    if display_kind == "symbols"
-                        && let Some(fact) = data.get("data").and_then(Value::as_object)
-                    {
-                        let terminal = fact
-                            .get("terminal")
-                            .and_then(Value::as_str)
-                            .unwrap_or("main")
-                            .to_owned();
-                        let removed: Vec<String> = fact
-                            .get("removed")
-                            .and_then(Value::as_array)
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let incoming: Vec<Value> = fact
-                            .get("symbols")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let current_cell = session.cells.saturating_sub(1) as u64;
-                        let rows = session.symbols.entry(terminal.clone()).or_default();
-                        rows.retain(|row| {
-                            let name = row.get("name").and_then(Value::as_str).unwrap_or("");
-                            !removed.iter().any(|gone| gone == name)
-                                && !incoming.iter().any(|new| {
-                                    new.get("name").and_then(Value::as_str) == Some(name)
-                                })
-                        });
-                        for mut row in incoming {
-                            if let Some(object) = row.as_object_mut() {
-                                object.insert(
-                                    String::from("terminal_id"),
-                                    Value::String(terminal.clone()),
-                                );
-                                object
-                                    .entry(String::from("cell_n"))
-                                    .or_insert_with(|| json!(current_cell));
-                            }
-                            rows.push(row);
-                        }
-                        rows.sort_by(|left, right| {
-                            left.get("name")
-                                .and_then(Value::as_str)
-                                .cmp(&right.get("name").and_then(Value::as_str))
-                        });
-                    }
-                    if display_kind == "show"
-                        && let Some(fact) = data.get("data").and_then(Value::as_object)
-                    {
-                        let targets = fact.get("targets").cloned().unwrap_or_else(|| json!([]));
-                        let mut block = json!({
-                            "type": "show",
-                            "id": format!("show-{}", event.seq),
-                            "show_kind": fact.get("kind").cloned().unwrap_or(Value::Null),
-                            "value": fact.get("value").cloned().unwrap_or(Value::Null),
-                            "fallback": fact.get("fallback").cloned().unwrap_or(Value::Null),
-                            "targets": targets,
-                        });
-                        if let Some(context) = fact.get("context") {
-                            block["context"] = context.clone();
-                        }
-                        session.transcript.push(block);
-                    }
-                }
-                "context.round" => {
-                    let call = data.get("call").and_then(Value::as_u64).unwrap_or(0);
-                    let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(0);
-                    let estimated = data
-                        .get("estimated_tokens")
-                        .and_then(Value::as_u64)
-                        .or_else(|| {
-                            data.get("messages")
-                                .and_then(Value::as_array)
-                                .map(|messages| {
-                                    messages
-                                        .iter()
-                                        .filter_map(|message| {
-                                            message.get("tokens_est").and_then(Value::as_u64)
-                                        })
-                                        .sum()
-                                })
-                        })
-                        .unwrap_or(0);
-                    if estimated > 0 {
-                        update_live_context(&mut session.context, estimated);
-                    }
-                    let evicted = push_context_round(
-                        &mut session.context,
-                        json!({
-                            "turn": call,
-                            "round": attempt,
-                            "prompt_tokens": estimated,
-                            "completion_tokens": 0,
-                        }),
-                    );
-                    for key in evicted {
-                        session.context_runs.remove(&key);
-                    }
-                    if let Some(run) = data.get("run").and_then(Value::as_str) {
-                        session.context_runs.insert((call, attempt), run.to_owned());
-                    }
-                }
-                "tool_call.started" => {
-                    let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
-                    if !replay {
-                        session.run_active = true;
-                        session.run_phase = String::from("tool");
-                        session.last_activity_ms = now_ms();
-                    }
-                    session.delta_block = None;
-                    if tool == "repl" || tool == "rerun" {
-                        ensure_section(session, event.seq);
-                        let n = session.cells;
-                        let call = data
-                            .get("call")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("replay-{}", event.seq));
-                        // The durable log records a tool call as arguments,
-                        // not code; the replay is lossy but keeps the cell
-                        // and its summary visible after a daemon restart.
-                        let code = data
-                            .get("code")
-                            .or_else(|| data.get("arguments"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let rerun_of = data.get("rerun_of").and_then(Value::as_u64);
-                        if let Some(existing) = session.transcript.iter_mut().find(|block| {
-                            block.get("type") == Some(&json!("cell"))
-                                && block.get("n") == Some(&json!(n))
-                        }) {
-                            existing["code"] = json!(code);
-                            existing["state"] = json!("running");
-                            existing["call"] = json!(call);
-                        } else {
-                            let mut block = json!({
-                                "type": "cell", "id": format!("cell-{n}"), "n": n, "code": code,
-                                "state": "running", "stdout": "", "result": "", "annotations": []
-                            });
-                            if let Some(of) = rerun_of {
-                                block["rerun_of"] = json!(of);
-                            }
-                            session.transcript.push(block);
-                        }
-                        if !call.is_empty() {
-                            session.call_to_cell.insert(call, n);
-                        }
-                        session.cells = n + 1;
-                        session.status = String::from("streaming");
-                    }
-                }
-                "tool_call.finished" if replay => {
-                    // The live event is reduced to a summary before it reaches
-                    // the durable log. Apply it only while replaying history:
-                    // the live path closes cells through cell.finished, which
-                    // carries the full output.
-                    let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
-                    let state = if ok { "ok" } else { "error" };
-                    if let Some(block) = session.transcript.iter_mut().rev().find(|block| {
-                        block.get("type") == Some(&json!("cell"))
-                            && block.get("state") == Some(&json!("running"))
-                    }) {
-                        block["state"] = json!(state);
-                        block["result"] = json!(summary);
-                    }
-                    session.status = String::from("complete");
-                }
-                "cell.finished" => {
-                    let n = data
-                        .get("call")
-                        .and_then(Value::as_str)
-                        .and_then(|call| session.call_to_cell.get(call).copied())
-                        .or_else(|| {
-                            data.get("index")
-                                .and_then(Value::as_u64)
-                                .map(|v| v as usize)
-                        })
-                        .unwrap_or(0);
-                    let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    let raw_status = data.get("status").and_then(Value::as_str).unwrap_or("");
-                    let output = data.get("output").and_then(Value::as_str).unwrap_or("");
-                    let value = data.get("value").and_then(Value::as_str).unwrap_or("");
-                    let state = if ok {
-                        "ok"
-                    } else if raw_status == "interrupted" || raw_status == "cancelled" {
-                        "cancelled"
-                    } else {
-                        "error"
-                    };
-                    if let Some(block) = session.transcript.iter_mut().find(|block| {
-                        block.get("type") == Some(&json!("cell"))
-                            && block.get("n") == Some(&json!(n))
-                    }) {
-                        block["state"] = json!(state);
-                        block["stdout"] = json!(output);
-                        block["result"] = json!(value);
-                        if state == "error" {
-                            block["traceback"] = json!(output);
-                        }
-                    }
-                }
-                "ask.asked" => {
-                    let question = data
-                        .get("question")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let prompt = data
-                        .get("prompt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let options = data
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    session.transcript.push(json!({
-                        "type": "permission", "id": question, "action": "operator.ask", "resource": "operator",
-                        "ask": prompt, "prompt": prompt, "options": options,
-                        "state": "pending"
-                    }));
-                    session.status = String::from("permission");
-                    if !replay {
-                        session.run_phase = String::from("permission");
-                        session.last_activity_ms = now_ms();
-                    }
-                }
-                "ask.answered" => {
-                    let question = data.get("question").and_then(Value::as_str).unwrap_or("");
-                    let state = data
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("answered");
-                    if let Some(block) = session.transcript.iter_mut().find(|block| {
-                        block.get("type") == Some(&json!("permission"))
-                            && block.get("id") == Some(&json!(question))
-                    }) {
-                        if block.get("action").and_then(Value::as_str) == Some("operator.ask") {
-                            block["state"] = json!(state);
-                            if let Some(answer) =
-                                data.get("answer").filter(|value| !value.is_null())
-                            {
-                                block["answer"] = answer.clone();
-                            }
-                        } else {
-                            block["state"] = json!(if state == "answered" {
-                                "approved"
-                            } else {
-                                "denied"
-                            });
-                        }
-                    }
-                    if session.status == "permission" {
-                        session.status = String::from("streaming");
-                        if !replay {
-                            session.run_phase = String::from("tool");
-                            session.last_activity_ms = now_ms();
-                        }
-                    }
-                }
-                "goal.updated" => {
-                    session.goal = data.get("goal").cloned().unwrap_or(Value::Null);
-                    let detail = session
-                        .goal
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("cleared");
-                    session
-                        .run_events
-                        .push(json!({"label": "Goal updated", "detail": detail}));
-                }
-                "run.finished" => {
-                    let stop = data
-                        .get("stop")
-                        .and_then(Value::as_str)
-                        .unwrap_or("stop.answer");
-                    session.run_active = false;
-                    session.run_phase.clear();
-                    session.last_activity_ms = now_ms();
-                    session.status = match stop {
-                        "stop.cancelled" | "cancelled" => String::from("stopped"),
-                        "stop.failed" | "failed" => String::from("error"),
-                        _ => String::from("complete"),
-                    };
-                    dispatch_stop = Some(stop.to_owned());
-                    session
-                        .run_events
-                        .push(json!({"label": "Run finished", "detail": stop}));
-                    push_run_recap(session, event.seq, stop);
-                }
-                "error.recorded" => {
-                    let code = data.get("code").and_then(Value::as_str).unwrap_or("error");
-                    let message = data.get("message").and_then(Value::as_str).unwrap_or("");
-                    session
-                        .run_events
-                        .push(json!({"label": "Error", "detail": format!("{code}: {message}")}));
-                    ui.error = Some(format!("{code}: {message}"));
-                }
-                "session.renamed" => {
-                    if let Some(title) = data
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|title| !title.is_empty())
-                    {
-                        session.title = title.to_owned();
-                    }
-                }
-                _ => {}
+            let mut outcome =
+                Self::apply_event_to_session(session, event, replay, pending_checkpoint);
+            if let Some(error) = outcome.error.take() {
+                ui.error = Some(error);
             }
-        }
-        if let Some(stop) = dispatch_stop {
+            outcome
+        };
+        if let Some(stop) = outcome.dispatch_stop {
             let _ =
                 self.daemon_queue_action(&session_key, "dispatch", None, None, None, Some(stop));
         }
@@ -2352,8 +1713,729 @@ impl DaemonRuntime {
         let _ = self.signals.send(signal);
     }
 
-    /// Route one queue operation to the daemon-owned durable queue and mirror
-    /// the resulting state into the adapter snapshot.
+    fn apply_event_to_session(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: bool,
+        pending_checkpoint: Option<crate::checkpoint::WorkspaceCheckpoint>,
+    ) -> EventOutcome {
+        let mut outcome = EventOutcome::default();
+        match event.kind.as_str() {
+            "prompt.submitted" => {
+                Self::apply_prompt_submitted_event(session, event, replay, pending_checkpoint);
+            }
+            "notify.raised" => Self::apply_notify_raised_event(session, event),
+            "prompt.injected" => Self::apply_prompt_injected_event(session, event),
+            "run.started" => Self::apply_run_started_event(session, event, replay),
+            "turn.delta" => Self::apply_turn_delta_event(session, event, replay),
+            "reasoning.delta" => Self::apply_reasoning_delta_event(session, event, replay),
+            "reasoning.block" => {
+                ensure_section(session, event.seq);
+                apply_reasoning_block(
+                    &mut session.transcript,
+                    &mut session.thought_block,
+                    &mut session.reasoning_run,
+                    &event.data,
+                );
+            }
+            "reasoning.finished" => apply_reasoning_finished(
+                &mut session.transcript,
+                &mut session.thought_block,
+                &mut session.reasoning_run,
+                &event.data,
+            ),
+            "section" => {
+                let title = event
+                    .data
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let summary = event
+                    .data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                apply_section_event(session, event.seq, title, summary);
+            }
+            "say" => Self::apply_say_event(session, event),
+            "display" => Self::apply_display_event(session, event),
+            "context.round" => Self::apply_context_round_event(session, event),
+            "tool_call.started" => Self::apply_tool_call_started_event(session, event, replay),
+            "tool_call.finished" if replay => Self::apply_tool_call_finished_replay(session, event),
+            "cell.finished" => Self::apply_cell_finished_event(session, event),
+            "ask.asked" => Self::apply_ask_asked_event(session, event, replay),
+            "ask.answered" => Self::apply_ask_answered_event(session, event, replay),
+            "goal.updated" => Self::apply_goal_updated_event(session, event),
+            "run.finished" => {
+                outcome.dispatch_stop = Some(Self::apply_run_finished_event(session, event));
+            }
+            "error.recorded" => {
+                outcome.error = Some(Self::apply_error_recorded_event(session, event));
+            }
+            "session.renamed" => Self::apply_session_renamed_event(session, event),
+            _ => {}
+        }
+        outcome
+    }
+
+    fn apply_display_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        let display_kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
+        if display_kind == "closing"
+            && let Some(fact) = data.get("data").and_then(Value::as_object)
+        {
+            ensure_section(session, event.seq);
+            apply_closing_display(
+                &mut session.transcript,
+                &mut session.delta_block,
+                event.seq,
+                fact,
+            );
+        }
+        if display_kind == "graph_view" {
+            session.graph = data.get("data").cloned().unwrap_or(Value::Null);
+        }
+        if display_kind == "delegate" {
+            Self::apply_delegate_display(session, data);
+        }
+        if display_kind == "symbols"
+            && let Some(fact) = data.get("data").and_then(Value::as_object)
+        {
+            Self::apply_symbols_display(session, fact);
+        }
+        if display_kind == "show"
+            && let Some(fact) = data.get("data").and_then(Value::as_object)
+        {
+            Self::apply_show_display(session, event.seq, fact);
+        }
+    }
+
+    fn apply_delegate_display(session: &mut DaemonSession, data: &Value) {
+        let agents = data
+            .get("data")
+            .and_then(|data| data.get("agents"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        session.subagents = agents
+            .into_iter()
+            .map(|agent| {
+                let role = agent
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("implementer");
+                let state = agent
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued");
+                let id = agent
+                    .get("id")
+                    .or_else(|| agent.get("transcript"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let summary = agent.get("summary").and_then(Value::as_str).unwrap_or("");
+                let error = agent.get("error").and_then(Value::as_str).unwrap_or("");
+                let elapsed = agent
+                    .get("elapsed")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        agent
+                            .get("elapsed_ms")
+                            .and_then(Value::as_u64)
+                            .filter(|ms| *ms > 0)
+                            .map(|ms| {
+                                let tenths = ms.saturating_add(50) / 100;
+                                format!("{}.{}s", tenths / 10, tenths % 10)
+                            })
+                    })
+                    .unwrap_or_default();
+                let mut trace = Vec::new();
+                if !summary.is_empty() {
+                    trace.push(summary.to_owned());
+                }
+                if !error.is_empty() {
+                    trace.push(error.to_owned());
+                }
+                json!({
+                    "kind": "delegate",
+                    "id": id,
+                    "name": id,
+                    "role": role,
+                    "status": state,
+                    "state": state,
+                    "task": agent.get("task").cloned().unwrap_or(Value::Null),
+                    "model": agent.get("model").cloned().unwrap_or(Value::Null),
+                    "effort": "",
+                    "tokens": agent.get("tokens").cloned().unwrap_or(Value::Null),
+                    "elapsed": elapsed,
+                    "cost": agent.get("cost").cloned().unwrap_or(Value::Null),
+                    "lane": agent.get("lane").cloned().unwrap_or(Value::Null),
+                    "result": summary,
+                    "error": error,
+                    "finding": "",
+                    "last_event": if error.is_empty() { summary } else { error },
+                    "trace": trace,
+                })
+            })
+            .collect();
+    }
+
+    fn apply_symbols_display(session: &mut DaemonSession, fact: &serde_json::Map<String, Value>) {
+        let terminal = fact
+            .get("terminal")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_owned();
+        let removed: Vec<String> = fact
+            .get("removed")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        let incoming: Vec<Value> = fact
+            .get("symbols")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let current_cell = session.cells.saturating_sub(1) as u64;
+        let rows = session.symbols.entry(terminal.clone()).or_default();
+        rows.retain(|row| {
+            let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+            !removed.iter().any(|gone| gone == name)
+                && !incoming
+                    .iter()
+                    .any(|new| new.get("name").and_then(Value::as_str) == Some(name))
+        });
+        for mut row in incoming {
+            if let Some(object) = row.as_object_mut() {
+                object.insert(String::from("terminal_id"), Value::String(terminal.clone()));
+                object
+                    .entry(String::from("cell_n"))
+                    .or_insert_with(|| json!(current_cell));
+            }
+            rows.push(row);
+        }
+        rows.sort_by(|left, right| {
+            left.get("name")
+                .and_then(Value::as_str)
+                .cmp(&right.get("name").and_then(Value::as_str))
+        });
+    }
+
+    fn apply_show_display(
+        session: &mut DaemonSession,
+        seq: u64,
+        fact: &serde_json::Map<String, Value>,
+    ) {
+        let targets = fact.get("targets").cloned().unwrap_or_else(|| json!([]));
+        let mut block = json!({
+            "type": "show",
+            "id": format!("show-{seq}"),
+            "show_kind": fact.get("kind").cloned().unwrap_or(Value::Null),
+            "value": fact.get("value").cloned().unwrap_or(Value::Null),
+            "fallback": fact.get("fallback").cloned().unwrap_or(Value::Null),
+            "targets": targets,
+        });
+        if let Some(context) = fact.get("context") {
+            block["context"] = context.clone();
+        }
+        session.transcript.push(block);
+    }
+
+    fn apply_prompt_submitted_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: bool,
+        pending_checkpoint: Option<crate::checkpoint::WorkspaceCheckpoint>,
+    ) {
+        let data = &event.data;
+        session.status = String::from("streaming");
+        session.run_active = !replay;
+        session.run_phase = if replay {
+            String::new()
+        } else {
+            String::from("waiting_model")
+        };
+        session.run_started_ms = now_ms();
+        session.last_activity_ms = session.run_started_ms;
+        session.section_open = false;
+        let message_id = format!("user-{}", event.seq);
+        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+        let origin = data.get("origin").and_then(Value::as_str).unwrap_or("user");
+        if origin == "user" {
+            if let Some(pending) = session.transcript.iter_mut().rev().find(|block| {
+                block.get("type") == Some(&json!("user"))
+                    && block.get("pending") == Some(&json!(true))
+                    && block.get("text").and_then(Value::as_str) == Some(text)
+            }) {
+                pending["id"] = json!(message_id);
+                pending["origin"] = json!(origin);
+                if let Some(object) = pending.as_object_mut() {
+                    object.remove("pending");
+                }
+            } else {
+                session.transcript.push(json!({
+                    "type": "user", "id": message_id,
+                    "text": text, "origin": origin
+                }));
+            }
+        } else {
+            let kind = data
+                .get("system_kind")
+                .and_then(Value::as_str)
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or(origin);
+            let summary = text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect::<String>();
+            let title = match kind {
+                "goal" => "Goal continuation",
+                "wake" => "Harness wake",
+                "notification" => "Notification",
+                "wait" => "Wait signal",
+                other => other,
+            };
+            session.transcript.push(json!({
+                "type": "system",
+                "id": format!("system-{}", event.seq),
+                "system_kind": kind,
+                "title": title,
+                "summary": summary,
+                "text": text,
+                "collapsed": true,
+            }));
+        }
+        if let Some(checkpoint) = pending_checkpoint {
+            session.workspace_checkpoints.insert(message_id, checkpoint);
+        }
+        session
+            .run_events
+            .push(json!({"label": "Prompt submitted", "detail": format!("seq {}", event.seq)}));
+    }
+    fn apply_notify_raised_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        let message = data.get("message").and_then(Value::as_str).unwrap_or("");
+        if !message.is_empty() {
+            let severity = data
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+            session.transcript.push(json!({
+                "type": "system",
+                "id": format!("system-notify-{}", event.seq),
+                "system_kind": "notification",
+                "title": severity,
+                "summary": message.lines().next().unwrap_or("").chars().take(160).collect::<String>(),
+                "text": message,
+                "severity": severity,
+                "collapsed": true,
+            }));
+        }
+    }
+    fn apply_prompt_injected_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        session.status = String::from("streaming");
+        session.section_open = false;
+        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+        let origin = data
+            .get("origin")
+            .and_then(Value::as_str)
+            .unwrap_or("steer");
+        if !text.is_empty() {
+            if let Some(position) = session
+                .queue
+                .iter()
+                .position(|item| item.get("text").and_then(Value::as_str) == Some(text))
+            {
+                session.queue.remove(position);
+            }
+            let injected_kind = data
+                .get("system_kind")
+                .and_then(Value::as_str)
+                .filter(|kind| !kind.is_empty());
+            if origin == "harness" || injected_kind.is_some() {
+                if origin == "harness" {
+                    ensure_section(session, event.seq);
+                }
+                let kind = injected_kind.unwrap_or("harness");
+                let title = data
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(match kind {
+                        "agent_switch" => "Agent switch",
+                        "harness" => "Harness continuation",
+                        other => other,
+                    });
+                push_injected_system_block(session, event.seq, kind, title, text);
+            } else {
+                session.transcript.push(json!({
+                    "type": "user",
+                    "id": format!("user-injected-{}", event.seq),
+                    "text": text,
+                    "origin": origin,
+                }));
+            }
+        }
+    }
+    fn apply_run_started_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+        let data = &event.data;
+        session.status = String::from("streaming");
+        session.run_active = !replay;
+        session.run_phase = if replay {
+            String::new()
+        } else {
+            String::from("waiting_model")
+        };
+        session.run_started_ms = now_ms();
+        session.last_activity_ms = session.run_started_ms;
+        session.current_run = data.get("run").and_then(Value::as_str).map(str::to_owned);
+        session.delta_block = None;
+        session.section_open = false;
+    }
+    fn apply_turn_delta_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+        let data = &event.data;
+        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+        if !text.is_empty() {
+            if !replay {
+                session.run_active = true;
+                session.run_phase = String::from("streaming");
+                session.last_activity_ms = now_ms();
+            }
+            ensure_section(session, event.seq);
+            let key = stream_key(data);
+            let contiguous = session
+                .delta_block
+                .is_some_and(|index| index + 1 == session.transcript.len());
+            if session.current_run.as_deref() != Some(key.as_str()) || !contiguous {
+                session.current_run = Some(key);
+                session.delta_block = None;
+            }
+            if let Some(index) = session.delta_block {
+                if let Some(block) = session.transcript.get_mut(index) {
+                    let old = block.get("text").and_then(Value::as_str).unwrap_or("");
+                    block["text"] = json!(format!("{old}{text}"));
+                }
+            } else {
+                let index = session.transcript.len();
+                session.transcript.push(json!({
+                    "type": "say", "id": format!("delta-{}", event.seq),
+                    "say_kind": "markdown", "title": "", "text": text
+                }));
+                session.delta_block = Some(index);
+            }
+        }
+    }
+    fn apply_reasoning_delta_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: bool,
+    ) {
+        if !replay {
+            session.run_active = true;
+            session.run_phase = String::from("streaming");
+            session.last_activity_ms = now_ms();
+        }
+        ensure_section(session, event.seq);
+        apply_reasoning_delta(
+            &mut session.transcript,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &event.data,
+        );
+    }
+    fn apply_say_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        ensure_section(session, event.seq);
+        let kind = data
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("markdown");
+        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+        let title = data.get("title").and_then(Value::as_str).unwrap_or("");
+        if kind == "diagram" {
+            session.transcript.push(json!({
+                "type": "say", "id": format!("say-{}", event.seq), "say_kind": "diagram",
+                "title": title, "text": text, "labels": [text]
+            }));
+        } else {
+            session.transcript.push(json!({
+                "type": "say", "id": format!("say-{}", event.seq), "say_kind": kind,
+                "title": title, "text": text
+            }));
+        }
+    }
+    fn apply_context_round_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        let call = data.get("call").and_then(Value::as_u64).unwrap_or(0);
+        let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+        let estimated = data
+            .get("estimated_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                data.get("messages")
+                    .and_then(Value::as_array)
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter_map(|message| message.get("tokens_est").and_then(Value::as_u64))
+                            .sum()
+                    })
+            })
+            .unwrap_or(0);
+        if estimated > 0 {
+            update_live_context(&mut session.context, estimated);
+        }
+        let evicted = push_context_round(
+            &mut session.context,
+            json!({
+                "turn": call,
+                "round": attempt,
+                "prompt_tokens": estimated,
+                "completion_tokens": 0,
+            }),
+        );
+        for key in evicted {
+            session.context_runs.remove(&key);
+        }
+        if let Some(run) = data.get("run").and_then(Value::as_str) {
+            session.context_runs.insert((call, attempt), run.to_owned());
+        }
+    }
+    fn apply_tool_call_started_event(
+        session: &mut DaemonSession,
+        event: &EventEnvelope,
+        replay: bool,
+    ) {
+        let data = &event.data;
+        let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
+        if !replay {
+            session.run_active = true;
+            session.run_phase = String::from("tool");
+            session.last_activity_ms = now_ms();
+        }
+        session.delta_block = None;
+        if tool == "repl" || tool == "rerun" {
+            ensure_section(session, event.seq);
+            let n = session.cells;
+            let call = data
+                .get("call")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("replay-{}", event.seq), str::to_owned);
+            // The durable log records a tool call as arguments,
+            // not code; the replay is lossy but keeps the cell
+            // and its summary visible after a daemon restart.
+            let code = data
+                .get("code")
+                .or_else(|| data.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let rerun_of = data.get("rerun_of").and_then(Value::as_u64);
+            if let Some(existing) = session.transcript.iter_mut().find(|block| {
+                block.get("type") == Some(&json!("cell")) && block.get("n") == Some(&json!(n))
+            }) {
+                existing["code"] = json!(code);
+                existing["state"] = json!("running");
+                existing["call"] = json!(call);
+            } else {
+                let mut block = json!({
+                    "type": "cell", "id": format!("cell-{n}"), "n": n, "code": code,
+                    "state": "running", "stdout": "", "result": "", "annotations": []
+                });
+                if let Some(of) = rerun_of {
+                    block["rerun_of"] = json!(of);
+                }
+                session.transcript.push(block);
+            }
+            if !call.is_empty() {
+                session.call_to_cell.insert(call, n);
+            }
+            session.cells = n + 1;
+            session.status = String::from("streaming");
+        }
+    }
+    fn apply_tool_call_finished_replay(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        // The live event is reduced to a summary before it reaches
+        // the durable log. Apply it only while replaying history:
+        // the live path closes cells through cell.finished, which
+        // carries the full output.
+        let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
+        let state = if ok { "ok" } else { "error" };
+        if let Some(block) = session.transcript.iter_mut().rev().find(|block| {
+            block.get("type") == Some(&json!("cell"))
+                && block.get("state") == Some(&json!("running"))
+        }) {
+            block["state"] = json!(state);
+            block["result"] = json!(summary);
+        }
+        session.status = String::from("complete");
+    }
+    fn apply_cell_finished_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        let n = data
+            .get("call")
+            .and_then(Value::as_str)
+            .and_then(|call| session.call_to_cell.get(call).copied())
+            .or_else(|| {
+                data.get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+            })
+            .unwrap_or(0);
+        let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let raw_status = data.get("status").and_then(Value::as_str).unwrap_or("");
+        let output = data.get("output").and_then(Value::as_str).unwrap_or("");
+        let value = data.get("value").and_then(Value::as_str).unwrap_or("");
+        let state = if ok {
+            "ok"
+        } else if raw_status == "interrupted" || raw_status == "cancelled" {
+            "cancelled"
+        } else {
+            "error"
+        };
+        if let Some(block) = session.transcript.iter_mut().find(|block| {
+            block.get("type") == Some(&json!("cell")) && block.get("n") == Some(&json!(n))
+        }) {
+            block["state"] = json!(state);
+            block["stdout"] = json!(output);
+            block["result"] = json!(value);
+            if state == "error" {
+                block["traceback"] = json!(output);
+            }
+        }
+    }
+    fn apply_ask_asked_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+        let data = &event.data;
+        let question = data
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let prompt = data
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let options = data
+            .get("options")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+        session.transcript.push(json!({
+            "type": "permission", "id": question, "action": "operator.ask", "resource": "operator",
+            "ask": prompt, "prompt": prompt, "options": options,
+            "state": "pending"
+        }));
+        session.status = String::from("permission");
+        if !replay {
+            session.run_phase = String::from("permission");
+            session.last_activity_ms = now_ms();
+        }
+    }
+    fn apply_ask_answered_event(session: &mut DaemonSession, event: &EventEnvelope, replay: bool) {
+        let data = &event.data;
+        let question = data.get("question").and_then(Value::as_str).unwrap_or("");
+        let state = data
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("answered");
+        if let Some(block) = session.transcript.iter_mut().find(|block| {
+            block.get("type") == Some(&json!("permission"))
+                && block.get("id") == Some(&json!(question))
+        }) {
+            if block.get("action").and_then(Value::as_str) == Some("operator.ask") {
+                block["state"] = json!(state);
+                if let Some(answer) = data.get("answer").filter(|value| !value.is_null()) {
+                    block["answer"] = answer.clone();
+                }
+            } else {
+                block["state"] = json!(if state == "answered" {
+                    "approved"
+                } else {
+                    "denied"
+                });
+            }
+        }
+        if session.status == "permission" {
+            session.status = String::from("streaming");
+            if !replay {
+                session.run_phase = String::from("tool");
+                session.last_activity_ms = now_ms();
+            }
+        }
+    }
+    fn apply_goal_updated_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        session.goal = data.get("goal").cloned().unwrap_or(Value::Null);
+        let detail = session
+            .goal
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("cleared");
+        session
+            .run_events
+            .push(json!({"label": "Goal updated", "detail": detail}));
+    }
+    fn apply_session_renamed_event(session: &mut DaemonSession, event: &EventEnvelope) {
+        let data = &event.data;
+        if let Some(title) = data
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            title.clone_into(&mut session.title);
+        }
+    }
+
+    fn apply_run_finished_event(session: &mut DaemonSession, event: &EventEnvelope) -> String {
+        let data = &event.data;
+        let stop = data
+            .get("stop")
+            .and_then(Value::as_str)
+            .unwrap_or("stop.answer");
+        session.run_active = false;
+        session.run_phase.clear();
+        session.last_activity_ms = now_ms();
+        session.status = match stop {
+            "stop.cancelled" | "cancelled" => String::from("stopped"),
+            "stop.failed" | "failed" => String::from("error"),
+            _ => String::from("complete"),
+        };
+        session
+            .run_events
+            .push(json!({"label": "Run finished", "detail": stop}));
+        push_run_recap(session, event.seq, stop);
+        stop.to_owned()
+    }
+
+    fn apply_error_recorded_event(session: &mut DaemonSession, event: &EventEnvelope) -> String {
+        let data = &event.data;
+        let code = data.get("code").and_then(Value::as_str).unwrap_or("error");
+        let message = data.get("message").and_then(Value::as_str).unwrap_or("");
+        session
+            .run_events
+            .push(json!({"label": "Error", "detail": format!("{code}: {message}")}));
+        format!("{code}: {message}")
+    }
+
     fn daemon_queue_action(
         &self,
         session_id: &str,
@@ -2363,20 +2445,30 @@ impl DaemonRuntime {
         reason: Option<String>,
         finished: Option<String>,
     ) -> Result<SessionQueueView, ActionError> {
-        self.daemon_queue_action_mode(session_id, action, text, id, reason, finished, None)
+        self.daemon_queue_action_mode(QueueActionMode {
+            session_id,
+            action,
+            text,
+            id,
+            reason,
+            finished,
+            mode: None,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn daemon_queue_action_mode(
         &self,
-        session_id: &str,
-        action: &str,
-        text: Option<String>,
-        id: Option<String>,
-        reason: Option<String>,
-        finished: Option<String>,
-        mode: Option<String>,
+        request: QueueActionMode<'_>,
     ) -> Result<SessionQueueView, ActionError> {
+        let QueueActionMode {
+            session_id,
+            action,
+            text,
+            id,
+            reason,
+            finished,
+            mode,
+        } = request;
         let session = SessionId::parse(session_id)
             .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
         let view = self.call::<SessionQueueView, _>(
@@ -2416,7 +2508,7 @@ impl DaemonRuntime {
                         .to_json()
                     })
                     .collect();
-            active.queue_paused = view.paused.clone();
+            active.queue_paused.clone_from(&view.paused);
             if view.items.iter().any(|item| item.claimed) {
                 active.status = String::from("streaming");
                 active.run_active = true;
@@ -2426,6 +2518,7 @@ impl DaemonRuntime {
             }
         }
         ui.revision = ui.revision.saturating_add(1);
+        drop(ui);
         Ok(view)
     }
 
@@ -2446,10 +2539,372 @@ impl DaemonRuntime {
             .sessions
             .get(&ui.active)
             .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
-        Ok((session.id.clone(), session.status.clone()))
+        let result = (session.id.clone(), session.status.clone());
+        drop(ui);
+        Ok(result)
     }
 
     /// Synchronous daemon-backed actions.
+    fn apply_sync_set_style(&self, action: &Value) -> Result<Value, ActionError> {
+        let style = action.get("style").and_then(Value::as_str).unwrap_or("");
+        if !valid_style_name(style) {
+            return Err(ActionError::new("invalid_style", "unknown style"));
+        }
+        {
+            let mut ui = lock(&self.state);
+            style.clone_into(&mut ui.style);
+            if let Some(theme) = action.get("theme").and_then(Value::as_str)
+                && valid_theme_name(theme)
+            {
+                theme.clone_into(&mut ui.theme);
+            } else if ThemeCatalog::bundled().get(&ui.theme).is_err() {
+                ui.theme = String::from("signal");
+            }
+        }
+        Ok(self.commit())
+    }
+    fn apply_sync_set_theme(&self, action: &Value) -> Result<Value, ActionError> {
+        let theme = action.get("theme").and_then(Value::as_str).unwrap_or("");
+        if !valid_theme_name(theme) {
+            return Err(ActionError::new("invalid_theme", "unknown theme"));
+        }
+        theme.clone_into(&mut lock(&self.state).theme);
+        Ok(self.commit())
+    }
+    fn apply_sync_new_session(&self, action: &Value) -> Result<Value, ActionError> {
+        let workspace = action
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map_or_else(|| self.workspace.display().to_string(), str::to_owned);
+        let topic = action
+            .get("topic")
+            .and_then(Value::as_str)
+            .unwrap_or("New session");
+        let title = action
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .map_or_else(
+                || {
+                    let template = action
+                        .get("naming_template")
+                        .and_then(Value::as_str)
+                        .unwrap_or(DEFAULT_NAMING_TEMPLATE);
+                    generated_session_title_with_template(&workspace, topic, template)
+                },
+                str::to_owned,
+            );
+        let created: SessionCreated = self.call(
+            Method::SessionCreate,
+            &SessionCreate {
+                title: Some(title.clone()),
+                agent: None,
+            },
+        )?;
+        let id = created.session.to_string();
+        {
+            let mut ui = lock(&self.state);
+            let model = ui.effort.model.clone();
+            ui.order.retain(|existing| existing != &id);
+            ui.order.insert(0, id.clone());
+            ui.open_sessions.retain(|existing| existing != &id);
+            ui.open_sessions.push(id.clone());
+            ui.sessions
+                .insert(id.clone(), DaemonSession::new(id.clone(), title, &model));
+            ui.active = id;
+        }
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+    fn apply_sync_rename_session(&self, action: &Value) -> Result<Value, ActionError> {
+        let title = action
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if title.is_empty() {
+            return Err(ActionError::new(
+                "invalid_request",
+                "a session title must not be empty",
+            ));
+        }
+        let target = action.get("session").and_then(Value::as_str);
+        {
+            let mut ui = lock(&self.state);
+            let key = target.map_or_else(|| ui.active.clone(), str::to_owned);
+            let session = ui.sessions.get_mut(&key).ok_or_else(|| {
+                ActionError::new("unknown_session", "that session does not exist")
+            })?;
+            session.title = title;
+            session.updated_at = now_ms();
+            drop(ui);
+        }
+        Ok(self.commit())
+    }
+    fn apply_sync_delete_session(&self, action: &Value) -> Result<Value, ActionError> {
+        let target = action.get("session").and_then(Value::as_str);
+        {
+            let mut ui = lock(&self.state);
+            if ui.sessions.len() <= 1 {
+                return Err(ActionError::new(
+                    "invalid_state",
+                    "cannot delete the last session",
+                ));
+            }
+            let key = target.map_or_else(|| ui.active.clone(), str::to_owned);
+            if ui.sessions.remove(&key).is_none() {
+                return Err(ActionError::new(
+                    "unknown_session",
+                    "that session does not exist",
+                ));
+            }
+            let removed_position = ui.open_sessions.iter().position(|id| id == &key);
+            ui.open_sessions.retain(|existing| existing != &key);
+            ui.order.retain(|existing| existing != &key);
+            if ui.active == key {
+                let next_open = removed_position.and_then(|position| {
+                    ui.open_sessions
+                        .get(position)
+                        .or_else(|| {
+                            position
+                                .checked_sub(1)
+                                .and_then(|previous| ui.open_sessions.get(previous))
+                        })
+                        .cloned()
+                });
+                ui.active = next_open
+                    .or_else(|| ui.order.first().cloned())
+                    .unwrap_or_default();
+            }
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.updated_at = now_ms();
+            }
+        }
+        let _ = self.refresh_active();
+        Ok(self.commit())
+    }
+    fn apply_sync_provider_connect(&self, action: &Value) -> Result<Value, ActionError> {
+        let provider = action
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let api_key = action
+            .get("api_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if provider.is_empty() || api_key.is_empty() {
+            return Err(ActionError::new(
+                "invalid_request",
+                "provider and api_key are required",
+            ));
+        }
+        let credential = json!({"type": "credential_set", "provider": provider, "value": api_key});
+        let _ = self.apply_sync(&credential);
+        let models: Vec<String> = action
+            .get("models")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        {
+            let mut ui = lock(&self.state);
+            ui.provider_connected = Some(provider);
+            ui.provider_models = models;
+        }
+        Ok(self.commit())
+    }
+    fn apply_sync_select_session(&self, action: &Value) -> Result<Value, ActionError> {
+        let Some(session_id) = action.get("session").and_then(Value::as_str) else {
+            return Err(ActionError::new("invalid_request", "`session` is required"));
+        };
+        let parsed = SessionId::parse(session_id)
+            .map_err(|error| ActionError::new("invalid_session", error.to_string()))?;
+        let resumed: SessionResumed =
+            self.call(Method::SessionResume, &SessionResume { session: parsed })?;
+        let reopen_position = match action.get("position") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let position = value.as_u64().ok_or_else(|| {
+                    ActionError::new(
+                        "invalid_request",
+                        "tab position must be a non-negative integer",
+                    )
+                })?;
+                Some(usize::try_from(position).map_err(|_| {
+                    ActionError::new("invalid_request", "tab position is too large")
+                })?)
+            }
+        };
+        let key = resumed.session.to_string();
+        {
+            let mut ui = lock(&self.state);
+            if !ui.sessions.contains_key(&key) {
+                let model = ui.effort.model.clone();
+                ui.order.push(key.clone());
+                ui.sessions.insert(
+                    key.clone(),
+                    DaemonSession::new(
+                        key.clone(),
+                        resumed.title.unwrap_or_else(|| String::from("Session")),
+                        &model,
+                    ),
+                );
+            }
+            ui.active.clone_from(&key);
+            if !ui.open_sessions.iter().any(|id| id == &key) {
+                let position = reopen_position
+                    .unwrap_or(ui.open_sessions.len())
+                    .min(ui.open_sessions.len());
+                ui.open_sessions.insert(position, key);
+            }
+        }
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+    fn apply_sync_close_session_tab(&self, action: &Value) -> Result<Value, ActionError> {
+        let target = action.get("session").and_then(Value::as_str);
+        let (active_id, position, next_id) = {
+            let mut ui = lock(&self.state);
+            let active_id = ui.active.clone();
+            let closing = target.map_or_else(|| active_id.clone(), str::to_owned);
+            let Some(position) = ui.open_sessions.iter().position(|id| id == &closing) else {
+                return Err(ActionError::new(
+                    "unknown_tab",
+                    "that session is not open in a tab",
+                ));
+            };
+            ui.open_sessions.remove(position);
+            let next_id = if closing == active_id {
+                let next = ui
+                    .open_sessions
+                    .get(position)
+                    .or_else(|| {
+                        position
+                            .checked_sub(1)
+                            .and_then(|previous| ui.open_sessions.get(previous))
+                    })
+                    .cloned();
+                if let Some(next) = &next {
+                    ui.active.clone_from(next);
+                }
+                next
+            } else {
+                None
+            };
+            drop(ui);
+            (closing, position, next_id)
+        };
+        let _ = (active_id, position);
+        if next_id.is_some() {
+            self.refresh_active()?;
+        }
+        Ok(self.commit())
+    }
+    fn apply_sync_set_effort(&self, action: &Value) -> Result<Value, ActionError> {
+        let level = action.get("level").and_then(Value::as_str).unwrap_or("");
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let view: SessionEffortView = self.call(
+            Method::Effort,
+            &SessionEffort {
+                session,
+                level: Some(level.to_owned()),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            ui.effort.model.clone_from(&view.model);
+            ui.effort.offered.clone_from(&view.offered);
+            ui.effort.level = view.level.unwrap_or_default();
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.model = view.model;
+            }
+        }
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+    fn apply_sync_set_model(&self, action: &Value) -> Result<Value, ActionError> {
+        let model = action.get("model").and_then(Value::as_str).unwrap_or("");
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let view: SessionModelView = self.call::<SessionModelView, _>(
+            Method::SessionModel,
+            &SessionModel {
+                session,
+                model: Some(model.to_owned()),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            ui.models = model_options_json(&view);
+            ui.effort.model.clone_from(&view.model);
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.model = view.model;
+            }
+        }
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+    fn apply_sync_set_agent(&self, action: &Value) -> Result<Value, ActionError> {
+        let agent = action.get("agent").and_then(Value::as_str).unwrap_or("");
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let view: SessionAgentView = self.call::<SessionAgentView, _>(
+            Method::SessionAgent,
+            &SessionAgent {
+                session,
+                agent: Some(agent.to_owned()),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            ui.agents = agent_options_json(&view);
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.agent = view.agent;
+            }
+        }
+        Ok(self.commit())
+    }
+    fn apply_sync_credential_set(&self, action: &Value) -> Result<Value, ActionError> {
+        let provider = action.get("provider").and_then(Value::as_str).unwrap_or("");
+        let value = action.get("value").and_then(Value::as_str).unwrap_or("");
+        if provider.trim().is_empty() || value.is_empty() {
+            return Err(ActionError::new(
+                "invalid_request",
+                "credential_set requires provider and value",
+            ));
+        }
+        let _: CredentialSetResult = self.call::<CredentialSetResult, _>(
+            Method::CredentialSet,
+            &CredentialSet {
+                provider: provider.to_owned(),
+                value: value.to_owned(),
+            },
+        )?;
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+    fn apply_sync_refresh(&self, action: &Value) -> Result<Value, ActionError> {
+        let _ = action;
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+
     pub fn apply_sync(&self, action: &Value) -> Result<Value, ActionError> {
         let kind = action
             .get("type")
@@ -2460,365 +2915,19 @@ impl DaemonRuntime {
                 "unsupported_in_daemon_mode",
                 "scenario reset is a fixture action and is not available against a live daemon",
             )),
-            "set_style" => {
-                let style = action.get("style").and_then(Value::as_str).unwrap_or("");
-                if !valid_style_name(style) {
-                    return Err(ActionError::new("invalid_style", "unknown style"));
-                }
-                {
-                    let mut ui = lock(&self.state);
-                    ui.style = style.to_owned();
-                    if let Some(theme) = action.get("theme").and_then(Value::as_str)
-                        && valid_theme_name(theme)
-                    {
-                        ui.theme = theme.to_owned();
-                    } else if ThemeCatalog::bundled().get(&ui.theme).is_err() {
-                        ui.theme = String::from("signal");
-                    }
-                }
-                Ok(self.commit())
-            }
-            "set_theme" => {
-                let theme = action.get("theme").and_then(Value::as_str).unwrap_or("");
-                if !valid_theme_name(theme) {
-                    return Err(ActionError::new("invalid_theme", "unknown theme"));
-                }
-                lock(&self.state).theme = theme.to_owned();
-                Ok(self.commit())
-            }
-            "new_session" => {
-                let workspace = action
-                    .get("workspace")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.workspace.display().to_string());
-                let topic = action
-                    .get("topic")
-                    .and_then(Value::as_str)
-                    .unwrap_or("New session");
-                let title = action
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|title| !title.trim().is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        let template = action
-                            .get("naming_template")
-                            .and_then(Value::as_str)
-                            .unwrap_or(DEFAULT_NAMING_TEMPLATE);
-                        generated_session_title_with_template(&workspace, topic, template)
-                    });
-                let created: SessionCreated = self.call(
-                    Method::SessionCreate,
-                    &SessionCreate {
-                        title: Some(title.clone()),
-                        agent: None,
-                    },
-                )?;
-                let id = created.session.to_string();
-                {
-                    let mut ui = lock(&self.state);
-                    let model = ui.effort.model.clone();
-                    ui.order.retain(|existing| existing != &id);
-                    ui.order.insert(0, id.clone());
-                    ui.open_sessions.retain(|existing| existing != &id);
-                    ui.open_sessions.push(id.clone());
-                    ui.sessions
-                        .insert(id.clone(), DaemonSession::new(id.clone(), title, &model));
-                    ui.active = id;
-                }
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
-            "rename_session" => {
-                let title = action
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                if title.is_empty() {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "a session title must not be empty",
-                    ));
-                }
-                let target = action.get("session").and_then(Value::as_str);
-                {
-                    let mut ui = lock(&self.state);
-                    let key = target
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| ui.active.clone());
-                    let session = ui.sessions.get_mut(&key).ok_or_else(|| {
-                        ActionError::new("unknown_session", "that session does not exist")
-                    })?;
-                    session.title = title;
-                    session.updated_at = now_ms();
-                }
-                Ok(self.commit())
-            }
-            "delete_session" => {
-                let target = action.get("session").and_then(Value::as_str);
-                {
-                    let mut ui = lock(&self.state);
-                    if ui.sessions.len() <= 1 {
-                        return Err(ActionError::new(
-                            "invalid_state",
-                            "cannot delete the last session",
-                        ));
-                    }
-                    let key = target
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| ui.active.clone());
-                    if ui.sessions.remove(&key).is_none() {
-                        return Err(ActionError::new(
-                            "unknown_session",
-                            "that session does not exist",
-                        ));
-                    }
-                    let removed_position = ui.open_sessions.iter().position(|id| id == &key);
-                    ui.open_sessions.retain(|existing| existing != &key);
-                    ui.order.retain(|existing| existing != &key);
-                    if ui.active == key {
-                        let next_open = removed_position.and_then(|position| {
-                            ui.open_sessions
-                                .get(position)
-                                .or_else(|| {
-                                    position
-                                        .checked_sub(1)
-                                        .and_then(|previous| ui.open_sessions.get(previous))
-                                })
-                                .cloned()
-                        });
-                        ui.active = next_open
-                            .or_else(|| ui.order.first().cloned())
-                            .unwrap_or_default();
-                    }
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.updated_at = now_ms();
-                    }
-                }
-                let _ = self.refresh_active();
-                Ok(self.commit())
-            }
-            "provider_connect" => {
-                let provider = action
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                let api_key = action
-                    .get("api_key")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if provider.is_empty() || api_key.is_empty() {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "provider and api_key are required",
-                    ));
-                }
-                let credential =
-                    json!({"type": "credential_set", "provider": provider, "value": api_key});
-                let _ = self.apply_sync(&credential);
-                let models: Vec<String> = action
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                {
-                    let mut ui = lock(&self.state);
-                    ui.provider_connected = Some(provider);
-                    ui.provider_models = models;
-                }
-                Ok(self.commit())
-            }
-            "select_session" => {
-                let Some(session_id) = action.get("session").and_then(Value::as_str) else {
-                    return Err(ActionError::new("invalid_request", "`session` is required"));
-                };
-                let parsed = SessionId::parse(session_id)
-                    .map_err(|error| ActionError::new("invalid_session", error.to_string()))?;
-                let resumed: SessionResumed =
-                    self.call(Method::SessionResume, &SessionResume { session: parsed })?;
-                let reopen_position = match action.get("position") {
-                    None | Some(Value::Null) => None,
-                    Some(value) => Some(value.as_u64().ok_or_else(|| {
-                        ActionError::new(
-                            "invalid_request",
-                            "tab position must be a non-negative integer",
-                        )
-                    })? as usize),
-                };
-                let key = resumed.session.to_string();
-                {
-                    let mut ui = lock(&self.state);
-                    if !ui.sessions.contains_key(&key) {
-                        let model = ui.effort.model.clone();
-                        ui.order.push(key.clone());
-                        ui.sessions.insert(
-                            key.clone(),
-                            DaemonSession::new(
-                                key.clone(),
-                                resumed.title.unwrap_or_else(|| String::from("Session")),
-                                &model,
-                            ),
-                        );
-                    }
-                    ui.active = key.clone();
-                    if !ui.open_sessions.iter().any(|id| id == &key) {
-                        let position = reopen_position
-                            .unwrap_or(ui.open_sessions.len())
-                            .min(ui.open_sessions.len());
-                        ui.open_sessions.insert(position, key);
-                    }
-                }
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
-            "close_session_tab" => {
-                let target = action.get("session").and_then(Value::as_str);
-                let (active_id, position, next_id) = {
-                    let mut ui = lock(&self.state);
-                    let active_id = ui.active.clone();
-                    let closing = target
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| active_id.clone());
-                    let Some(position) = ui.open_sessions.iter().position(|id| id == &closing)
-                    else {
-                        return Err(ActionError::new(
-                            "unknown_tab",
-                            "that session is not open in a tab",
-                        ));
-                    };
-                    ui.open_sessions.remove(position);
-                    let next_id = if closing == active_id {
-                        let next = ui
-                            .open_sessions
-                            .get(position)
-                            .or_else(|| {
-                                position
-                                    .checked_sub(1)
-                                    .and_then(|previous| ui.open_sessions.get(previous))
-                            })
-                            .cloned();
-                        if let Some(next) = &next {
-                            ui.active = next.clone();
-                        }
-                        next
-                    } else {
-                        None
-                    };
-                    (closing, position, next_id)
-                };
-                let _ = (active_id, position);
-                if next_id.is_some() {
-                    self.refresh_active()?;
-                }
-                Ok(self.commit())
-            }
-            "set_effort" => {
-                let level = action.get("level").and_then(Value::as_str).unwrap_or("");
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let view: SessionEffortView = self.call(
-                    Method::Effort,
-                    &SessionEffort {
-                        session,
-                        level: Some(level.to_owned()),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    ui.effort.model = view.model.clone();
-                    ui.effort.offered = view.offered.clone();
-                    ui.effort.level = view.level.unwrap_or_default();
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.model = view.model;
-                    }
-                }
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
-            "set_model" => {
-                let model = action.get("model").and_then(Value::as_str).unwrap_or("");
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let view: SessionModelView = self.call::<SessionModelView, _>(
-                    Method::SessionModel,
-                    &SessionModel {
-                        session,
-                        model: Some(model.to_owned()),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    ui.models = model_options_json(&view);
-                    ui.effort.model = view.model.clone();
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.model = view.model;
-                    }
-                }
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
-            "set_agent" => {
-                let agent = action.get("agent").and_then(Value::as_str).unwrap_or("");
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let view: SessionAgentView = self.call::<SessionAgentView, _>(
-                    Method::SessionAgent,
-                    &SessionAgent {
-                        session,
-                        agent: Some(agent.to_owned()),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    ui.agents = agent_options_json(&view);
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.agent = view.agent;
-                    }
-                }
-                Ok(self.commit())
-            }
-            "credential_set" => {
-                let provider = action.get("provider").and_then(Value::as_str).unwrap_or("");
-                let value = action.get("value").and_then(Value::as_str).unwrap_or("");
-                if provider.trim().is_empty() || value.is_empty() {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "credential_set requires provider and value",
-                    ));
-                }
-                let _: CredentialSetResult = self.call::<CredentialSetResult, _>(
-                    Method::CredentialSet,
-                    &CredentialSet {
-                        provider: provider.to_owned(),
-                        value: value.to_owned(),
-                    },
-                )?;
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
-            "refresh" => {
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
+            "set_style" => self.apply_sync_set_style(action),
+            "set_theme" => self.apply_sync_set_theme(action),
+            "new_session" => self.apply_sync_new_session(action),
+            "rename_session" => self.apply_sync_rename_session(action),
+            "delete_session" => self.apply_sync_delete_session(action),
+            "provider_connect" => self.apply_sync_provider_connect(action),
+            "select_session" => self.apply_sync_select_session(action),
+            "close_session_tab" => self.apply_sync_close_session_tab(action),
+            "set_effort" => self.apply_sync_set_effort(action),
+            "set_model" => self.apply_sync_set_model(action),
+            "set_agent" => self.apply_sync_set_agent(action),
+            "credential_set" => self.apply_sync_credential_set(action),
+            "refresh" => self.apply_sync_refresh(action),
             _ => Err(ActionError::new(
                 "unknown_action",
                 format!("unknown action `{kind}`"),
@@ -2849,685 +2958,681 @@ impl DaemonRuntime {
     }
 
     /// Forward one action to the daemon and update the projected snapshot.
+    fn apply_repl(&self, action: &Value) -> Result<Value, ActionError> {
+        let code = action.get("code").and_then(Value::as_str).unwrap_or("");
+        if code.trim().is_empty() {
+            return Err(ActionError::new(
+                "invalid_request",
+                "`code` must not be empty",
+            ));
+        }
+        let (id, status) = self.active_session()?;
+        if status == "streaming" || status == "permission" {
+            return Err(ActionError::new(
+                "busy",
+                "a run is already in flight for this session",
+            ));
+        }
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let _: PromptAccepted = self.call(
+            Method::SessionRepl,
+            &SessionRepl {
+                session,
+                code: code.to_owned(),
+                rerun_of: None,
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.status = String::from("streaming");
+                active.run_active = true;
+                active.run_phase = String::from("waiting_model");
+                active.run_started_ms = now_ms();
+                active.last_activity_ms = active.run_started_ms;
+            }
+        }
+        Ok(self.commit())
+    }
+    fn apply_replay(&self, action: &Value) -> Result<Value, ActionError> {
+        let _ = action;
+        let (id, _) = self.active_session()?;
+        let result: ReplayResult = self.call(Method::Replay, &Replay { session: id })?;
+        Ok(json!({"replay": result}))
+    }
+    fn apply_submit(&self, action: &Value) -> Result<Value, ActionError> {
+        let text = action.get("text").and_then(Value::as_str).unwrap_or("");
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(ActionError::new(
+                "invalid_prompt",
+                "a prompt must not be empty",
+            ));
+        }
+        if text.chars().count() > MAX_PROMPT_CHARS {
+            return Err(ActionError::new(
+                "prompt_too_long",
+                format!("prompt exceeds {MAX_PROMPT_CHARS} characters; shorten it and try again"),
+            ));
+        }
+        let (id, status) = self.active_session()?;
+        if let Ok(checkpoint) = crate::checkpoint::capture(&self.workspace) {
+            lock(&self.state).pending_checkpoints.push_back(checkpoint);
+        }
+        let paused = lock(&self.state)
+            .sessions
+            .get(&id)
+            .is_some_and(|session| session.paused);
+        if status == "streaming" || status == "permission" || paused {
+            // A busy or paused session queues the prompt in the
+            // daemon-owned durable queue instead of refusing it.
+            let mode = action
+                .get("mode")
+                .and_then(Value::as_str)
+                .filter(|mode| matches!(*mode, "queue" | "next_round"))
+                .map(str::to_owned);
+            self.daemon_queue_action_mode(QueueActionMode {
+                session_id: &id,
+                action: "enqueue",
+                text: Some(trimmed.to_owned()),
+                id: None,
+                reason: None,
+                finished: None,
+                mode,
+            })?;
+            return Ok(self.commit());
+        }
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let _: PromptAccepted = self.call(
+            Method::SessionPrompt,
+            &SessionPrompt {
+                session,
+                text: trimmed.to_owned(),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            let active_key = ui.active.clone();
+            let revision = ui.revision.saturating_add(1);
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.status = String::from("streaming");
+                active.run_active = true;
+                active.run_phase = String::from("waiting_model");
+                active.run_started_ms = now_ms();
+                active.last_activity_ms = active.run_started_ms;
+                active.updated_at = now_ms();
+                // Optimistic echo: the user's message appears at once,
+                // and prompt.submitted replaces this pending block by
+                // matching text instead of adding a second one. If the
+                // event won the race and already appended the block,
+                // do not echo a duplicate.
+                let already = active.transcript.iter().rev().any(|block| {
+                    block.get("type") == Some(&json!("user"))
+                        && block.get("text").and_then(Value::as_str) == Some(trimmed)
+                        && block.get("pending") != Some(&json!(true))
+                });
+                if !already {
+                    active.transcript.push(json!({
+                        "type": "user",
+                        "id": format!("user-pending-{revision}"),
+                        "text": trimmed,
+                        "pending": true,
+                    }));
+                }
+            }
+        }
+        Ok(self.commit())
+    }
+    fn apply_queue_cancel(&self, action: &Value) -> Result<Value, ActionError> {
+        let (id, _) = self.active_session()?;
+        let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+        self.daemon_queue_action(&id, "cancel", None, wanted, None, None)?;
+        Ok(self.commit())
+    }
+    fn apply_queue_update(&self, action: &Value) -> Result<Value, ActionError> {
+        let (id, _) = self.active_session()?;
+        let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+        let text = action
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mode = action
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|mode| matches!(*mode, "queue" | "next_round"))
+            .map(str::to_owned);
+        self.daemon_queue_action_mode(QueueActionMode {
+            session_id: &id,
+            action: "update",
+            text,
+            id: wanted,
+            reason: None,
+            finished: None,
+            mode,
+        })?;
+        Ok(self.commit())
+    }
+    fn apply_harness_pause(&self, action: &Value) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let paused = matches!(kind, "harness_pause" | "pause_harness");
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let view: SessionPauseView = self.call(
+            Method::SessionPause,
+            &SessionPause {
+                session,
+                paused: Some(paused),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.paused = view.paused;
+            }
+        }
+        if !view.paused {
+            let _ = self.daemon_queue_action(
+                &id,
+                "dispatch",
+                None,
+                None,
+                None,
+                Some(String::from("stop.answer")),
+            );
+        }
+        Ok(self.commit())
+    }
+    fn apply_queue_take(&self, action: &Value) -> Result<Value, ActionError> {
+        let (id, _) = self.active_session()?;
+        let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
+        let view = self
+            .daemon_queue_action(&id, "take", None, wanted, None, None)
+            .map_err(|error| {
+                if error.message().contains("no queued prompt") {
+                    ActionError::new("queue_empty", "no queued prompt to take")
+                } else {
+                    error
+                }
+            })?;
+        let mut snapshot = self.commit();
+        if let Some(item) = view.taken {
+            snapshot["taken"] = json!({
+                "id": item.id,
+                "text": item.text,
+                "created_at": item.created_at_ms,
+            });
+        }
+        Ok(snapshot)
+    }
+    fn apply_queue_clear(&self, action: &Value) -> Result<Value, ActionError> {
+        let _ = action;
+        let (id, _) = self.active_session()?;
+        self.daemon_queue_action(&id, "clear", None, None, None, None)?;
+        Ok(self.commit())
+    }
+    fn apply_queue_resume(&self, action: &Value) -> Result<Value, ActionError> {
+        let _ = action;
+        let (id, _) = self.active_session()?;
+        self.daemon_queue_action(&id, "resume", None, None, None, None)?;
+        self.daemon_queue_action(
+            &id,
+            "dispatch",
+            None,
+            None,
+            None,
+            Some(String::from("stop.answer")),
+        )?;
+        Ok(self.commit())
+    }
+    fn apply_rewind_undo(&self, action: &Value) -> Result<Value, ActionError> {
+        let _ = action;
+        let (id, status) = self.active_session()?;
+        if status == "streaming" || status == "permission" {
+            return Err(ActionError::new(
+                "busy",
+                "stop the active run before undoing a rewind",
+            ));
+        }
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let _: SessionRewindView = self.call(
+            Method::SessionRewind,
+            &SessionRewind {
+                session,
+                action: String::from("undo"),
+                kept_id: None,
+                hidden: None,
+                expected_revision: None,
+            },
+        )?;
+        let mut ui = lock(&self.state);
+        let Some(session) = ui.sessions.get_mut(&id) else {
+            return Err(ActionError::new("invalid_state", "no active session"));
+        };
+        restore_rewound_suffix(
+            &mut session.transcript,
+            &mut session.hidden_transcript,
+            &mut session.rewind_note_id,
+            &mut session.rewind_hidden_count,
+        );
+        invalidate_after_rewind(
+            &mut session.delta_block,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &mut session.current_run,
+            &mut session.context,
+        );
+        session.context_runs.clear();
+        ui.revision = ui.revision.saturating_add(1);
+        drop(ui);
+        Ok(self.commit())
+    }
+    fn apply_rewind_fork(&self, action: &Value) -> Result<Value, ActionError> {
+        let expected_revision = action
+            .get("expected_revision")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ActionError::new(
+                    "invalid_request",
+                    "fork needs the conversation revision the confirmation was based on",
+                )
+            })?;
+        let index = action
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| ActionError::new("invalid_request", "index is required"))?;
+        let (id, status) = self.active_session()?;
+        if status == "streaming" || status == "permission" {
+            return Err(ActionError::new(
+                "busy",
+                "stop the active run before forking the conversation",
+            ));
+        }
+        let (kept_id, hidden) = {
+            let ui = lock(&self.state);
+            let session = ui
+                .sessions
+                .get(&id)
+                .ok_or_else(|| ActionError::new("invalid_state", "no active session"))?;
+            let target = session
+                .transcript
+                .get(index)
+                .ok_or_else(|| ActionError::new("invalid_request", "message no longer exists"))?;
+            let kind = target.get("type").and_then(Value::as_str).unwrap_or("");
+            if !matches!(kind, "user" | "system" | "say" | "closing" | "thought") {
+                return Err(ActionError::new(
+                    "unsafe_boundary",
+                    "fork only at a completed message boundary",
+                ));
+            }
+            let kept_id = target
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| ActionError::new("invalid_request", "a fork target needs an id"))?;
+            let hidden = session.transcript.len().saturating_sub(index + 1);
+            drop(ui);
+            (kept_id, hidden)
+        };
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let view: SessionRewindView = self.call(
+            Method::SessionRewind,
+            &SessionRewind {
+                session,
+                action: String::from("fork"),
+                kept_id: Some(kept_id),
+                hidden: Some(hidden as u64),
+                expected_revision: Some(expected_revision),
+            },
+        )?;
+        let forked = view
+            .forked
+            .ok_or_else(|| ActionError::new("invalid_state", "daemon returned no fork"))?
+            .to_string();
+        {
+            let mut ui = lock(&self.state);
+            let Some(source) = ui.sessions.get(&id) else {
+                return Err(ActionError::new("invalid_state", "no active session"));
+            };
+            let branch = fork_session_projection(source, forked.clone(), index);
+            ui.order.retain(|existing| existing != &forked);
+            ui.order.push(forked.clone());
+            ui.open_sessions.retain(|existing| existing != &forked);
+            ui.open_sessions.push(forked.clone());
+            ui.sessions.insert(forked.clone(), branch);
+            ui.active = forked;
+        }
+        self.refresh_active()?;
+        Ok(self.commit())
+    }
+    fn apply_rewind(&self, action: &Value) -> Result<Value, ActionError> {
+        let (expected_revision, index, restore_workspace) = parse_rewind_request(action)?;
+        let (id, status) = self.active_session()?;
+        if status == "streaming" || status == "permission" {
+            return Err(ActionError::new(
+                "busy",
+                "stop the active run before rewinding the conversation",
+            ));
+        }
+        let note_id = {
+            let ui = lock(&self.state);
+            let note_id = format!("rewind-{}", ui.revision.saturating_add(1));
+            drop(ui);
+            note_id
+        };
+        let (kept_id, hidden, restore_checkpoint) = {
+            let ui = lock(&self.state);
+            let Some(session) = ui.sessions.get(&id) else {
+                return Err(ActionError::new("invalid_state", "no active session"));
+            };
+            let target = prepare_rewind_target(session, index, restore_workspace)?;
+            drop(ui);
+            target
+        };
+        let session_id = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let _: SessionRewindView = self.call(
+            Method::SessionRewind,
+            &SessionRewind {
+                session: session_id,
+                action: String::from("to"),
+                kept_id: Some(kept_id),
+                hidden: Some(hidden as u64),
+                expected_revision: Some(expected_revision),
+            },
+        )?;
+        if let Some(checkpoint) = &restore_checkpoint {
+            crate::checkpoint::restore(&self.workspace, checkpoint)
+                .map_err(|error| ActionError::new("workspace_restore_failed", error))?;
+        }
+        // The daemon paused the queue marker; mirror its state.
+        let _ = self.daemon_queue_action(&id, "list", None, None, None, None)?;
+        self.apply_rewind_state(&id, index, hidden, &note_id, restore_checkpoint.as_ref())?;
+        Ok(self.commit())
+    }
+
+    fn apply_rewind_state(
+        &self,
+        id: &str,
+        index: usize,
+        hidden: usize,
+        note_id: &str,
+        restore_checkpoint: Option<&crate::checkpoint::WorkspaceCheckpoint>,
+    ) -> Result<(), ActionError> {
+        let mut ui = lock(&self.state);
+        let Some(session) = ui.sessions.get_mut(id) else {
+            return Err(ActionError::new("invalid_state", "no active session"));
+        };
+        let archived = session.transcript.len().saturating_sub(index + 1);
+        hide_rewound_suffix(
+            &mut session.transcript,
+            &mut session.hidden_transcript,
+            index + 1,
+        );
+        session.rewind_hidden_count = archived;
+        session.rewind_note_id = Some(note_id.to_owned());
+        let restore_note = if restore_checkpoint.is_some() {
+            format!(
+                " Workspace restored from its Git checkpoint ({} tracked, {} untracked files captured). {} Kernel state is unchanged; the audit log keeps the hidden events.",
+                restore_checkpoint.map_or(0, |checkpoint| checkpoint.tracked),
+                restore_checkpoint.map_or(0, |checkpoint| checkpoint.untracked),
+                crate::checkpoint::LIMITATIONS,
+            )
+        } else {
+            String::from(
+                " Files and kernel state are unchanged; the audit log keeps the hidden events.",
+            )
+        };
+        session.transcript.push(json!({
+            "type": "note",
+            "id": note_id,
+            "text": format!(
+                "Conversation rewound to message {index}. {hidden} later message(s) hidden from this conversation.{restore_note}"
+            ),
+        }));
+        invalidate_after_rewind(
+            &mut session.delta_block,
+            &mut session.thought_block,
+            &mut session.reasoning_run,
+            &mut session.current_run,
+            &mut session.context,
+        );
+        session.context_runs.clear();
+        ui.revision = ui.revision.saturating_add(1);
+        drop(ui);
+        Ok(())
+    }
+
+    fn apply_attachment_put(&self, action: &Value) -> Result<Value, ActionError> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let keep = action
+            .get("keep")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        let (protocol_action, name, data, attachment_id) = match kind {
+            "attachment_put" => (
+                "put",
+                action
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                action
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                None,
+            ),
+            "attachment_get" => (
+                "get",
+                None,
+                None,
+                action.get("id").and_then(Value::as_str).map(str::to_owned),
+            ),
+            "attachment_gc" => ("gc", None, None, None),
+            _ => ("list", None, None, None),
+        };
+        let view: SessionAttachmentView = self.call(
+            Method::SessionAttachment,
+            &SessionAttachment {
+                session,
+                action: protocol_action.to_owned(),
+                name,
+                data,
+                id: attachment_id,
+                upload_id: None,
+                offset: None,
+                expected_id: None,
+                keep,
+            },
+        )?;
+        Ok(json!({
+            "items": view.items,
+            "attachment": view.attachment,
+            "data": view.data,
+        }))
+    }
+    fn apply_cancel(&self, action: &Value) -> Result<Value, ActionError> {
+        let _ = action;
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let result: CancelResult = self.call(
+            Method::SessionCancel,
+            &SessionCancel {
+                session,
+                run: None,
+                job: None,
+            },
+        )?;
+        if !result.cancelled {
+            return Err(ActionError::new("not_running", "there is no run to stop"));
+        }
+        Ok(self.commit())
+    }
+    fn apply_rerun(&self, action: &Value) -> Result<Value, ActionError> {
+        let target = action
+            .get("cell")
+            .and_then(Value::as_u64)
+            .map_or(0, |cell| usize::try_from(cell).unwrap_or(usize::MAX));
+        let (id, status) = self.active_session()?;
+        if status == "streaming" || status == "permission" {
+            return Err(ActionError::new(
+                "busy",
+                "a run is already in flight for this session",
+            ));
+        }
+        let code = {
+            let ui = lock(&self.state);
+            let session = ui
+                .sessions
+                .get(&ui.active)
+                .ok_or_else(|| ActionError::new("invalid_state", "there is no active session"))?;
+            let block = session
+                .transcript
+                .iter()
+                .find(|block| {
+                    block.get("type") == Some(&json!("cell"))
+                        && block.get("n") == Some(&json!(target))
+                })
+                .ok_or_else(|| ActionError::new("unknown_cell", "that cell does not exist"))?;
+            let code = block
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            drop(ui);
+            code
+        };
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let _: PromptAccepted = self.call(
+            Method::SessionRepl,
+            &SessionRepl {
+                session,
+                code,
+                rerun_of: Some(target),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.status = String::from("streaming");
+                active.run_active = true;
+                active.run_phase = String::from("waiting_model");
+                active.run_started_ms = now_ms();
+                active.last_activity_ms = active.run_started_ms;
+            }
+        }
+        Ok(self.commit())
+    }
+    fn apply_goal_action(&self, action: &Value) -> Result<Value, ActionError> {
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let view: SessionGoalView = self.call(
+            Method::SessionGoal,
+            &SessionGoal {
+                session,
+                action: action
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                objective: action
+                    .get("objective")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                tokens: action.get("tokens").and_then(Value::as_u64),
+                turns: action
+                    .get("turns")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok()),
+                evidence: action
+                    .get("evidence")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+        )?;
+        {
+            let mut ui = lock(&self.state);
+            let active_key = ui.active.clone();
+            if let Some(active) = ui.sessions.get_mut(&active_key) {
+                active.goal = view.goal.map_or(Value::Null, |goal| {
+                    serde_json::to_value(goal).unwrap_or(Value::Null)
+                });
+            }
+        }
+        Ok(self.commit())
+    }
+    fn apply_ask_answer(&self, action: &Value) -> Result<Value, ActionError> {
+        let question = action
+            .get("question")
+            .or_else(|| action.get("permission"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if question.is_empty() {
+            return Err(ActionError::new("invalid_request", "question is required"));
+        }
+        let (id, _) = self.active_session()?;
+        let session = SessionId::parse(&id)
+            .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
+        let reply = ask_reply_from_action(action)?;
+        let _: automata_proto::method::AskAnswerResult = self.call(
+            Method::AskAnswer,
+            &AskAnswerParams {
+                session,
+                question: question.to_owned(),
+                answer: reply,
+            },
+        )?;
+        Ok(self.commit())
+    }
+
     pub fn apply(&self, action: &Value) -> Result<Value, ActionError> {
         let kind = action
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ActionError::new("invalid_request", "`type` is required"))?;
         match kind {
-            "repl" => {
-                let code = action.get("code").and_then(Value::as_str).unwrap_or("");
-                if code.trim().is_empty() {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "`code` must not be empty",
-                    ));
-                }
-                let (id, status) = self.active_session()?;
-                if status == "streaming" || status == "permission" {
-                    return Err(ActionError::new(
-                        "busy",
-                        "a run is already in flight for this session",
-                    ));
-                }
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let _: PromptAccepted = self.call(
-                    Method::SessionRepl,
-                    &SessionRepl {
-                        session,
-                        code: code.to_owned(),
-                        rerun_of: None,
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.status = String::from("streaming");
-                        active.run_active = true;
-                        active.run_phase = String::from("waiting_model");
-                        active.run_started_ms = now_ms();
-                        active.last_activity_ms = active.run_started_ms;
-                    }
-                }
-                Ok(self.commit())
-            }
-            "replay" => {
-                let (id, _) = self.active_session()?;
-                let result: ReplayResult = self.call(Method::Replay, &Replay { session: id })?;
-                Ok(json!({"replay": result}))
-            }
-            "submit" => {
-                let text = action.get("text").and_then(Value::as_str).unwrap_or("");
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    return Err(ActionError::new(
-                        "invalid_prompt",
-                        "a prompt must not be empty",
-                    ));
-                }
-                if text.chars().count() > MAX_PROMPT_CHARS {
-                    return Err(ActionError::new(
-                        "prompt_too_long",
-                        format!(
-                            "prompt exceeds {MAX_PROMPT_CHARS} characters; shorten it and try again"
-                        ),
-                    ));
-                }
-                let (id, status) = self.active_session()?;
-                if let Ok(checkpoint) = crate::checkpoint::capture(&self.workspace) {
-                    lock(&self.state).pending_checkpoints.push_back(checkpoint);
-                }
-                let paused = lock(&self.state)
-                    .sessions
-                    .get(&id)
-                    .is_some_and(|session| session.paused);
-                if status == "streaming" || status == "permission" || paused {
-                    // A busy or paused session queues the prompt in the
-                    // daemon-owned durable queue instead of refusing it.
-                    let mode = action
-                        .get("mode")
-                        .and_then(Value::as_str)
-                        .filter(|mode| matches!(*mode, "queue" | "next_round"))
-                        .map(str::to_owned);
-                    self.daemon_queue_action_mode(
-                        &id,
-                        "enqueue",
-                        Some(trimmed.to_owned()),
-                        None,
-                        None,
-                        None,
-                        mode,
-                    )?;
-                    return Ok(self.commit());
-                }
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let _: PromptAccepted = self.call(
-                    Method::SessionPrompt,
-                    &SessionPrompt {
-                        session,
-                        text: trimmed.to_owned(),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    let active_key = ui.active.clone();
-                    let revision = ui.revision.saturating_add(1);
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.status = String::from("streaming");
-                        active.run_active = true;
-                        active.run_phase = String::from("waiting_model");
-                        active.run_started_ms = now_ms();
-                        active.last_activity_ms = active.run_started_ms;
-                        active.updated_at = now_ms();
-                        // Optimistic echo: the user's message appears at once,
-                        // and prompt.submitted replaces this pending block by
-                        // matching text instead of adding a second one. If the
-                        // event won the race and already appended the block,
-                        // do not echo a duplicate.
-                        let already = active.transcript.iter().rev().any(|block| {
-                            block.get("type") == Some(&json!("user"))
-                                && block.get("text").and_then(Value::as_str) == Some(trimmed)
-                                && block.get("pending") != Some(&json!(true))
-                        });
-                        if !already {
-                            active.transcript.push(json!({
-                                "type": "user",
-                                "id": format!("user-pending-{revision}"),
-                                "text": trimmed,
-                                "pending": true,
-                            }));
-                        }
-                    }
-                }
-                Ok(self.commit())
-            }
-            "queue_cancel" => {
-                let (id, _) = self.active_session()?;
-                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
-                self.daemon_queue_action(&id, "cancel", None, wanted, None, None)?;
-                Ok(self.commit())
-            }
-            "queue_update" => {
-                let (id, _) = self.active_session()?;
-                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
-                let text = action
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let mode = action
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .filter(|mode| matches!(*mode, "queue" | "next_round"))
-                    .map(str::to_owned);
-                self.daemon_queue_action_mode(&id, "update", text, wanted, None, None, mode)?;
-                Ok(self.commit())
-            }
+            "repl" => self.apply_repl(action),
+            "replay" => self.apply_replay(action),
+            "submit" => self.apply_submit(action),
+            "queue_cancel" => self.apply_queue_cancel(action),
+            "queue_update" => self.apply_queue_update(action),
             "harness_pause" | "harness_resume" | "pause_harness" | "resume_harness" => {
-                let paused = matches!(kind, "harness_pause" | "pause_harness");
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let view: SessionPauseView = self.call(
-                    Method::SessionPause,
-                    &SessionPause {
-                        session,
-                        paused: Some(paused),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.paused = view.paused;
-                    }
-                }
-                if !view.paused {
-                    let _ = self.daemon_queue_action(
-                        &id,
-                        "dispatch",
-                        None,
-                        None,
-                        None,
-                        Some(String::from("stop.answer")),
-                    );
-                }
-                Ok(self.commit())
+                self.apply_harness_pause(action)
             }
-            "queue_take" => {
-                let (id, _) = self.active_session()?;
-                let wanted = action.get("id").and_then(Value::as_str).map(str::to_owned);
-                let view = self
-                    .daemon_queue_action(&id, "take", None, wanted, None, None)
-                    .map_err(|error| {
-                        if error.message().contains("no queued prompt") {
-                            ActionError::new("queue_empty", "no queued prompt to take")
-                        } else {
-                            error
-                        }
-                    })?;
-                let mut snapshot = self.commit();
-                if let Some(item) = view.taken {
-                    snapshot["taken"] = json!({
-                        "id": item.id,
-                        "text": item.text,
-                        "created_at": item.created_at_ms,
-                    });
-                }
-                Ok(snapshot)
-            }
-            "queue_clear" => {
-                let (id, _) = self.active_session()?;
-                self.daemon_queue_action(&id, "clear", None, None, None, None)?;
-                Ok(self.commit())
-            }
-            "queue_resume" => {
-                let (id, _) = self.active_session()?;
-                self.daemon_queue_action(&id, "resume", None, None, None, None)?;
-                self.daemon_queue_action(
-                    &id,
-                    "dispatch",
-                    None,
-                    None,
-                    None,
-                    Some(String::from("stop.answer")),
-                )?;
-                Ok(self.commit())
-            }
+            "queue_take" => self.apply_queue_take(action),
+            "queue_clear" => self.apply_queue_clear(action),
+            "queue_resume" => self.apply_queue_resume(action),
             "rewind_revision" => self.rewind_revision(),
-            "rewind_undo" => {
-                let (id, status) = self.active_session()?;
-                if status == "streaming" || status == "permission" {
-                    return Err(ActionError::new(
-                        "busy",
-                        "stop the active run before undoing a rewind",
-                    ));
-                }
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let _: SessionRewindView = self.call(
-                    Method::SessionRewind,
-                    &SessionRewind {
-                        session,
-                        action: String::from("undo"),
-                        kept_id: None,
-                        hidden: None,
-                        expected_revision: None,
-                    },
-                )?;
-                let mut ui = lock(&self.state);
-                let Some(session) = ui.sessions.get_mut(&id) else {
-                    return Err(ActionError::new("invalid_state", "no active session"));
-                };
-                restore_rewound_suffix(
-                    &mut session.transcript,
-                    &mut session.hidden_transcript,
-                    &mut session.rewind_note_id,
-                    &mut session.rewind_hidden_count,
-                );
-                invalidate_after_rewind(
-                    &mut session.delta_block,
-                    &mut session.thought_block,
-                    &mut session.reasoning_run,
-                    &mut session.current_run,
-                    &mut session.context,
-                );
-                session.context_runs.clear();
-                ui.revision = ui.revision.saturating_add(1);
-                drop(ui);
-                Ok(self.commit())
-            }
-            "rewind_fork" => {
-                let expected_revision = action
-                    .get("expected_revision")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        ActionError::new(
-                            "invalid_request",
-                            "fork needs the conversation revision the confirmation was based on",
-                        )
-                    })?;
-                let index = action
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or_else(|| ActionError::new("invalid_request", "index is required"))?;
-                let (id, status) = self.active_session()?;
-                if status == "streaming" || status == "permission" {
-                    return Err(ActionError::new(
-                        "busy",
-                        "stop the active run before forking the conversation",
-                    ));
-                }
-                let (kept_id, hidden) = {
-                    let ui = lock(&self.state);
-                    let session = ui
-                        .sessions
-                        .get(&id)
-                        .ok_or_else(|| ActionError::new("invalid_state", "no active session"))?;
-                    let target = session.transcript.get(index).ok_or_else(|| {
-                        ActionError::new("invalid_request", "message no longer exists")
-                    })?;
-                    let kind = target.get("type").and_then(Value::as_str).unwrap_or("");
-                    if !matches!(kind, "user" | "system" | "say" | "closing" | "thought") {
-                        return Err(ActionError::new(
-                            "unsafe_boundary",
-                            "fork only at a completed message boundary",
-                        ));
-                    }
-                    let kept_id = target
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            ActionError::new("invalid_request", "a fork target needs an id")
-                        })?;
-                    let hidden = session.transcript.len().saturating_sub(index + 1);
-                    (kept_id, hidden)
-                };
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let view: SessionRewindView = self.call(
-                    Method::SessionRewind,
-                    &SessionRewind {
-                        session,
-                        action: String::from("fork"),
-                        kept_id: Some(kept_id),
-                        hidden: Some(hidden as u64),
-                        expected_revision: Some(expected_revision),
-                    },
-                )?;
-                let forked = view
-                    .forked
-                    .ok_or_else(|| ActionError::new("invalid_state", "daemon returned no fork"))?
-                    .to_string();
-                {
-                    let mut ui = lock(&self.state);
-                    let Some(source) = ui.sessions.get(&id) else {
-                        return Err(ActionError::new("invalid_state", "no active session"));
-                    };
-                    let branch = fork_session_projection(source, forked.clone(), index);
-                    ui.order.retain(|existing| existing != &forked);
-                    ui.order.push(forked.clone());
-                    ui.open_sessions.retain(|existing| existing != &forked);
-                    ui.open_sessions.push(forked.clone());
-                    ui.sessions.insert(forked.clone(), branch);
-                    ui.active = forked;
-                }
-                self.refresh_active()?;
-                Ok(self.commit())
-            }
-            "rewind" => {
-                let expected_revision = action
-                    .get("expected_revision")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        ActionError::new(
-                            "invalid_request",
-                            "rewind needs the conversation revision the confirmation was based on",
-                        )
-                    })?;
-                let index = action
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or_else(|| ActionError::new("invalid_request", "`index` is required"))?;
-                let (id, status) = self.active_session()?;
-                if status == "streaming" || status == "permission" {
-                    return Err(ActionError::new(
-                        "busy",
-                        "stop the active run before rewinding the conversation",
-                    ));
-                }
-                let mut ui = lock(&self.state);
-                let note_id = format!("rewind-{}", ui.revision.saturating_add(1));
-                let Some(session) = ui.sessions.get_mut(&id) else {
-                    return Err(ActionError::new("invalid_state", "no active session"));
-                };
-                let Some((kind, kept_id)) = session.transcript.get(index).and_then(|target| {
-                    target.get("type").and_then(Value::as_str).map(|kind| {
-                        (
-                            kind.to_owned(),
-                            target.get("id").and_then(Value::as_str).map(str::to_owned),
-                        )
-                    })
-                }) else {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "message no longer exists",
-                    ));
-                };
-                if !matches!(kind.as_str(), "user" | "say" | "closing" | "thought") {
-                    return Err(ActionError::new(
-                        "unsafe_boundary",
-                        "rewind only at a completed message boundary",
-                    ));
-                }
-                let Some(kept_id) = kept_id else {
-                    return Err(ActionError::new(
-                        "invalid_request",
-                        "a rewind target needs an id",
-                    ));
-                };
-                let hidden = session.transcript.len().saturating_sub(index + 1);
-                let restore_workspace = action
-                    .get("restore_workspace")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let restore_checkpoint = if restore_workspace {
-                    let checkpoint = session
-                        .workspace_checkpoints
-                        .get(&kept_id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            ActionError::new(
-                                "workspace_checkpoint_missing",
-                                "no Git workspace checkpoint was recorded for this message; workspace was not restored",
-                            )
-                        })?;
-                    Some(checkpoint)
-                } else {
-                    None
-                };
-                drop(ui);
-                let session_id = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let _: SessionRewindView = self.call(
-                    Method::SessionRewind,
-                    &SessionRewind {
-                        session: session_id,
-                        action: String::from("to"),
-                        kept_id: Some(kept_id),
-                        hidden: Some(hidden as u64),
-                        expected_revision: Some(expected_revision),
-                    },
-                )?;
-                if let Some(checkpoint) = &restore_checkpoint {
-                    crate::checkpoint::restore(&self.workspace, checkpoint)
-                        .map_err(|error| ActionError::new("workspace_restore_failed", error))?;
-                }
-                // The daemon paused the queue marker; mirror its state.
-                let _ = self.daemon_queue_action(&id, "list", None, None, None, None)?;
-                let mut ui = lock(&self.state);
-                let Some(session) = ui.sessions.get_mut(&id) else {
-                    return Err(ActionError::new("invalid_state", "no active session"));
-                };
-                let archived = session.transcript.len().saturating_sub(index + 1);
-                hide_rewound_suffix(
-                    &mut session.transcript,
-                    &mut session.hidden_transcript,
-                    index + 1,
-                );
-                session.rewind_hidden_count = archived;
-                session.rewind_note_id = Some(note_id.clone());
-                let restore_note = if restore_checkpoint.is_some() {
-                    format!(
-                        " Workspace restored from its Git checkpoint ({} tracked, {} untracked files captured). {} Kernel state is unchanged; the audit log keeps the hidden events.",
-                        restore_checkpoint
-                            .as_ref()
-                            .map_or(0, |checkpoint| checkpoint.tracked),
-                        restore_checkpoint
-                            .as_ref()
-                            .map_or(0, |checkpoint| checkpoint.untracked),
-                        crate::checkpoint::LIMITATIONS,
-                    )
-                } else {
-                    String::from(
-                        " Files and kernel state are unchanged; the audit log keeps the hidden events.",
-                    )
-                };
-                session.transcript.push(json!({
-                    "type": "note",
-                    "id": note_id,
-                    "text": format!(
-                        "Conversation rewound to message {index}. {hidden} later message(s) hidden from this conversation.{restore_note}"
-                    ),
-                }));
-                invalidate_after_rewind(
-                    &mut session.delta_block,
-                    &mut session.thought_block,
-                    &mut session.reasoning_run,
-                    &mut session.current_run,
-                    &mut session.context,
-                );
-                session.context_runs.clear();
-                ui.revision = ui.revision.saturating_add(1);
-                drop(ui);
-                Ok(self.commit())
-            }
+            "rewind_undo" => self.apply_rewind_undo(action),
+            "rewind_fork" => self.apply_rewind_fork(action),
+            "rewind" => self.apply_rewind(action),
             "attachment_put" | "attachment_get" | "attachment_list" | "attachment_gc" => {
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let keep = action
-                    .get("keep")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let (protocol_action, name, data, attachment_id) = match kind {
-                    "attachment_put" => (
-                        "put",
-                        action
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        action
-                            .get("data")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        None,
-                    ),
-                    "attachment_get" => (
-                        "get",
-                        None,
-                        None,
-                        action.get("id").and_then(Value::as_str).map(str::to_owned),
-                    ),
-                    "attachment_gc" => ("gc", None, None, None),
-                    _ => ("list", None, None, None),
-                };
-                let view: SessionAttachmentView = self.call(
-                    Method::SessionAttachment,
-                    &SessionAttachment {
-                        session,
-                        action: protocol_action.to_owned(),
-                        name,
-                        data,
-                        id: attachment_id,
-                        upload_id: None,
-                        offset: None,
-                        expected_id: None,
-                        keep,
-                    },
-                )?;
-                Ok(json!({
-                    "items": view.items,
-                    "attachment": view.attachment,
-                    "data": view.data,
-                }))
+                self.apply_attachment_put(action)
             }
-            "cancel" => {
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let result: CancelResult = self.call(
-                    Method::SessionCancel,
-                    &SessionCancel {
-                        session,
-                        run: None,
-                        job: None,
-                    },
-                )?;
-                if !result.cancelled {
-                    return Err(ActionError::new("not_running", "there is no run to stop"));
-                }
-                Ok(self.commit())
-            }
-            "rerun" => {
-                let target = action.get("cell").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let (id, status) = self.active_session()?;
-                if status == "streaming" || status == "permission" {
-                    return Err(ActionError::new(
-                        "busy",
-                        "a run is already in flight for this session",
-                    ));
-                }
-                let code = {
-                    let ui = lock(&self.state);
-                    let session = ui.sessions.get(&ui.active).ok_or_else(|| {
-                        ActionError::new("invalid_state", "there is no active session")
-                    })?;
-                    let block = session
-                        .transcript
-                        .iter()
-                        .find(|block| {
-                            block.get("type") == Some(&json!("cell"))
-                                && block.get("n") == Some(&json!(target))
-                        })
-                        .ok_or_else(|| {
-                            ActionError::new("unknown_cell", "that cell does not exist")
-                        })?;
-                    block
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let _: PromptAccepted = self.call(
-                    Method::SessionRepl,
-                    &SessionRepl {
-                        session,
-                        code,
-                        rerun_of: Some(target),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.status = String::from("streaming");
-                        active.run_active = true;
-                        active.run_phase = String::from("waiting_model");
-                        active.run_started_ms = now_ms();
-                        active.last_activity_ms = active.run_started_ms;
-                    }
-                }
-                Ok(self.commit())
-            }
-            "goal_action" => {
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let view: SessionGoalView = self.call(
-                    Method::SessionGoal,
-                    &SessionGoal {
-                        session,
-                        action: action
-                            .get("action")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        objective: action
-                            .get("objective")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        tokens: action.get("tokens").and_then(Value::as_u64),
-                        turns: action
-                            .get("turns")
-                            .and_then(Value::as_u64)
-                            .and_then(|value| u32::try_from(value).ok()),
-                        evidence: action
-                            .get("evidence")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    },
-                )?;
-                {
-                    let mut ui = lock(&self.state);
-                    let active_key = ui.active.clone();
-                    if let Some(active) = ui.sessions.get_mut(&active_key) {
-                        active.goal = view
-                            .goal
-                            .map(|goal| serde_json::to_value(goal).unwrap_or(Value::Null))
-                            .unwrap_or(Value::Null);
-                    }
-                }
-                Ok(self.commit())
-            }
-            "ask_answer" => {
-                let question = action
-                    .get("question")
-                    .or_else(|| action.get("permission"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if question.is_empty() {
-                    return Err(ActionError::new("invalid_request", "question is required"));
-                }
-                let (id, _) = self.active_session()?;
-                let session = SessionId::parse(&id)
-                    .map_err(|error| ActionError::new("invalid_state", error.to_string()))?;
-                let reply = ask_reply_from_action(action)?;
-                let _: automata_proto::method::AskAnswerResult = self.call(
-                    Method::AskAnswer,
-                    &AskAnswerParams {
-                        session,
-                        question: question.to_owned(),
-                        answer: reply,
-                    },
-                )?;
-                Ok(self.commit())
-            }
+            "cancel" => self.apply_cancel(action),
+            "rerun" => self.apply_rerun(action),
+            "goal_action" => self.apply_goal_action(action),
+            "ask_answer" => self.apply_ask_answer(action),
             "reset" | "set_style" | "set_theme" | "new_session" | "select_session"
             | "close_session_tab" | "set_effort" | "set_model" | "set_agent" | "credential_set"
             | "refresh" | "rename_session" | "delete_session" | "provider_connect" => {
@@ -3540,7 +3645,6 @@ impl DaemonRuntime {
         }
     }
 
-    /// Workspace directory this adapter serves.
     #[must_use]
     pub fn workspace(&self) -> &Path {
         &self.workspace
@@ -3550,18 +3654,6 @@ impl DaemonRuntime {
     #[must_use]
     pub fn socket(&self) -> &Path {
         &self.socket
-    }
-
-    /// Whether this adapter launched the daemon child.
-    #[must_use]
-    pub fn owns_child(&self) -> bool {
-        lock(&self.child).is_some()
-    }
-
-    /// PID of the daemon child, when this adapter launched it.
-    #[must_use]
-    pub fn pid(&self) -> Option<u32> {
-        self.pid
     }
 
     /// Whether any session has an active streaming or permission turn.
@@ -3576,7 +3668,8 @@ impl DaemonRuntime {
 
 impl Drop for DaemonRuntime {
     fn drop(&mut self) {
-        if let Some(mut child) = lock(&self.child).take() {
+        let child = lock(&self.child).take();
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -3691,7 +3784,7 @@ fn ask_reply_from_action(action: &Value) -> Result<AskAnswerReply, ActionError> 
 fn fork_session_projection(source: &DaemonSession, id: String, index: usize) -> DaemonSession {
     let title = format!("{} (fork)", source.title);
     let mut branch = DaemonSession::new(id, title, &source.model);
-    branch.agent = source.agent.clone();
+    branch.agent.clone_from(&source.agent);
     branch.transcript = fork_transcript(&source.transcript, index);
     branch
 }
@@ -3717,9 +3810,7 @@ fn attach_or_spawn(
     let log_err = log
         .try_clone()
         .map_err(|error| format!("cannot clone log handle: {error}"))?;
-    let python_path = std::env::var_os("AUTOMATA_PYTHON_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+    let python_path = std::env::var_os("AUTOMATA_PYTHON_PATH").map_or_else(|| {
             if let Some(explicit) = std::env::var_os("AUTOMATA_TEST_PYTHON_PATH") {
                 let path = PathBuf::from(explicit);
                 if path.join("automata_runtime/__init__.py").is_file() {
@@ -3742,7 +3833,7 @@ fn attach_or_spawn(
             panic!(
                 "cannot find the Base python runtime; set AUTOMATA_PYTHON_PATH or AUTOMATA_TEST_PYTHON_PATH"
             );
-        });
+        }, PathBuf::from);
     let mut command = Command::new(&binary);
     command
         .args(["serve", "--root"])
@@ -3815,7 +3906,6 @@ mod tests {
             state: Arc::new(Mutex::new(ui)),
             signals,
             child: Mutex::new(None),
-            pid: None,
         });
         (runtime, receiver)
     }
@@ -3828,7 +3918,7 @@ mod tests {
         ui.ensure_session(&session);
         let (runtime, _receiver) = runtime_for_test(ui);
         runtime.apply_event(
-            EventEnvelope {
+            &EventEnvelope {
                 seq: 1,
                 session: Some(SessionId::parse(&session).expect("session id")),
                 kind: String::from("prompt.submitted"),
@@ -3851,7 +3941,7 @@ mod tests {
         let before = SNAPSHOT_BUILDS.with(std::cell::Cell::get);
         let revision_before = super::lock(&runtime.state).revision;
         runtime.apply_event(
-            EventEnvelope {
+            &EventEnvelope {
                 seq: 1,
                 session: Some(SessionId::parse(&session).expect("session id")),
                 kind: String::from("turn.delta"),
@@ -4027,7 +4117,7 @@ mod tests {
         let lean = ui.snapshot_tui();
         let window = lean["transcript"].as_array().expect("window");
         assert!(window.len() <= TUI_TRANSCRIPT_WINDOW_BLOCKS);
-        assert!(!window.is_empty());
+        assert_ne!(window.as_slice(), &[] as &[Value]);
         let start =
             usize::try_from(lean["transcript_start"].as_u64().expect("start")).expect("usize");
         assert_eq!(lean["transcript_total"], 100);
@@ -4100,7 +4190,7 @@ mod tests {
         session.cells = 220;
         let lean = ui.snapshot_tui();
         let terminals = lean["terminals"].as_array().expect("terminals");
-        assert!(!terminals.is_empty());
+        assert_ne!(terminals.as_slice(), &[] as &[Value]);
         for terminal in terminals {
             let events = terminal["events"].as_array().expect("events");
             assert!(
@@ -4389,7 +4479,7 @@ mod tests {
         assert_eq!(session.transcript.len(), 3);
         assert_eq!(session.transcript[1]["id"], "s1");
         assert_eq!(session.transcript[2]["id"], "u2");
-        assert!(session.hidden_transcript.is_empty());
+        assert_eq!(session.hidden_transcript, Vec::<Value>::new());
         assert_eq!(session.rewind_hidden_count, 0);
     }
 
@@ -4475,4 +4565,185 @@ mod live_context_tests {
         assert_eq!(context["percent"], 8);
         assert_eq!(context["source"], "estimate");
     }
+}
+struct SnapshotParts {
+    sessions: Vec<Value>,
+    open_sessions: Vec<Value>,
+    transcript_blocks: Vec<Value>,
+    queue: Vec<Value>,
+    context: Value,
+    repl: Value,
+    instructions: Vec<Value>,
+    symbols: Vec<Value>,
+    subagents: Vec<Value>,
+    hidden_transcript: Vec<Value>,
+    run_events: Vec<Value>,
+    terminal_projection: Vec<Value>,
+    terminal_deltas: Vec<Value>,
+    transcript_start: usize,
+    transcript_total: usize,
+    active_id: String,
+}
+
+fn snapshot_status(active: Option<&DaemonSession>) -> &str {
+    let raw_status = active.map_or("idle", |session| session.status.as_str());
+    active.map_or(raw_status, |session| {
+        if session.run_active {
+            if session.run_phase == "permission" {
+                "permission"
+            } else {
+                // Keep the wire's busy status for clients; the truthful
+                // phase (waiting_model / streaming / tool) rides run_state.
+                "streaming"
+            }
+        } else if raw_status == "streaming" {
+            // A replayed run with no live owner is interrupted, never a
+            // spinner with nothing behind it.
+            "interrupted"
+        } else {
+            raw_status
+        }
+    })
+}
+
+fn snapshot_repl_payload(
+    active: Option<&DaemonSession>,
+    lean: bool,
+    transcript_slice: &[Value],
+    transcript_blocks: &[Value],
+) -> Value {
+    let mut annotations: Vec<Value> = transcript_blocks
+        .iter()
+        .filter(|block| block.get("type") == Some(&json!("cell")))
+        .flat_map(|block| {
+            block
+                .get("annotations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .cloned()
+        })
+        .collect();
+    let repl_cells: Vec<Value> = if lean {
+        Vec::new()
+    } else {
+        transcript_slice
+            .iter()
+            .filter(|block| block.get("type") == Some(&json!("cell")))
+            .cloned()
+            .collect()
+    };
+    let mut repl = serde_json::Map::new();
+    repl.insert(
+        String::from("count"),
+        json!(active.map_or(0, |session| session.cells)),
+    );
+    repl.insert(
+        String::from("annotations"),
+        Value::Array(std::mem::take(&mut annotations)),
+    );
+    if !lean {
+        repl.insert(String::from("cells"), Value::Array(repl_cells));
+    }
+    Value::Object(repl)
+}
+
+fn snapshot_instructions(active: Option<&DaemonSession>, lean: bool) -> Vec<Value> {
+    active.map_or_else(Vec::new, |session| {
+        if lean {
+            lean_instructions(&session.instructions)
+        } else {
+            session.instructions.clone()
+        }
+    })
+}
+
+fn finish_snapshot(
+    snapshot: &mut Value,
+    active: Option<&DaemonSession>,
+    lean: bool,
+    parts: SnapshotParts,
+    workspace_path: &str,
+    revision: u64,
+) {
+    let SnapshotParts {
+        sessions,
+        open_sessions,
+        transcript_blocks,
+        queue,
+        context,
+        repl,
+        instructions,
+        symbols,
+        subagents,
+        hidden_transcript,
+        run_events,
+        terminal_projection,
+        terminal_deltas,
+        transcript_start,
+        transcript_total,
+        active_id,
+    } = parts;
+    if let Some(object) = snapshot.as_object_mut() {
+        object.insert(
+            String::from("goal"),
+            active.map_or(Value::Null, |session| session.goal.clone()),
+        );
+        object.insert(
+            String::from("graph"),
+            active.map_or(Value::Null, |session| session.graph.clone()),
+        );
+        object.insert(String::from("sessions"), Value::Array(sessions));
+        object.insert(String::from("open_sessions"), Value::Array(open_sessions));
+        object.insert(String::from("transcript"), Value::Array(transcript_blocks));
+        object.insert(String::from("queue"), Value::Array(queue));
+        object.insert(String::from("context"), context);
+        let mut active_budget = active.map_or(Value::Null, |session| session.budget.clone());
+        let pending = active.is_some_and(|session| {
+            session.run_active
+                && matches!(session.run_phase.as_str(), "waiting_model" | "streaming")
+        });
+        if let Some(budget) = active_budget.as_object_mut() {
+            budget.insert(String::from("pending"), json!(pending));
+        } else if pending {
+            active_budget = json!({"pending": true});
+        }
+        object.insert(String::from("budget"), active_budget);
+        object.insert(String::from("repl"), repl);
+        object.insert(String::from("instructions"), Value::Array(instructions));
+        object.insert(String::from("symbols"), Value::Array(symbols));
+        object.insert(String::from("subagents"), Value::Array(subagents));
+        if !lean {
+            object.insert(
+                String::from("hidden_transcript"),
+                Value::Array(hidden_transcript),
+            );
+            if let Some(run) = object.get_mut("run").and_then(Value::as_object_mut) {
+                run.insert(String::from("events"), Value::Array(run_events));
+            }
+        }
+    }
+    if lean {
+        // The TUI reads terminals, never the legacy web snapshot/delta
+        // envelope. Omitting the duplicate envelope keeps a running REPL
+        // cell's output from being serialised twice on every fetch.
+        snapshot["terminals"] = json!(terminal_projection);
+        snapshot["read_only"] = json!(false);
+        snapshot["transcript_start"] = json!(transcript_start);
+        snapshot["transcript_total"] = json!(transcript_total);
+        snapshot["transcript_windowed"] = json!(true);
+        if let Some(object) = snapshot.as_object_mut() {
+            object.remove("hidden_transcript");
+        }
+    } else {
+        crate::terminal::attach_terminal_values(
+            snapshot,
+            &terminal_projection,
+            &terminal_deltas,
+            &active_id,
+            false,
+            revision,
+        );
+    }
+    let _ = workspace_path;
 }

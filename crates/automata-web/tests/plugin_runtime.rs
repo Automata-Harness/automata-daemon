@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::assert_is_empty,
-    clippy::items_after_statements
-)]
 use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -89,19 +83,20 @@ for line in sys.stdin:
 
 fn install_fixture(workspace: &std::path::Path) {
     let directory = workspace.join(".automata/plugins/fixture");
-    fs::create_dir_all(&directory).expect("plugin dir");
+    fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("plugin dir: {error}"));
     let script = directory.join("fixture");
-    fs::write(&script, SCRIPT).expect("script");
+    fs::write(&script, SCRIPT).unwrap_or_else(|error| panic!("script: {error}"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|error| panic!("chmod: {error}"));
     }
     fs::write(
         directory.join("plugin.toml"),
         "name = \"fixture\"\nversion = \"0.1.0\"\nentry = \"fixture\"\nmanifest_version = 2\n\n[runtime]\ncapabilities = [\"tool:register\", \"command:register\", \"hook:observe\"]\n\n[ui.web]\ncapabilities = [\"ui:pane\", \"ui:control\", \"ui:keys\"]\n",
     )
-    .expect("manifest");
+    .unwrap_or_else(|error| panic!("manifest: {error}"));
 }
 
 fn status(runtime: &PluginRuntime, name: &str) -> String {
@@ -221,7 +216,11 @@ fn runtime_keeps_snapshots_responsive_during_hang_and_recovers() {
         let read_start = Instant::now();
         let projection = runtime.projection_json();
         assert!(projection["plugins"].is_array());
-        assert!(!runtime.surface_plugins(PluginTarget::Web).is_empty());
+        let plugins = runtime.surface_plugins(PluginTarget::Web);
+        assert_ne!(
+            plugins.as_slice(),
+            &[] as &[automata_plugins::SurfacePlugin]
+        );
         max_snapshot = max_snapshot.max(read_start.elapsed());
         std::thread::yield_now();
     }
