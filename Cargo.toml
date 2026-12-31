@@ -8,6 +8,11 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
+repository = "https://github.com/Automata-Harness/automata-daemon"
+homepage = "https://github.com/Automata-Harness/automata"
+readme = "README.md"
+keywords = ["automata", "ai", "cli", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

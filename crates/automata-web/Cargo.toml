@@ -3,7 +3,7 @@ name = "automata-web"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = false
 license = "MIT OR Apache-2.0"
 description = "Loopback Rust web backend for Automata."
 
