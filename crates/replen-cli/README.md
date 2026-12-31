@@ -4,7 +4,7 @@ The `replen` command.
 
 [![crates.io](https://img.shields.io/crates/v/replen-cli.svg)](https://crates.io/crates/replen-cli)
 [![docs.rs](https://docs.rs/replen-cli/badge.svg)](https://docs.rs/replen-cli)
-[![CI](https://github.com/Automata-Harness/replen-daemon/actions/workflows/ci.yml/badge.svg)](https://github.com/Automata-Harness/replen-daemon/actions/workflows/ci.yml)
+[![CI](https://github.com/replen-harness/replen-daemon/actions/workflows/ci.yml/badge.svg)](https://github.com/replen-harness/replen-daemon/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/replen-cli.svg)](../../LICENSE-MIT)
 [![MSRV](https://img.shields.io/badge/MSRV-1.100-blue.svg)](../../Cargo.toml)
 
@@ -15,7 +15,7 @@ between minor releases until 1.0. `dev` is the integration branch and `main`
 is release-only. `replen-cli` is part of the crates.io release set; the
 sibling daemon and web crates are experimental and not published. See the
 umbrella repository for the release plan
-([README](https://github.com/Automata-Harness/replen/blob/dev/README.md)).
+([README](https://github.com/replen-harness/replen/blob/dev/README.md)).
 
 ## Install
 
@@ -57,7 +57,7 @@ cannot run (usage error, unimplemented verb, or missing dependency).
 ## Quickstart
 
 The mock provider needs no credentials. From the umbrella
-[tutorial](https://github.com/Automata-Harness/replen/blob/dev/docs/tutorial.md):
+[tutorial](https://github.com/replen-harness/replen/blob/dev/docs/tutorial.md):
 
 ```sh
 git init -q ~/project
@@ -80,10 +80,10 @@ through `nix`; run it on Unix-like systems.
 ## Documentation
 
 - API reference: [docs.rs/replen-cli](https://docs.rs/replen-cli)
-- Source repository: [Automata-Harness/replen-daemon](https://github.com/Automata-Harness/replen-daemon)
-- Protocol and clients: [docs/protocol.md](https://github.com/Automata-Harness/replen/blob/dev/docs/protocol.md), [docs/clients.md](https://github.com/Automata-Harness/replen/blob/dev/docs/clients.md)
-- Configuration and permissions: [docs/configuration.md](https://github.com/Automata-Harness/replen/blob/dev/docs/configuration.md), [docs/permissions.md](https://github.com/Automata-Harness/replen/blob/dev/docs/permissions.md)
-- Install and troubleshooting: [docs/install.md](https://github.com/Automata-Harness/replen/blob/dev/docs/install.md), [docs/troubleshooting.md](https://github.com/Automata-Harness/replen/blob/dev/docs/troubleshooting.md)
+- Source repository: [replen-harness/replen-daemon](https://github.com/replen-harness/replen-daemon)
+- Protocol and clients: [docs/protocol.md](https://github.com/replen-harness/replen/blob/dev/docs/protocol.md), [docs/clients.md](https://github.com/replen-harness/replen/blob/dev/docs/clients.md)
+- Configuration and permissions: [docs/configuration.md](https://github.com/replen-harness/replen/blob/dev/docs/configuration.md), [docs/permissions.md](https://github.com/replen-harness/replen/blob/dev/docs/permissions.md)
+- Install and troubleshooting: [docs/install.md](https://github.com/replen-harness/replen/blob/dev/docs/install.md), [docs/troubleshooting.md](https://github.com/replen-harness/replen/blob/dev/docs/troubleshooting.md)
 - Repository README: [../../README.md](../../README.md)
 
 ## Contributing and security
