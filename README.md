@@ -1,54 +1,107 @@
 # automata-daemon
 
-Private repository. Workspace daemon, `automata` CLI, loopback web backend and Rust/WASM web frontend.
+Automata's workspace daemon, `automata` command-line client, loopback web
+backend and Rust/WASM web frontend for local-first agent sessions.
 
-- Pre-production active/default branch: `main` (direct pushes allowed; single squashed `chore: init v0.1` history). Production branch and release policy activates later.
-- Commits: Angular format with DCO sign-off; PR title checked with the same checker.
-- Required check: `ci-required` (fail-closed aggregate). Local gate: `bash scripts/ci/gates.sh`; hygiene: `python3 scripts/ci/hygiene.py`; commits: `python3 scripts/ci/check_commits.py`.
-- All repositories remain private. No crates.io/PyPI/npm/Pages/public release while private; publishing checks are dry-run only.
-- Package/module layout and configuration contract: see `docs/` in the umbrella repository and the root plan in `~/.opencode/plan/automata-private-multirepo-todolist.md`.
+## Status
 
-## Building the web frontend
+Pre-1.0 public source. `dev` is the default integration branch and `main` is
+release-only. Feature and fix PRs target `dev` and are squash-merged; release
+PRs target `main` from `dev` with a merge commit. `automata-cli` is part of
+the crates.io release set. `automata-daemon`, `automata-web` and
+`automata-ui-web` are experimental and not published.
 
-`scripts/build-web.sh` compiles `automata-ui-web` for `wasm32-unknown-unknown`, runs
-`wasm-bindgen` into `crates/automata-web/static/`, and builds the Rust web server.
-The generated frontend files are ignored and are never committed; run
-`rustup target add wasm32-unknown-unknown` and install `wasm-bindgen-cli` at the
-locked `wasm-bindgen` version first.
+## Install and build
 
-## Memory footprint
+Prerequisites are Rust 1.100, Python 3.14 and Node 22. Building the web frontend
+also needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.130.
+Full prerequisites, prefix layout and extension setup are in the umbrella
+[docs/install.md](https://github.com/Automata-Harness/automata/blob/dev/docs/install.md).
 
-`automatad` does not broadcast full snapshots on events: subscribers receive a
-compact `(epoch, revision)` signal and fetch the current projection when they
-wake up. Snapshots are lean and transcript-windowed, context round message
-bodies live in `.automata/sessions/<session>/context/*.json` and are fetched
-lazily by the System/Context view, and the protocol hub's in-memory replay log
-is bounded to 4096 events or 8 MiB, whichever comes first.
-
-Measured with a synthetic session (2 KiB prompt and answer per round):
-
-| Workload   | Old daemon VmRSS | New daemon VmRSS | `/api/state` old -> new |
-| ---------- | ---------------: | ---------------: | ----------------------- |
-| 110 rounds |           7.2 GB |            95 MB | 25.7 MB -> 80 KB        |
-| 300 rounds |              n/a |           239 MB | n/a -> 81 KB            |
-
-On glibc systems the malloc arena count is the next lever: each daemon thread
-can otherwise retain a freed snapshot buffer. Cap it in the environment that
-launches `automatad` (the daemon inherits it from its parent):
+From a checkout:
 
 ```sh
-MALLOC_ARENA_MAX=4 automatad serve --root <workspace>
+git clone https://github.com/Automata-Harness/automata-daemon.git
+cd automata-daemon
+bash scripts/bootstrap-dev.sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+bash scripts/build-web.sh
+cargo build --workspace --locked --bins
 ```
 
-At 110 rounds that measured 48 MB VmRSS instead of 95 MB. Set
-`AUTOMATA_MEMORY_LOG=1` to log `automatad: rss_kb=<n>` from `/proc/self/status`
-at startup and every `AUTOMATA_MEMORY_LOG_INTERVAL_SECS` seconds (default 30).
-For a repeatable profile against a local mock provider, run:
+`scripts/bootstrap-dev.sh` checks out the pinned sibling repositories from
+`deps.toml` and installs the commit hook. `scripts/build-web.sh` builds
+`automata-ui-web` for `wasm32-unknown-unknown`, runs `wasm-bindgen` into
+`crates/automata-web/static/` and builds `automata-web`. Generated frontend
+files are ignored and never committed.
+
+## What is inside
+
+| Crate | Binary or target | Purpose | Distribution |
+| --- | --- | --- | --- |
+| `automata-cli` | `automata` | Command-line client over the daemon protocol | crates.io release set |
+| `automata-daemon` | `automatad` | Workspace daemon: one writer, one event log | Experimental, not published |
+| `automata-web` | `automata-web` | Loopback Rust web backend | Experimental, not published |
+| `automata-ui-web` | WASM module | Rust/WASM web frontend | Experimental, not published |
+
+## Usage
+
+The TUI starts or discovers the workspace daemon automatically. To serve a
+workspace explicitly, run `automatad serve --root ~/project`. The CLI works
+with the mock provider and needs no credentials:
 
 ```sh
-python3 scripts/ci/mem_profile.py --prompts 110 --max-rss-kb 1048576
+automatad serve --root ~/project &
+automata init --root ~/project
+automata config check --root ~/project
+automata run "say hi" --provider mock --root ~/project
 ```
 
-The harness prints the per-prompt RSS samples, `VmHWM`, anonymous `smaps`
-chunks, and the final `/api/state` and `/api/tui/state` payload sizes; it exits
-non-zero when `--max-rss-kb` is exceeded.
+Continue with the umbrella
+[docs/tutorial.md](https://github.com/Automata-Harness/automata/blob/dev/docs/tutorial.md).
+Set `MALLOC_ARENA_MAX=4` in the environment that launches `automatad` on glibc
+systems to cap retained allocator arenas; set `AUTOMATA_MEMORY_LOG=1` to log
+RSS at startup and every `AUTOMATA_MEMORY_LOG_INTERVAL_SECS` seconds (default
+30).
+
+## Tests
+
+Run the repository gates and config checks before review:
+
+```sh
+bash scripts/ci/gates.sh
+bash scripts/gates/config.sh
+python3 scripts/ci/hygiene.py
+```
+
+Focused checks are `cargo test --workspace --locked`, `node tests/web/run.mjs`
+and `node tests/web/daemon.mjs`. Gate exit codes are 0 clean, 1 violation and 2
+cannot-run; a missing tool is never green.
+
+## Documentation
+
+- Umbrella architecture: [docs/architecture.md](https://github.com/Automata-Harness/automata/blob/dev/docs/architecture.md)
+- Protocol and clients: [docs/protocol.md](https://github.com/Automata-Harness/automata/blob/dev/docs/protocol.md), [docs/clients.md](https://github.com/Automata-Harness/automata/blob/dev/docs/clients.md)
+- Configuration and permissions: [docs/configuration.md](https://github.com/Automata-Harness/automata/blob/dev/docs/configuration.md), [docs/permissions.md](https://github.com/Automata-Harness/automata/blob/dev/docs/permissions.md)
+- Getting started and support: [docs/install.md](https://github.com/Automata-Harness/automata/blob/dev/docs/install.md), [docs/tutorial.md](https://github.com/Automata-Harness/automata/blob/dev/docs/tutorial.md), [docs/troubleshooting.md](https://github.com/Automata-Harness/automata/blob/dev/docs/troubleshooting.md), [docs/faq.md](https://github.com/Automata-Harness/automata/blob/dev/docs/faq.md)
+- Client and UI guides: [docs/tui.md](https://github.com/Automata-Harness/automata/blob/dev/docs/tui.md), [docs/extensions.md](https://github.com/Automata-Harness/automata/blob/dev/docs/extensions.md)
+- Community: [GOVERNANCE.md](GOVERNANCE.md), [SUPPORT.md](SUPPORT.md), [MAINTAINERS.md](MAINTAINERS.md), [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md)
+
+## Contributing
+
+Use Angular commit messages (`type(scope): lowercase imperative description`)
+with a DCO `Signed-off-by:` trailer (`git commit -s`), and open PRs against
+`dev`. See [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md)
+and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Install the commit hook with
+`bash scripts/install-hooks.sh`.
+
+## Security
+
+Follow [SECURITY.md](SECURITY.md) to report vulnerabilities; do not open a
+public issue for an exploitable defect.
+
+## License
+
+Licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE).
