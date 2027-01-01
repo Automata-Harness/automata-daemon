@@ -978,7 +978,9 @@ impl PythonKernelLauncher {
     #[must_use]
     pub fn in_workspace(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        let runtime = std::env::var_os("REPLEN_PYTHON_PATH").map(PathBuf::from);
+        let runtime = std::env::var_os("REPLEN_PYTHON_PATH")
+            .map(PathBuf::from)
+            .or_else(replen_core::devbuild::checkout_python_runtime);
         let skill_layers = SkillLayers::for_workspace(&root);
         Self {
             root,

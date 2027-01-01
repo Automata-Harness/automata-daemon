@@ -1548,7 +1548,7 @@ fn vault_show_prints_the_note_as_written() -> Result<(), Box<dyn std::error::Err
 }
 
 #[test]
-fn plugins_validate_cli_accepts_v2_manifest_and_refuses_unknown_capability()
+fn plugins_validate_cli_accepts_manifest_and_refuses_unknown_capability()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new("plugins-cli")?;
     let root = dir.path().join("repo");
@@ -1633,7 +1633,7 @@ fn plugins_validate_cli_accepts_v2_manifest_and_refuses_unknown_capability()
     let schema = run(&["plugins", "schema"])?;
     assert_eq!(code(&schema)?, 0, "{}", stderr(&schema));
     let parsed: serde_json::Value = serde_json::from_str(&stdout(&schema))?;
-    assert_eq!(parsed["manifest_current"], 2);
+    assert_eq!(parsed["manifest"], 2);
     assert_eq!(
         parsed["runtime_capabilities"].as_array().map(Vec::len),
         Some(6)

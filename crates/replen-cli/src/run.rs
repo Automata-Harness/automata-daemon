@@ -5570,7 +5570,9 @@ fn run_lock(session: &SessionDir) -> Result<SessionFile, RunError> {
 /// a runtime the cell can rewrite is not a runtime. An installed `replen_runtime`
 /// is found by `-m`; a copy outside the workspace names its path here.
 fn runtime_path() -> Option<PathBuf> {
-    std::env::var_os("REPLEN_PYTHON_PATH").map(PathBuf::from)
+    std::env::var_os("REPLEN_PYTHON_PATH")
+        .map(PathBuf::from)
+        .or_else(replen_core::devbuild::checkout_python_runtime)
 }
 
 /// The run's writer: the session's event log opened with both SQLite siblings

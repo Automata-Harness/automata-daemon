@@ -38,6 +38,7 @@ mod test_support;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let _ = replen_sandbox::launcher::ensure_checkout_launcher();
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("serve") => match serve::parse(args) {

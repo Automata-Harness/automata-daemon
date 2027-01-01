@@ -31,10 +31,18 @@ cargo build --workspace --locked --bins
 ```
 
 `scripts/bootstrap-dev.sh` checks out the pinned sibling repositories from
-`deps.toml` and installs the commit hook. `scripts/build-web.sh` builds
-`replen-ui-web` for `wasm32-unknown-unknown`, runs `wasm-bindgen` into
-`crates/replen-web/static/` and builds `replen-web`. Generated frontend
-files are ignored and never committed.
+`deps.toml` and installs the commit hook. `cargo run --release --bin replen`
+or `--bin replend` from this checkout builds the local path crates and the
+sibling `replen-sandbox-exec` binary with the same profile before use;
+installed binaries never auto-build, and `REPLEN_NO_AUTOBUILD=1` disables
+checkout auto-build. `scripts/build-web.sh` builds `replen-ui-web` for
+`wasm32-unknown-unknown`, runs `wasm-bindgen` into
+`crates/replen-web/static/` and builds `replen-web`; a checkout build of
+`replen-web` also regenerates the embedded bundle into its target directory
+when `wasm-bindgen` and the wasm target are available (otherwise it uses the
+static bundle or a placeholder). Checkout runs also resolve the sibling base
+Python runtime and build bundled Go plugin sources when Go is available.
+Generated frontend files are ignored and never committed.
 
 ## What is inside
 

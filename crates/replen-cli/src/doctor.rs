@@ -750,7 +750,9 @@ fn check_kernel(root: &Path) -> Finding {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let runtime = std::env::var_os("REPLEN_PYTHON_PATH").map(PathBuf::from);
+    let runtime = std::env::var_os("REPLEN_PYTHON_PATH")
+        .map(PathBuf::from)
+        .or_else(replen_core::devbuild::checkout_python_runtime);
     if let Some(runtime) = &runtime {
         // The supervisor treats a relative entry as workspace-relative, so a
         // relative `REPLEN_PYTHON_PATH` is inside the workspace by definition.

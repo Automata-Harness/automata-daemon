@@ -1830,7 +1830,7 @@ credential = "mcp.docs"
         let root = dir.path().join("repo");
         write(
             &root.join(".replen/plugins/demo/plugin.toml"),
-            "name = \"demo\"\nversion = \"0.1.0\"\nentry = \"demo\"\ncapabilities = [\"ui:pane\"]\ntargets = [\"tui\", \"web\"]\n",
+            "name = \"demo\"\nversion = \"0.1.0\"\nentry = \"demo\"\nmanifest_version = 2\n[ui.tui]\ncapabilities = [\"ui:pane\"]\n[ui.web]\ncapabilities = [\"ui:pane\"]\n",
         )?;
         write(
             &root.join(".replen/plugins/demo/demo"),
@@ -1887,7 +1887,7 @@ credential = "mcp.docs"
         let cache = dir.path().join("cache");
         write(
             &root.join(".replen/plugins/demo/plugin.toml"),
-            "name = \"demo\"\nversion = \"0.1.0\"\nentry = \"demo\"\ncapabilities = []\ntargets = [\"tui\"]\n",
+            "name = \"demo\"\nversion = \"0.1.0\"\nentry = \"demo\"\nmanifest_version = 2\n[runtime]\ncapabilities = [\"tool:register\"]\n",
         )?;
         write(
             &root.join(".replen/plugins/demo/go.mod"),

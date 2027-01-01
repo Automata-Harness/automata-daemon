@@ -587,6 +587,10 @@ pub fn run() -> ExitCode {
         _ => {}
     }
 
+    // Checkout runs build the sibling sandbox launcher for the same profile
+    // before a verb needs it. Installed binaries and REPLEN_NO_AUTOBUILD skip
+    // this; an explicit REPLEN_SANDBOX_EXEC is never replaced.
+    let _ = replen_sandbox::launcher::ensure_checkout_launcher();
     // The words after the verb, which is what a handler receives.
     args.remove(0);
     match VERBS.iter().find(|verb| verb.name == first) {

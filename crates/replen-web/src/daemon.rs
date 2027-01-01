@@ -3870,6 +3870,9 @@ fn daemon_binary(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
             return Ok(path);
         }
     }
+    if let Some(result) = replen_core::devbuild::ensure_daemon_binary() {
+        return result;
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {

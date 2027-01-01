@@ -12,7 +12,6 @@
 //! would get.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The launcher the kernel profile is handed to.
 pub use replen_sandbox::launcher::LAUNCHER;
@@ -67,41 +66,12 @@ pub fn runtime(root: &Path) -> Option<PathBuf> {
 /// caller still looks `replen-sandbox-exec` up again, so a successful command that
 /// put the binary somewhere else is still a failure.
 pub fn build_checkout_launcher() -> Result<(), String> {
-    let root = checkout_root().ok_or_else(|| {
-        format!(
+    match replen_sandbox::launcher::ensure_checkout_launcher() {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(error)) => Err(error),
+        None => Err(format!(
             "no checkout beside this binary; `{LAUNCHER}` must be installed or named by \
              REPLEN_SANDBOX_EXEC"
-        )
-    })?;
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(["build", "-p", "replen-sandbox-exec", "--locked"])
-        .current_dir(&root)
-        .status()
-        .map_err(|error| format!("cannot run cargo in {}: {error}", root.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`cargo build -p replen-sandbox-exec --locked` exited {status} in {}",
-            root.display()
-        ))
-    }
-}
-
-/// The checkout whose target directory holds this binary, when there is one.
-///
-/// `target/debug/replen` is three ancestors below the workspace root. A custom
-/// `CARGO_TARGET_DIR` puts the binary outside the checkout, and then there is
-/// nothing this function can safely build; the caller falls back to the
-/// ordinary lookup failure.
-#[must_use]
-pub fn checkout_root() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let root = executable.parent()?.parent()?.parent()?;
-    if root.join("crates/replen-sandbox-exec/Cargo.toml").is_file() {
-        Some(root.to_path_buf())
-    } else {
-        None
+        )),
     }
 }
