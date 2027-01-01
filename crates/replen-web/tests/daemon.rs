@@ -576,13 +576,18 @@ fn daemon_mode_prompt_runs_provider_fixture_cell_and_final_answer() -> TestResul
         .ok_or("cell block missing")?;
     assert_eq!(cell["state"], "ok");
     assert_eq!(cell["result"], "42");
-    let shown = blocks
+    let displays = cell["displays"].as_array().ok_or("cell displays missing")?;
+    let shown = displays
         .iter()
-        .find(|block| block["type"] == "show")
-        .ok_or("show block missing")?;
-    assert_eq!(shown["show_kind"], "code");
-    assert_eq!(shown["value"], "21 * 2 =");
-    assert_eq!(shown["targets"], json!(["user"]));
+        .find(|fact| fact["kind"] == "show")
+        .ok_or("show display missing")?;
+    assert_eq!(shown["data"]["kind"], "code");
+    assert_eq!(shown["data"]["value"], "21 * 2 =");
+    assert_eq!(shown["data"]["targets"], json!(["user"]));
+    assert!(
+        blocks.iter().all(|block| block["type"] != "show"),
+        "cell show fact must not be duplicated: {blocks:?}"
+    );
     assert!(
         blocks.iter().any(|block| block["type"] == "say"
             && block["text"]
