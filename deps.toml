@@ -1,7 +1,0 @@
-# Pinned sibling repositories for component CI and fresh-clone bootstrap.
-[repo]
-"replen-base" = { repository = "replen-harness/replen-base", commit = "82dbef0bde16a53d0f91a6a7f5fa8b98605fb4be" }
-"replen-plugin-sdk" = { repository = "replen-harness/replen-plugin-sdk", commit = "4f3051ca92aaf9d49f6c4820124a5b2967cd2b35" }
-"replen-plugin-goal" = { repository = "replen-harness/replen-plugin-goal", commit = "1999ef1c1a3fc6e17f6a9f871b033d190d2ba0ec" }
-"replen-plugin-todo" = { repository = "replen-harness/replen-plugin-todo", commit = "a85963732d38799145451dabe288ab1fab662a87" }
-"replen-plugin-ui-panels" = { repository = "replen-harness/replen-plugin-ui-panels", commit = "b48697de56fe51c9173c74ab2a690898e1e41bdc" }

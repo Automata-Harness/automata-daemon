@@ -1,8 +1,0 @@
-{
-  "crates": [
-    {
-      "package_name": "replen-ui-web",
-      "unused": ["js-sys"]
-    }
-  ]
-}

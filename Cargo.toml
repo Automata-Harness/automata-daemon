@@ -1,69 +1,79 @@
-[workspace]
-resolver = "3"
-members = ["crates/*"]
-
-[workspace.package]
+[package]
+name = "replen-daemon"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+publish = true
+license = "MIT OR Apache-2.0"
+description = "Library-first workspace daemon, web backend and CLI for Replen."
+documentation = "https://docs.rs/replen-daemon"
 repository = "https://github.com/replen-harness/replen-daemon"
 homepage = "https://github.com/replen-harness/replen"
-keywords = ["replen", "ai", "cli", "terminal"]
-categories = ["command-line-utilities", "development-tools"]
+readme = "README.md"
+keywords = ["replen", "ai", "agents", "daemon"]
+categories = ["development-tools", "network-programming"]
 
-[workspace.lints.rust]
+[lib]
+name = "replen_daemon"
+path = "src/lib.rs"
+
+[features]
+default = ["full"]
+embed = []
+unix = ["embed"]
+http = ["embed"]
+tls = ["embed"]
+cli = ["embed"]
+web = ["embed", "cli"]
+server = ["embed", "web", "cli"]
+full = ["embed", "unix", "http", "tls", "cli", "web", "server"]
+
+[dependencies]
+base64 = "0.22.1"
+blake3 = "1.8.7"
+getrandom = "0.3.3"
+nix = { version = "0.31.4", features = ["signal", "process", "fs", "socket", "user"] }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.145"
+toml = "0.9.8"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+axum = { version = "0.8.9", features = ["json", "http1", "tokio"] }
+futures-util = "0.3.31"
+replen-base = { version = "0.1.0", path = "../replen-base", features = ["full", "testkit"] }
+
+[dev-dependencies]
+ring = "0.17.14"
+
+[lints.rust]
 unsafe_code = "forbid"
 warnings = "deny"
 unused_must_use = "deny"
 
-[workspace.lints.clippy]
+[lints.clippy]
 all = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 todo = "deny"
 dbg_macro = "deny"
-
-# R2.39's strict set. The retained workspace allow is `unnecessary_wraps`: the
-# house test signature returns `Result` even when the body cannot fail, and
-# changing those tests would be a convention change. Every other suppression is
-# a new item with a measured reason.
 unnecessary_wraps = { level = "allow", priority = 1 }
-# The pedantic and nursery groups are on; `priority = 1` keeps the allow above
-# the group that would otherwise re-enable it.
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 
-# The census declares each crate's intended dependencies before its first item
-# writes code, so `unused_dependencies` is noise until an item lands. The
-# advisory gate is `cargo machete` (H8.5), which reads the code, not the
-# manifest.
-[workspace.lints.cargo]
+[lints.cargo]
 unused_dependencies = "allow"
 
-[workspace.dependencies]
-# Only what the first waves need, pinned here so an item never adds a row but
-# for a real reason. A new external dependency is a plan amendment with
-# `exclusive: [Cargo.toml, Cargo.lock]`.
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.145"
-toml = "0.9.8"
-# Indexing (K3.3). `ignore` is ripgrep's walker and the only implementation of
-# gitignore semantics this tree will accept; `blake3` is the content hash that
-# lets an unchanged file be skipped; `notify` is the platform watcher and
-# `notify-debouncer-full` is the coalescer in front of it, so no item has to
-# write a polling loop.
-blake3 = "1.8.7"
-# Process supervision (R2.1). `Child::kill` reaches the kernel process and
-# nothing it started: a `bash()` grandchild and a sandbox launcher are only
-# reachable through their process group, and `killpg` is the one call `std`
-# does not expose. `nix` wraps it in a safe function, so the workspace's
-# `unsafe_code = "forbid"` holds without a second exemption. The `fs` feature
-# carries `fcntl::Flock`, which is how the terminal client makes one stale
-# socket's removal a single starter's job (P1.8c).
-nix = { version = "0.31.4", features = [
-  "signal",
-  "process",
-  "fs",
-  "socket",
-  "user",
-] }
+[[test]]
+name = "embedding"
+path = "tests/embedding.rs"
+required-features = ["embed"]
+
+[[example]]
+name = "specialized_daemon"
+path = "examples/specialized_daemon.rs"
+required-features = ["embed"]
+
+[package.metadata.docs.rs]
+all-features = true
