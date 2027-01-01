@@ -1873,9 +1873,47 @@ impl DaemonRuntime {
         outcome
     }
 
+    fn attach_cell_display(session: &mut DaemonSession, data: &Value) -> bool {
+        if data.get("origin").and_then(Value::as_str) != Some("cell") {
+            return false;
+        }
+        let Some(call) = data.get("call").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(n) = session.call_to_cell.get(call).copied() else {
+            return false;
+        };
+        let Some(kind) = data.get("kind").and_then(Value::as_str) else {
+            return false;
+        };
+        if kind.is_empty() {
+            return false;
+        }
+        let fact_data = data.get("data").cloned().unwrap_or(Value::Null);
+        let Some(block) = session.transcript.iter_mut().find(|block| {
+            block.get("type") == Some(&json!("cell")) && block.get("n") == Some(&json!(n))
+        }) else {
+            return false;
+        };
+        let Some(object) = block.as_object_mut() else {
+            return false;
+        };
+        let displays = object
+            .entry(String::from("displays"))
+            .or_insert_with(|| json!([]));
+        if !displays.is_array() {
+            *displays = json!([]);
+        }
+        displays.as_array_mut().is_some_and(|array| {
+            array.push(json!({"kind": kind, "data": fact_data}));
+            true
+        })
+    }
+
     fn apply_display_event(session: &mut DaemonSession, event: &EventEnvelope) {
         let data = &event.data;
         let display_kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
+        let attached_to_cell = Self::attach_cell_display(session, data);
         if display_kind == "closing"
             && let Some(fact) = data.get("data").and_then(Value::as_object)
         {
@@ -1899,6 +1937,7 @@ impl DaemonRuntime {
             Self::apply_symbols_display(session, fact);
         }
         if display_kind == "show"
+            && !attached_to_cell
             && let Some(fact) = data.get("data").and_then(Value::as_object)
         {
             Self::apply_show_display(session, event.seq, fact);
@@ -2350,10 +2389,12 @@ impl DaemonRuntime {
                 existing["code"] = json!(code);
                 existing["state"] = json!("running");
                 existing["call"] = json!(call);
+                existing["tool"] = json!(tool);
             } else {
                 let mut block = json!({
                     "type": "cell", "id": format!("cell-{n}"), "n": n, "code": code,
-                    "state": "running", "stdout": "", "result": "", "annotations": []
+                    "state": "running", "stdout": "", "result": "", "annotations": [],
+                    "call": call, "tool": tool
                 });
                 if let Some(of) = rerun_of {
                     block["rerun_of"] = json!(of);

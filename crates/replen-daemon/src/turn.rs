@@ -12177,6 +12177,9 @@ impl RunTools {
                         "display",
                         serde_json::json!({
                             "run": self.events.run.to_string(),
+                            "call": request.call_id(),
+                            "index": index,
+                            "rerun_of": rerun_of,
                             "kind": kind,
                             "data": cell_display_data(data),
                             "origin": CELL_ORIGIN,
