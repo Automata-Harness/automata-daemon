@@ -42,7 +42,7 @@ toml = "0.9.8"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 axum = { version = "0.8.9", features = ["json", "http1", "tokio"] }
 futures-util = "0.3.31"
-replen-base = { version = "0.1.0", path = "../replen-base", features = ["full", "testkit"] }
+replen-base = { version = "0.2.0", path = "../replen-base", features = ["full", "testkit"] }
 
 [dev-dependencies]
 ring = "0.17.14"
