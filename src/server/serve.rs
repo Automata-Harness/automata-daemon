@@ -1590,6 +1590,7 @@ pub fn attach(hub: &Arc<Hub>, stream: UnixStream) -> Result<(), ServeError> {
 }
 
 /// Refuse a Unix-socket connection whose kernel-reported UID is not ours.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), ServeError> {
     let credentials: nix::sys::socket::UnixCredentials =
         nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials).map_err(
@@ -1598,6 +1599,19 @@ fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), ServeError> 
             },
         )?;
     let found = credentials.uid();
+    if found != expected {
+        return Err(ServeError::Peer { found, expected });
+    }
+    Ok(())
+}
+
+/// Refuse a Unix-socket connection whose peer UID is not ours.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), ServeError> {
+    let (uid, _gid) = nix::unistd::getpeereid(stream).map_err(|error| ServeError::Duplicate {
+        source: io::Error::other(error.to_string()),
+    })?;
+    let found = uid.as_raw();
     if found != expected {
         return Err(ServeError::Peer { found, expected });
     }
