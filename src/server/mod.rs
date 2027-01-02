@@ -42,7 +42,7 @@ pub fn run() -> ExitCode {
     run_with_args(std::env::args().skip(1))
 }
 
-/// Run the default daemon CLI with explicit arguments (without argv[0]).
+/// Run the default daemon CLI with explicit arguments (without argv\[0\]).
 pub fn run_with_args<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = String>,
