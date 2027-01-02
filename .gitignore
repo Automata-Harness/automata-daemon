@@ -1,6 +1,4 @@
 /target
-/crates/replen-web/static/
-/.venv
 /.replen/state/
 /.replen/sessions/
 /.replen/index/
@@ -8,17 +6,6 @@
 /.replen/checkpoints/
 /.replen/worktrees/
 /.replen/cache/
+/.replen/knowledge/
 /.replen/credentials.toml
 /.replen/trust.toml
-__pycache__/
-*.pyc
-*.log
-**/node_modules/
-mutants.out/
-mutants.out.old/
-/plugins/*/replen-plugin-*
-dist/
-tests/web/artifacts/
-/.cargo/
-
-**/.replen/state/

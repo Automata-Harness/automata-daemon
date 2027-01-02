@@ -1,6 +1,0 @@
-# release-plz configuration: public pre-1.0 versions and changelogs.
-# Publishing and tagging are performed by the crates.io release workflow.
-[workspace]
-allow_dirty = false
-pr_labels = ["release"]
-publish = false
